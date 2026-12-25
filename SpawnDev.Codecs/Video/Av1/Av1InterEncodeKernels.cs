@@ -2739,10 +2739,11 @@ internal static class Av1InterEncodeKernels
         int sb = slot >> 4, q = slot & 15;
         int sbRow = sb / sbCols, sbCol = sb - sbRow * sbCols;
         int sbMiRow = p.TileMiRowStart + sbRow * 16, sbMiCol = p.TileMiColStart + sbCol * 16;
-        // the slots are in coding order, which is that of the positions unless three blocks have the largest on the right
+        // the slots are in coding order, which is that of the positions unless an area has blocks higher than wide or strips
         int place = Av1LargePartitionKernels.PlaceOf(mi, p, sbMiRow, sbMiCol, q, out int kind64, out int kind32), q32 = place >> 2, q16 = place & 3;
         int miRow32 = sbMiRow + (q32 >> 1) * 8, miCol32 = sbMiCol + (q32 & 1) * 8;
-        int miRow16 = miRow32 + (q16 >> 1) * 4, miCol16 = miCol32 + (q16 & 1) * 4;
+        int miRow16 = sbMiRow, miCol16 = sbMiCol;   // (or where a strip of 32x8 or 8x32 begins)
+        Av1LargePartitionKernels.CellOf(place, kind32, ref miRow16, ref miCol16);
 
         if (!((miRow16 < p.FrameMiRows) & (miCol16 < p.FrameMiCols))) return;
         // the block that covers the slot's position; one larger than 16x16 is coded in the slot it starts in
@@ -2770,7 +2771,7 @@ internal static class Av1InterEncodeKernels
                 UnitsOf(bsize, out int w4, out int h4);
                 SymbolizeInterBlock(sym, slotBase, ref n, constants, mi, loc, miRow, miCol, bsize, w4, h4, p, keyFrame);
                 default(TCoefficients).Sizes(sym, slotBase, ref n, constants, mi, miRow, miCol, bsize, w4, h4, p);
-                if (mi[own + Av1Mi.Skip] == 0 & w4 * h4 <= 16)   // a larger block's: Av1LargeTransformKernels.CoefficientsKernel
+                if (mi[own + Av1Mi.Skip] == 0 & w4 <= 4 & h4 <= 4)   // a larger block's: Av1LargeTransformKernels.CoefficientsKernel
                     default(TCoefficients).Code(sym, slotBase, ref n, constsByte, constsUshort, constants, mi, coefs, (sb * 16 + place) * Av1FrameSequentialEncodeKernel.SlotIntsOf(p), k,
                         levels, sbCols, miRow, miCol, bsize, p);
             }

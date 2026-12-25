@@ -404,6 +404,15 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// </summary>
     internal bool LargeVectors { get; set; }
 
+    /// <summary>
+    /// With <see cref="LargeVectors"/>: an area of 32x32 or 64x64 may be four strips, 32x8, 8x32, 64x16 or 16x64 (with 4:2:2 only wider than high, and with that and 4:4:4 only of 32x32), each with a
+    /// motion of a block that is there and a transform of its size, where that costs less than all that is there (Av1LargeTransformKernels.StripsKernel). Not with references of another size.
+    /// </summary>
+    internal bool LargeStrips { get; set; }
+
+    /// <summary>1, or 2 where an area of 32x32 or 64x64 is also weighed as blocks higher than wide, which have samples and levels of their own.</summary>
+    private int LargeShapes => LargeRectangles | (LargeStrips & LargeVectors) ? 2 : 1;
+
     /// <summary><see cref="LargeRectangles"/>: how many bits less an area must cost with them, without coefficients and with them.</summary>
     internal int RectangleMergeMargin { get; set; }
 
@@ -3056,7 +3065,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
 
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>? _proposeRectangles;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>? _applyRectangles;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>? _divide;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>? _divide, _strips;
 
     private Task LoadLargeRectanglesAsync()
     {
@@ -3083,6 +3092,18 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>With <see cref="LargeRectangles"/>: how the areas of the last frame are divided (Av1LargePartitionKernels.Count; diagnostics).</summary>
     internal async Task<int[]> CountLargePartitionsAsync() => Av1LargePartitionKernels.Count(await ReadModeInfoAsync(), _p);
 
+    /// <summary>With <see cref="LargeStrips"/>: the last frame's blocks of 32x8, 8x32, 64x16 and 16x64 (diagnostics).</summary>
+    internal async Task<int[]> CountLargeStripsAsync()
+    {
+        int[] mi = await ReadModeInfoAsync(), n = new int[4];
+        for (int cell = 0; cell < _p.FrameMiCols * _p.FrameMiRows; cell++)
+        {
+            int m = cell * Av1Mi.Stride, kind = mi[m + Av1Mi.BSize] - 1 - Av1LargePartitionKernels.StripOf(2);
+            if (kind >= 0 && mi[m + Av1Mi.Origin] == ((cell / _p.FrameMiCols << 16) | (cell % _p.FrameMiCols))) n[kind ^ 1]++;
+        }
+        return n;
+    }
+
     /// <summary>
     /// After blocks were merged: where a reference is scaled, the larger ones' own prediction (Av1InterEncodeKernels.WholeKernel). Before the intra blocks, which are predicted from this.
     /// </summary>
@@ -3100,25 +3121,27 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     {
         var cells = new Index1D(_p.FrameMiCols * _p.FrameMiRows);
         int units = Av1LargeTransformKernels.Units(_p), half = units * Av1LargeTransformKernels.UnitIntsOf(_p);
-        bool rectangles = LargeRectangles & !_scaled, motions = LargeVectors & !_scaled;
+        bool rectangles = LargeRectangles & !_scaled, motions = LargeVectors & !_scaled, strips = LargeStrips & motions;
         if (rectangles) await LoadLargeRectanglesAsync();
         if (motions) await StartLargeMotionsAsync();
         FindSkipped();
         if (LargeBlocks) Merge(1);
         await PredictMergedAsync(pacer);
         for (int log2 = 2; log2 <= Av1LargeTransformKernels.LargestLog2(_p); log2++)
-            for (int halves = 0; halves <= (rectangles ? 1 : 0); halves++)   // four squares as one, then where they stay four, two of them
+            for (int step = strips ? -1 : 0; step <= (rectangles ? 1 : 0); step++)   // four strips, while every motion is still there; four squares as one; then where they stay four, two of them
             {
+                int halves = step < 0 ? 2 : step;
                 var a = new Av1LargeTransformArgs
                 {
-                    P = _p, Log2 = log2, CoefStride = _coefStride, LevelsAt = _levelsAt, Half = half, QDc = qDc, QAc = qAc, DeadZone = InterDeadZone,
+                    P = _p, Log2 = log2, CoefStride = _coefStride, LevelsAt = _levelsAt, Half = half, Kept = LargeShapes * half, QDc = qDc, QAc = qAc, DeadZone = InterDeadZone,
                     Lambda = DropLambda(qAc), Scaled = _scaled ? 1 : 0, Halves = halves, Margin = RectangleMargin * 512,
                     Motions = motions ? EveryPredictor ? 3 : 1 : 0, Trial = motions ? _trialInts : 0,
                 };
                 var samples = new Index1D(Av1LargeTransformKernels.Samples(a));
-                if (motions & halves == 0) await PricePositionsAsync(pacer);   // (two of four squares become one where the four stay: nothing changes there)
+                if (motions & halves != 1) await PricePositionsAsync(pacer);   // (two of four squares become one where the four stay: nothing changes there)
                 await WeighLargeAsync(pacer, a);
-                if (halves != 0) _divide!(new Index1D(Av1LargeTransformKernels.Blocks(a) / Av1LargeTransformKernels.RecordsAnArea), _tables.View, _prices!.View, _mi!.View, _largeBlocks!.View, motions ? _positionPrices!.View : _tables.View, a);
+                if (halves == 2) _strips!(new Index1D(Av1LargeTransformKernels.Blocks(a) >> 3), _tables.View, _prices!.View, _mi!.View, _largeBlocks!.View, _positionPrices!.View, a);
+                else if (halves != 0) _divide!(new Index1D(Av1LargeTransformKernels.Blocks(a) >> 2), _tables.View, _prices!.View, _mi!.View, _largeBlocks!.View, motions ? _positionPrices!.View : _tables.View, a);
                 else if (LargeChoices != null)
                 {
                     int[] weighed = await _largeBlocks!.View.CopyToHostAsync();
@@ -3151,7 +3174,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>? _takePrediction;
 
     /// <summary>The last frame's blocks with the motion of one of their quarters that were not alike: of 32x32, of 64x64, of half of 32x32, of half of 64x64 (diagnostics).</summary>
-    internal async Task<int[]> CountLargeMotionsAsync() => _largeMotionCount == null ? new int[4] : await _largeMotionCount.CopyToHostAsync();
+    internal async Task<int[]> CountLargeMotionsAsync() => _largeMotionCount == null ? new int[4] : (await _largeMotionCount.CopyToHostAsync()).Take(4).ToArray();
 
     private async Task StartLargeMotionsAsync()
     {
@@ -3166,7 +3189,9 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                 async () => _slotPrices = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>(Av1LargeMotionKernels.SlotPriceKernel),
                 async () => _takeMotion = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>(Av1LargeMotionKernels.TakeKernel),
                 async () => _takePrediction = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>(Av1LargeMotionKernels.TakePredictionKernel));
-        int grids = LargeRectangles ? 2 : 1, info = _p.FrameMiCols * _p.FrameMiRows * Av1Mi.Stride;
+        if (LargeStrips)
+            _strips ??= await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>(Av1LargeTransformKernels.StripsKernel);
+        int grids = LargeShapes, info = _p.FrameMiCols * _p.FrameMiRows * Av1Mi.Stride;
         _trialInts = (_frameInts + 63) & ~63;   // both parts are bound by themselves
         if (_trial == null || _trial.Length < (long)grids * _trialInts)
         {
@@ -3190,7 +3215,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             _positionPrices = a.Allocate1D<int>(positions);
         }
         _motionScratch ??= a.Allocate1D<int>((long)MotionWave * Av1InterEncodeKernels.LocInts);
-        _largeMotionCount ??= a.Allocate1D<int>(4);
+        _largeMotionCount ??= a.Allocate1D<int>(6);
         _largeMotionCount.View.MemSetToZero();
     }
 
@@ -3799,11 +3824,11 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _coefStride = checked(sbCols * sbRows * 16 * Av1FrameSequentialEncodeKernel.SlotIntsOf(_p));
         _levelsAt = checked(tileCount * _coefStride);
         int largeInts = LargeTransforms | UsesLargeIntra ? checked(Av1LargeTransformKernels.Units(_p) * Av1LargeTransformKernels.UnitIntsOf(_p)) : 0;
-        int shapes = LargeRectangles ? 2 : 1;   // halves of an area lie both ways
-        _coefs = _acc.Allocate1D<int>(_levelsAt + (LargeTransforms ? 1L + shapes : 1L) * largeInts);   // the chosen large blocks' levels, then the inter candidates'
+        int shapes = LargeTransforms ? LargeShapes : 1;   // halves and strips of an area lie both ways
+        _coefs = _acc.Allocate1D<int>(_levelsAt + (LargeTransforms ? 2L : 1L) * shapes * largeInts);   // the chosen large blocks' levels, then the inter candidates'
         if (LargeTransforms)
         {
-            int blocks = Av1LargeTransformKernels.Units(_p) * 4, records = blocks * 3 * (LargeRectangles ? Av1LargeTransformKernels.RecordsAnArea : 1);
+            int blocks = Av1LargeTransformKernels.Units(_p) * 4, records = blocks * 3 * (shapes > 1 ? Av1LargeTransformKernels.RecordsAnArea : 1);
             _largeWork = _acc.Allocate1D<int>(2L * shapes * largeInts);
             _largeBlocks = _acc.Allocate1D<int>(blocks * Av1LargeTransformKernels.RecordsAnArea * Av1LargeTransformKernels.BlockInts);
             _largeRecords = _acc.Allocate1D<int>(records * Av1TxRec.Stride);
