@@ -20,6 +20,7 @@
 // AV1_BENCH_AHEAD: what files have, with hidden frames: pictures a group / how many wait at once / the quantizer steps of each of these against the frames without any, and those of the
 // frames between them (such as 8/3/0.7/0.85/1/1.1); AV1_BENCH_AHEADTOOLS=1: these with every tool that came after files' (the four above),
 // AV1_BENCH_INTRATYPES=1: what files have, with every transform type for intra blocks, and with every one for all blocks; AV1_BENCH_TRANSFORMED: what files have, chosen by transformed differences, with what a bit is worth times this (TransformedSteps, such as 1); AV1_BENCH_ORDERHINTS=0: without order hints; AV1_BENCH_SMOOTH: the farthest hidden picture averaged with so many on either side / SmoothingStrength (such as 3/1);
+// AV1_BENCH_WEIGHTS: the configurations of AV1_BENCH_AHEAD, also with references weighted by their distance, that have to be so many steps closer than the mean (such as 0.25,0.5);
 // AV1_BENCH_DUAL=1: what files have, with an interpolation filter for each direction; AV1_BENCH_LAG: how many frames libaom looks ahead.
 // A desktop test stops at 300 s: name fewer configurations for more frames.
 
@@ -139,12 +140,13 @@ public abstract partial class CodecsTestBase
             double[] smoothing = (Environment.GetEnvironmentVariable("AV1_BENCH_SMOOTH") ?? "0/1").Split('/').Select(s => double.Parse(s, CultureInfo.InvariantCulture)).ToArray();
             var plans = new Dictionary<string, (int Group, double[] Steps, double Between)>();   // of the configurations with hidden frames
             foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_AHEAD") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
+            foreach (string weights in new[] { "" }.Concat((Environment.GetEnvironmentVariable("AV1_BENCH_WEIGHTS") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries)))
             {
                 double[] z = part.Split('/').Select(s => double.Parse(s, CultureInfo.InvariantCulture)).ToArray();
                 int levels = (int)z[1];
                 if (z.Length != levels + 3) throw new FormatException($"AV1_BENCH_AHEAD: {part} has {z.Length} numbers, {levels} levels need {levels + 3}.");
                 bool tools = Environment.GetEnvironmentVariable("AV1_BENCH_AHEADTOOLS") == "1";
-                string name = $"files, hidden frames {part}{(tools ? ", every newer tool" : "")}";
+                string name = $"files, hidden frames {part}{(tools ? ", every newer tool" : "")}{(weights == "" ? "" : $", weighted by distance from {weights}")}";
                 plans[name] = ((int)z[0], z[2..^1], z[^1]);
                 configs.Add((name, () =>
                 {
@@ -154,6 +156,8 @@ public abstract partial class CodecsTestBase
                     e.TransformTypes = e.RectangularBlocks = e.OverlappedBlocks = e.OlderReference = tools;
                     e.OrderHints = Environment.GetEnvironmentVariable("AV1_BENCH_ORDERHINTS") != "0";
                     e.SmoothingStrength = smoothing[1];
+                    e.DistanceWeights = weights != "";
+                    if (weights != "") e.WeightSteps = double.Parse(weights, CultureInfo.InvariantCulture);
                     return e;
                 }));
             }

@@ -94,13 +94,17 @@ public abstract partial class CodecsTestBase
     /// it, alone and with the last frame, and no others do; a hidden and a shown frame taken back are coded again as they were; a hidden one is shown with a few bytes.
     /// </summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
-    public Task Av1InterFrameEncoder_FramesAhead_DecodeToTheReconstruction() => Av1FramesAheadAsync(fades: false);
+    public Task Av1InterFrameEncoder_FramesAhead_DecodeToTheReconstruction() => Av1FramesAheadAsync("");
 
     /// <summary>The same of a fade, whose frames are the mean of those on both sides of them: most blocks say so with one flag (skip_mode).</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
-    public Task Av1InterFrameEncoder_SkipMode_DecodesToTheReconstruction() => Av1FramesAheadAsync(fades: true);
+    public Task Av1InterFrameEncoder_SkipMode_DecodesToTheReconstruction() => Av1FramesAheadAsync("a fade");
 
-    private async Task Av1FramesAheadAsync(bool fades)
+    /// <summary>The same with blocks that have more of the nearer reference than of the other (DistanceWeights): of a fade's frames that are not in the middle, most.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_DistanceWeights_DecodesToTheReconstruction() => Av1FramesAheadAsync("weights");
+
+    private async Task Av1FramesAheadAsync(string kind)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);
@@ -129,10 +133,13 @@ public abstract partial class CodecsTestBase
                 ("grey only, two ahead", 208, 146, 80, 4, 2, true, true, 6, Av1NoisySample, Files, grey),
                 ("files' tools, three ahead, no order hints", 330, 190, 100, 8, 3, false, true, 10, Av1NoisySample, Files, default),
                 ("files' tools, three ahead, a fade", 208, 146, 100, 8, 3, false, true, 9, Av1FadingSample, Files, default),
+                ("files' tools, one ahead, a fade, weights", 208, 146, 100, 4, 1, false, true, 9, Av1FadingSample, Files, default),
+                ("4:4:4, 10 bits, every tool, transformed costs, two ahead, weights", 208, 146, 80, 6, 2, true, true, 7, Av1NoisySample, Every, deep),
+                ("lossless, one ahead, a fade, weights", 176, 144, 0, 3, 1, false, true, 4, Av1FadingSample, Files, default),
             })
             {
-                bool fade = name.EndsWith("a fade");   // both sides together are all that its frames need, and nothing is left to code: skip_mode says it
-                if (fade != fades) continue;
+                if ((name.EndsWith("a fade") ? "a fade" : name.EndsWith("weights") ? "weights" : "") != kind) continue;
+                bool fade = name.Contains("a fade");   // both sides together are all that its frames need, and nothing is left to code: skip_mode says it
                 string what = $"{w}x{h} q{q}, {name}";
                 try
                 {
@@ -143,11 +150,13 @@ public abstract partial class CodecsTestBase
                     enc.OlderReference = older;
                     enc.OlderInterval = 3;
                     enc.CompoundPrediction = pairs;
+                    enc.DistanceWeights = kind == "weights";
+                    enc.TransformedCosts = name.Contains("transformed costs");
                     enc.Format = format;
                     var units = new List<byte[]>();
                     var recons = new byte[frames][];
                     var open = new List<byte>();   // the hidden frames of the next temporal unit
-                    int alone = 0, both = 0, small = 0, hidden = 0, flags = 0, flagged = 0;
+                    int alone = 0, both = 0, small = 0, hidden = 0, flags = 0, flagged = 0, weighted = 0;
 
                     async Task CodeAsync(int f, bool isAhead, int waiting)
                     {
@@ -169,6 +178,7 @@ public abstract partial class CodecsTestBase
                             var (skipBlocks, skipUnits) = await enc.CountSkipModesAsync();
                             flags += skipBlocks;
                             flagged += skipUnits;
+                            weighted += await enc.CountWeightedAsync();
                             if (enc.LastSyntax.SkipModes != skipBlocks > 0) failures.Add($"{what}: frame {f} has {skipBlocks} blocks with skip_mode and says {enc.LastSyntax}");
                             small += n[4] + n[6];
                             if (waiting > 0) both += n[3];
@@ -217,7 +227,8 @@ public abstract partial class CodecsTestBase
                     if (alone == 0 && !fade) failures.Add($"{what}: no block predicts from a frame ahead alone");
                     if ((both == 0) == pairs) failures.Add($"{what}: {both} blocks predict from both sides");
                     if (small == 0 && !fade && !name.StartsWith("16x16")) failures.Add($"{what}: no 8x8 block predicts from a frame ahead");
-                    if (!enc.OrderHints & flags > 0 | fade & flags == 0) failures.Add($"{what}: {flags} blocks with skip_mode");
+                    if (kind != "weights" ? weighted > 0 : weighted <= (fade ? both / 4 : 0)) failures.Add($"{what}: {weighted} blocks weight their two references");
+                    if (!enc.OrderHints & flags > 0 | kind == "a fade" & flags == 0) failures.Add($"{what}: {flags} blocks with skip_mode");
                     if (units.Count != frames) failures.Add($"{what}: {units.Count} temporal units, {frames} frames");
                     using var dec = new Av1DecoderGpu(acc);
                     for (int f = 0; f < units.Count; f++)
@@ -225,7 +236,7 @@ public abstract partial class CodecsTestBase
                         var decoded = await dec.DecodePacketAsync(units[f]);
                         if (decoded == null || !decoded.Planes.AsSpan().SequenceEqual(recons[f])) failures.Add($"{what}, frame {f}: decodes to {(decoded == null ? "nothing" : "another picture than the encoder's reconstruction")}");
                     }
-                    Console.WriteLine($"[report] {acc.AcceleratorType}: {what}: {frames} frames, {hidden} of them ahead, of {string.Join(" ", units.Select(x => x.Length))} B; {alone} blocks from the frame ahead, {both} from both sides, {small} of these 8x8, {flags} with skip_mode ({flagged} units of 8x8)");
+                    Console.WriteLine($"[report] {acc.AcceleratorType}: {what}: {frames} frames, {hidden} of them ahead, of {string.Join(" ", units.Select(x => x.Length))} B; {alone} blocks from the frame ahead, {both} from both sides, {small} of these 8x8, {flags} with skip_mode ({flagged} units of 8x8){(kind == "weights" ? $", {weighted} weighted by distance" : "")}");
                     if (!FfmpegOracle.IsAvailable()) continue;
                     string pixels = format.Monochrome ? "gray" : format.Chroma == ChromaSampling.Yuv444 ? "yuv444p10le" : "yuv420p";
                     var pictures = FfmpegOracle.DecodeVideo(units.SelectMany(x => x).ToArray(), ".obu", pixels, format.Monochrome ? w * h : recons[0].Length);

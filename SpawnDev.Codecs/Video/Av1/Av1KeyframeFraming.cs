@@ -36,6 +36,8 @@ internal enum Av1SequenceTools
     OrderHints = 16,
     /// <summary>enable_dual_filter: a block that says its interpolation filter says one for each direction.</summary>
     DualFilters = 32,
+    /// <summary>enable_jnt_comp: a block of two references says whether it is their mean or weights them by how far away they are. Only with <see cref="OrderHints"/>.</summary>
+    DistanceWeights = 64,
 }
 
 /// <summary>When an inter frame is shown, counted in frames from its key frame on, and when those in the eight slots are, for a stream with <see cref="Av1SequenceTools.OrderHints"/>.</summary>
@@ -289,6 +291,7 @@ internal static class Av1KeyframeFraming
             EnableMaskedCompound = false,
             EnableWarpedMotion = false,
             EnableDualFilter = (tools & Av1SequenceTools.DualFilters) != 0,
+            EnableJntComp = (tools & Av1SequenceTools.DistanceWeights) != 0,
             EnableOrderHint = (tools & Av1SequenceTools.OrderHints) != 0,
             OrderHintBitsMinus1 = Av1OrderHints.Bits - 1,
             SeqChooseScreenContentTools = false,

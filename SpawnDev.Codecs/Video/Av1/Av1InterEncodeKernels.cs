@@ -124,6 +124,9 @@ internal static class Av1InterEncodeKernels
     /// </summary>
     internal const int OlderMark = 1 << 14, PairMark = 1 << 30, AheadMark = OlderMark | PairMark;
 
+    /// <summary>On the second vector of a block of two references: they are weighted by how far away they are.</summary>
+    private const int WeightedMark = OlderMark;
+
     private static int MarkOf(int vector) => (vector ^ (vector >> 1)) & AheadMark;
 
     /// <summary>The name of the reference a value of the vector buffers is a vector into (the first one, of two).</summary>
@@ -462,30 +465,32 @@ internal static class Av1InterEncodeKernels
     /// <summary>
     /// The mean of the last frame and a second reference (<paramref name="with"/>: its name), before <see cref="ReferenceKernel"/>: thread = 16x16 position or 8x8 unit (<paramref name="size"/>: 16 or 8). With the vectors the two searches
     /// found it is taken where its difference to the source, what both vectors cost and <paramref name="bias"/> are less than either reference alone
-    /// (<paramref name="otherBias"/>: that kernel's); the first vector is marked (<see cref="IsPair"/>).
+    /// (<paramref name="otherBias"/>: that kernel's); the first vector is marked (<see cref="IsPair"/>). Weighted by how far away the two are it is taken where that is closer than the
+    /// mean by more than <paramref name="weightBias"/> (negative: never), and the second vector is marked.
     /// </summary>
     public static void PairKernel(Index1D i, ArrayView<int> reference, ArrayView<int> meta, ArrayView<int> tables, ArrayView<int> src, ArrayView<int> mvs, ArrayView<int> costs,
-        ArrayView<int> otherMvs, ArrayView<int> otherCosts, Av1FrameSeqEncodeParams p, int bias, int otherBias, int size, int with)
-        => Pair(i, reference, meta, tables, src, mvs, costs, otherMvs, otherCosts, p, bias, otherBias, size, with, tables, false);
+        ArrayView<int> otherMvs, ArrayView<int> otherCosts, Av1FrameSeqEncodeParams p, int bias, int otherBias, int size, int with, int weightBias)
+        => Pair(i, reference, meta, tables, src, mvs, costs, otherMvs, otherCosts, p, bias, otherBias, size, with, weightBias, tables, false);
 
     /// <summary><see cref="PairKernel"/> after a search with <see cref="RefineTransformedKernel"/>.</summary>
     public static void PairTransformedKernel(Index1D i, ArrayView<int> reference, ArrayView<int> meta, ArrayView<int> tables, ArrayView<int> src, ArrayView<int> mvs, ArrayView<int> costs,
-        ArrayView<int> otherMvs, ArrayView<int> otherCosts, Av1FrameSeqEncodeParams p, int bias, int otherBias, int size, int with)
+        ArrayView<int> otherMvs, ArrayView<int> otherCosts, Av1FrameSeqEncodeParams p, int bias, int otherBias, int size, int with, int weightBias)
     {
         var d = LocalMemory.Allocate<int>(128);
-        Pair(i, reference, meta, tables, src, mvs, costs, otherMvs, otherCosts, p, bias, otherBias, size, with, d, true);
+        Pair(i, reference, meta, tables, src, mvs, costs, otherMvs, otherCosts, p, bias, otherBias, size, with, weightBias, d, true);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Pair(int i, ArrayView<int> reference, ArrayView<int> meta, ArrayView<int> tables, ArrayView<int> src, ArrayView<int> mvs, ArrayView<int> costs,
-        ArrayView<int> otherMvs, ArrayView<int> otherCosts, Av1FrameSeqEncodeParams p, int bias, int otherBias, int size, int with, ArrayView<int> d, bool transformed)
+        ArrayView<int> otherMvs, ArrayView<int> otherCosts, Av1FrameSeqEncodeParams p, int bias, int otherBias, int size, int with, int weightBias, ArrayView<int> d, bool transformed)
     {
         int size4 = size >> 2, cols = (p.FrameMiCols + size4 - 1) / size4, row = i / cols, col = i - row * cols, x = col * size, y = row * size;
         int w = p.Width - x < size ? p.Width - x : size, h = p.Height - y < size ? p.Height - y : size;
         int toLeft = -(col * size4 * 32), toRight = (p.FrameMiCols - size4 - col * size4) * 32;
         int toTop = -(row * size4 * 32), toBottom = (p.FrameMiRows - size4 - row * size4) * 32;
         int first = mvs[i], second = otherMvs[i], references = size > 0 ? 2 : 0;   // a runtime bound: one prediction call site
-        int alone = 0, both = 0;
+        int alone = 0, both = 0, apart = 0, share = 8, otherShare = 8;   // apart: weighted, with these shares of 16
+        if (weightBias >= 0) Av1InterPred.DistWeights(meta, tables, LastFrame, with, out share, out otherShare);
         if (transformed)
         {
             int points = 32 * references, across = size >> 3;
@@ -505,9 +510,15 @@ internal static class Av1InterEncodeKernels
                     Hadamard(d, 64 * k, points);
                     alone += TransformedSum(d, 64 * k, points);
                 }
-                // what the mean leaves is the mean of what both leave, and so are the transforms
-                for (int n = 0; n < points; n++) d[n] += d[64 + n];
+                // what the mean leaves is the mean of what both leave, and so are the transforms; weighted likewise
+                for (int n = 0; n < points; n++)
+                {
+                    int one = d[n], other = d[64 + n];
+                    d[n] = one + other;
+                    d[64 + n] = one * share + other * otherShare;
+                }
                 both += (TransformedSum(d, 0, points) + 1) >> 1;
+                apart += (TransformedSum(d, 64, points) + 8) >> 4;
             }
         }
         else
@@ -515,22 +526,27 @@ internal static class Av1InterEncodeKernels
             for (int dy = 0; dy < h; dy++)
                 for (int dx = 0; dx < w; dx++)
                 {
-                    int s = src[p.YPlaneOff + (y + dy) * p.Width + x + dx], sum = 0;
+                    int s = src[p.YPlaneOff + (y + dy) * p.Width + x + dx], sum = 0, shares = 0;
                     for (int k = 0; k < references; k++)
                     {
                         int v = Av1InterPred.PredictTranslation(reference, meta, tables, k == 0 ? LastFrame : with, 0, 0, 0, k == 0 ? first : second, 0, size, size, x, y, dx, dy,
                             toLeft, toRight, toTop, toBottom, true, p.BitDepth);
                         alone += Difference(s, Av1InterPred.Average(2 * v, p.BitDepth));
                         sum += v;
+                        shares += v * (k == 0 ? share : otherShare);
                     }
                     both += Difference(s, Av1InterPred.Average(sum, p.BitDepth));
+                    apart += Difference(s, Av1InterPred.Weighted(shares, p.BitDepth));
                 }
         }
+        bool weighted = weightBias >= 0 & apart + weightBias < both;
+        if (weighted) both = apart + weightBias;
         // a search's cost: the difference it left, and its vector's
         int cost = both + costs[i] + otherCosts[i] - alone + bias;
         if (cost >= costs[i] | cost >= otherCosts[i] + otherBias) return;
         mvs[i] = first ^ PairMark;
         costs[i] = cost;
+        if (weighted) otherMvs[i] = second ^ WeightedMark;   // no kernel after this one takes it from there but PairInfoKernel: a pair costs less than either alone
     }
 
     private static int Difference(int a, int b) => a < b ? b - a : a - b;
@@ -549,6 +565,8 @@ internal static class Av1InterEncodeKernels
         if (!IsPair(first)) return;
         int second = split ? otherMvs8[unit] : otherMvs[position];
         first = WithoutMark(first);
+        if (MarkOf(second) == WeightedMark) mi[m + Av1Mi.CompIdx] = 0;
+        second = WithoutMark(second);
         mi[m + Av1Mi.YMode] = (first | second) == 0 ? GlobalGlobalMvMode : NewNewMvMode;
         mi[m + Av1Mi.RefFrame] = LastFrame;
         mi[m + Av1Mi.RefFrame1] = with;
@@ -687,6 +705,8 @@ internal static class Av1InterEncodeKernels
         bool pair = with > 0;
         bool starts = mi[m + Av1Mi.Origin] == ((miRow << 16) | miCol) & from > 0;
         int planes = starts & ((mv | second) & 0x000F000F) != 0 ? Planes(p) : 0, references = pair ? 2 : 1;   // (one call site of the prediction)
+        int share = pair ? 8 : 1, otherShare = 8;
+        if (pair & mi[m + Av1Mi.CompIdx] == 0) Av1InterPred.DistWeights(meta, tables, from, with, out share, out otherShare);
         SizeOf(mi[m + Av1Mi.BSize] - 1, out int w4, out int h4);
         int toLeft = -(miCol * 32), toRight = (p.FrameMiCols - w4 - miCol) * 32, toTop = -(miRow * 32), toBottom = (p.FrameMiRows - h4 - miRow) * 32;
         int error = 0;
@@ -701,9 +721,9 @@ internal static class Av1InterEncodeKernels
                 {
                     int predicted = 0;
                     for (int k = 0; k < references; k++)
-                        predicted += Av1InterPred.PredictTranslation(reference, meta, tables, k == 0 ? from : with, plane, ssx, ssy,
+                        predicted += (k == 0 ? share : otherShare) * Av1InterPred.PredictTranslation(reference, meta, tables, k == 0 ? from : with, plane, ssx, ssy,
                             k == 0 ? mv : second, filters, across, down, x, y, dx, dy, toLeft, toRight, toTop, toBottom, pair, p.BitDepth);
-                    error += Difference(src[at + (y + dy) * width + x + dx], pair ? Av1InterPred.Average(predicted, p.BitDepth) : predicted);
+                    error += Difference(src[at + (y + dy) * width + x + dx], pair ? Av1InterPred.Weighted(predicted, p.BitDepth) : predicted);
                 }
         }
         errors[i] = error;
@@ -1785,7 +1805,7 @@ internal static class Av1InterEncodeKernels
             int m = ((miRow + (k >> 1) * half) * p.FrameMiCols + miCol + (k & 1) * half) * Av1Mi.Stride;
             same &= mi[m + Av1Mi.BSize] - 1 == SquareBlock(log2 - 1) & mi[m + Av1Mi.RefFrame] > 0 & mi[m + Av1Mi.Skip] != 0 & mi[m + Av1Mi.Mv0] == mi[first + Av1Mi.Mv0]
                 & mi[m + Av1Mi.RefFrame] == mi[first + Av1Mi.RefFrame] & mi[m + Av1Mi.RefFrame1] == mi[first + Av1Mi.RefFrame1] & mi[m + Av1Mi.Mv1] == mi[first + Av1Mi.Mv1]
-                & mi[m + Av1Mi.InterpFilter] == mi[first + Av1Mi.InterpFilter] & mi[m + Av1Mi.MotionMode] == 0;
+                & mi[m + Av1Mi.InterpFilter] == mi[first + Av1Mi.InterpFilter] & mi[m + Av1Mi.MotionMode] == 0 & mi[m + Av1Mi.CompIdx] == mi[first + Av1Mi.CompIdx];
         }
         if (!same) return;
         for (int r = 0; r < size4; r++)
@@ -2318,6 +2338,9 @@ internal static class Av1InterEncodeKernels
         if (constants[MetaAt + Av1FrameMeta.SwitchableMotionMode] != 0 & !pair)
             if (Av1OverlapKernels.HasNeighbour(mi, p, miRow, miCol, w4, h4, p.TileMiRowStart, p.TileMiColStart))
                 Bool(sym, slotBase, ref n, Av1ContextLayout.ObmcCdf + bsize * 3, mi[own + Av1Mi.MotionMode]);
+        // read_compound_type: compound_idx, 0 where the two are weighted by their distance
+        if (constants[MetaAt + Av1FrameMeta.EnableDistWtd] != 0 & pair)
+            Bool(sym, slotBase, ref n, Av1ContextLayout.CompoundIndexCdf + Av1ParseKernels.CompIndexCtx(constants, MetaAt, mi, a, l, reference, second) * 3, mi[own + Av1Mi.CompIdx]);
         // read_mb_interp_filter: not for GLOBALMV, GLOBAL_GLOBALMV with an identity global motion (is_nontrans_global_motion; no inter block is below 8x8)
         // with enable_dual_filter the vertical one, then the horizontal one
         if (constants[MetaAt + Av1FrameMeta.InterpFilterFrame] == SwitchableFilter & mi[own + Av1Mi.YMode] != GlobalMvMode & mi[own + Av1Mi.YMode] != GlobalGlobalMvMode)
@@ -2409,7 +2432,8 @@ internal static class Av1InterEncodeKernels
         int filterPrice = 0;   // of every mode but GLOBALMV
         // skip_mode, where both vectors are the nearest ones too: one flag, less than any mode's symbols (with it, the frame's pairs are of the two references it stands for)
         bool switchable = constants[MetaAt + Av1FrameMeta.InterpFilterFrame] == SwitchableFilter;
-        bool skips = constants[MetaAt + Av1FrameMeta.SkipModeFlag] != 0 & pair & mi[own + Av1Mi.Skip] != 0 & (!switchable | mi[own + Av1Mi.InterpFilter] == 0);
+        bool skips = constants[MetaAt + Av1FrameMeta.SkipModeFlag] != 0 & pair & mi[own + Av1Mi.Skip] != 0 & (!switchable | mi[own + Av1Mi.InterpFilter] == 0)
+            & mi[own + Av1Mi.CompIdx] != 0;
         if (switchable)
         {
             int a = miRow > tile.TileMiRowStart ? own - p.FrameMiCols * Av1Mi.Stride : -1, l = miCol > tile.TileMiColStart ? own - Av1Mi.Stride : -1;

@@ -712,7 +712,7 @@ internal static partial class Av1ParseKernels
     }
 
     /// <summary>get_comp_index_context.</summary>
-    private static int CompIndexCtx(ArrayView<int> st, int fm, ArrayView<int> mi, int a, int l, int rf0, int rf1)
+    internal static int CompIndexCtx(ArrayView<int> st, int fm, ArrayView<int> mi, int a, int l, int rf0, int rf1)
     {
         int cur = st[fm + Av1FrameMeta.CurOrderHint];
         int bck = st[fm + Av1FrameMeta.RefOrderHint + rf0], fwd = st[fm + Av1FrameMeta.RefOrderHint + rf1];

@@ -228,6 +228,9 @@ reference_select = 0, every global motion type IDENTITY.
       `TransformTypes`, then key frames too). Open: the same for AVIF pictures, if it is worth its time; the type tried together with the mode, not after it.
 - [~] M14 a filter for each direction (WRITTEN 2026-12-24, not compiled or measured, off in files: `DualFilters`; AV1_BENCH_DUAL=1). Every block's nine pairs are compared by the difference they leave and
       their two symbols' prices. It takes nine predictions of a block where the choice of one filter takes three.
+- [~] M15 two references weighted by their distance (WRITTEN 2026-12-24, not compiled or measured, off in files: `DistanceWeights`, `WeightSteps`; AV1_BENCH_WEIGHTS beside AV1_BENCH_AHEAD).
+      The choice of pairs has both predictions of every sample anyway, so it adds up the weighted difference beside that of the mean: no prediction more. A weighted block cannot be
+      said with skip_mode, which is why it has to be closer by a quarter of a step.
 - [~] M11 frames coded ahead (design 2026-12-24; steps 1 to 4 WRITTEN the same day, not compiled or measured: `Av1FrameSlots`, `Av1FramesAhead`, `FramesAhead` / `CodeAhead` / `ShowAhead`,
       `VideoFileEncodeOptions.AltRefInterval` and `AltRefLevels`; bench AV1_BENCH_AHEAD, with AV1_BENCH_LAG for libaom's own). The largest gain still open: a later picture is coded first, at a finer quantizer and hidden, and those before it predict from both sides.
       What makes it cheap here: none of it needs order hints. Hidden frames (show_frame 0), show_existing_frame, seven reference names over eight slots and pairs of LAST with ALTREF are all
