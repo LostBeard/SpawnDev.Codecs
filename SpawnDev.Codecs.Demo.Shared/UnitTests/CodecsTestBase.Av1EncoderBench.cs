@@ -26,9 +26,14 @@
 // AV1_BENCH_KEYSTEPS: every configuration once for each of these ratios of the key frame's quantizer step to the other frames' (1 where it is not given: one quantizer for all). libaom
 // takes 0.25, 0.23, 0.21 and 0.16 at its crf of 15, 25, 35 and 48 (foreman_cif, 17 frames, no frames ahead; read from its headers with ffmpeg's trace_headers, 2026-12-25), so with a
 // ratio of 1 its BD-rate counts what the frames after a finer key frame save, too.
+// AV1_BENCH_SET: files with other values of the encoder's own options, by their names: configurations with a comma between them, options with a + (IntraDeadZone=80/48+IntraLambdaDivisor=16;
+// a/b is a dead zone, 1 and 0 are true and false).
+// libaom has one quantizer for all frames, too (-qmin and -qmax); AV1_BENCH_LADDER=1: its own, with a far finer key frame. Over 17 frames of foreman_cif that is worth 2 % LESS to libaom.
+// The two clips there are without AV1_BENCH_CLIP were coded by VP8 before: what quantizes them best is not what quantizes a camera's pictures best.
 // A desktop test stops at 300 s: name fewer configurations for more frames.
 
 using System.Globalization;
+using System.Reflection;
 using SpawnDev.Codecs.Video;
 using SpawnDev.Codecs.Video.Av1;
 using SpawnDev.UnitTesting;
@@ -169,11 +174,19 @@ public abstract partial class CodecsTestBase
             }
             double[] quantizerSteps = Enumerable.Range(0, 256).Select(q => (double)Av1DequantTables.AcQuantQtx(q, 0, 8)).ToArray();
             string lag = Environment.GetEnvironmentVariable("AV1_BENCH_LAG") ?? "0";
+            bool ladder = Environment.GetEnvironmentVariable("AV1_BENCH_LADDER") == "1";
             if (Environment.GetEnvironmentVariable("AV1_BENCH_NEWER") == "1")
                 configs.Add(("files, all newer tools", () =>
                 {
                     var e = VideoFileEncoderGpu.NewAv1Encoder(acc);
                     e.OlderReference = e.CompoundPrediction = e.TransformTypes = e.RectangularBlocks = e.OverlappedBlocks = e.IntraTypes = e.DualFilters = true;
+                    return e;
+                }));
+            foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_SET") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
+                configs.Add(($"files, {part}", () =>
+                {
+                    var e = VideoFileEncoderGpu.NewAv1Encoder(acc);
+                    foreach (string option in part.Split('+')) SetAv1Option(e, option);
                     return e;
                 }));
             bool everyType = Environment.GetEnvironmentVariable("AV1_BENCH_TYPES") == "1";
@@ -221,7 +234,8 @@ public abstract partial class CodecsTestBase
                 foreach (int q in new[] { 60, 100, 140, 192 })
                 {
                     var obu = FfmpegOracle.EncodeVideoI420(clip, w, h, ".obu", new[] { "-c:v", "libaom-av1", "-crf", $"{q / 4}", "-b:v", "0", "-usage", "good", "-cpu-used", "4",
-                        "-lag-in-frames", lag, "-aq-mode", "0", "-aom-params", "deltaq-mode=0", "-g", "9999" });
+                        "-lag-in-frames", lag, "-aq-mode", "0", "-aom-params", "deltaq-mode=0", "-g", "9999" }
+                        .Concat(ladder ? System.Array.Empty<string>() : new[] { "-qmin", $"{q / 4}", "-qmax", $"{q / 4}" }).ToArray());
                     var shown = FfmpegOracle.DecodeVideoI420(obu, ".obu", w, h);
                     if (shown.Count != clip.Count) throw new Exception($"libaom coded {shown.Count} of {clip.Count} frames");
                     reference.Add((obu.Length, LumaPsnr(clip, shown, w, h)));
@@ -287,5 +301,22 @@ public abstract partial class CodecsTestBase
             }
         }
         finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>Sets one of the encoder's options by its name: <c>IntraLambdaDivisor=16</c>, <c>IntraDeadZone=80/48</c>, <c>Cdef=0</c>.</summary>
+    private static void SetAv1Option(Av1InterFrameEncoderGpu encoder, string option)
+    {
+        const BindingFlags any = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        string[] parts = option.Split('=');
+        if (parts.Length != 2) throw new FormatException($"AV1_BENCH_SET: {option} is not name=value.");
+        string name = parts[0].Trim(), text = parts[1].Trim();
+        FieldInfo? field = typeof(Av1InterFrameEncoderGpu).GetField(name, any);
+        PropertyInfo? property = field == null ? typeof(Av1InterFrameEncoderGpu).GetProperty(name, any) : null;
+        Type type = field?.FieldType ?? property?.PropertyType ?? throw new ArgumentException($"AV1_BENCH_SET: the encoder has no option {name}.");
+        type = Nullable.GetUnderlyingType(type) ?? type;
+        int[]? zone = text.Contains('/') ? text.Split('/').Select(s => int.Parse(s, CultureInfo.InvariantCulture)).ToArray() : null;
+        object value = type == typeof(bool) ? text == "1" : zone != null ? Av1ForwardQuantizerGpu.DeadZone(zone[0], zone[1]) : Convert.ChangeType(text, type, CultureInfo.InvariantCulture);
+        field?.SetValue(encoder, value);
+        property?.SetValue(encoder, value);
     }
 }

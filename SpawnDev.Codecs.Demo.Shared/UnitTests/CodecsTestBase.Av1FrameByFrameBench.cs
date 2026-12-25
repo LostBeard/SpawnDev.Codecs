@@ -3,11 +3,12 @@
 // Where the AV1 inter encoder's bytes go, frame by frame, beside libaom's: a measurement (CODECS_BENCH=1), desktop only. Both start from the same picture, libaom's own key frame
 // (far finer than the frames after it, see AV1_BENCH_KEYSTEPS in CodecsTestBase.Av1EncoderBench.cs), and code the frames after it at one quantizer index. The first of them has
 // nothing but that key frame to predict from on either side: its bytes and its PSNR compare the encoders themselves. (Ours starts with the default probabilities there, libaom with
-// what its key frame left.)
+// what its key frame left.) AV1_BENCH_FLAT=1: libaom's key frame has the same quantizer as the frames after it.
 //
 // Reported for each frame: bytes and luma PSNR, ours the levels of its filters, the 16x16 positions that are one block and that are smaller ones, inter and intra, and the blocks with
 // coefficients. AV1_BENCH_CLIP: a video of one's own, its sides multiples of 8 (a reference has the picture's own layout then); AV1_BENCH_FRAMES (default 4, with the key frame);
-// AV1_BENCH_Q: the quantizer index (default 140, libaom's crf 35); AV1_BENCH_CONFIGS: parts of the configurations' names.
+// AV1_BENCH_Q: the quantizer index (default 140, libaom's crf 35); AV1_BENCH_CONFIGS: parts of the configurations' names;
+// AV1_BENCH_SET: more of them, as in CodecsTestBase.Av1EncoderBench.cs.
 
 using System.Globalization;
 using ILGPU.Runtime;
@@ -31,6 +32,7 @@ public abstract partial class CodecsTestBase
             RequireFeatures(acc, SerialStreamKernels);
             int count = int.Parse(Environment.GetEnvironmentVariable("AV1_BENCH_FRAMES") ?? "4", CultureInfo.InvariantCulture);
             int q = int.Parse(Environment.GetEnvironmentVariable("AV1_BENCH_Q") ?? "140", CultureInfo.InvariantCulture);
+            bool flat = Environment.GetEnvironmentVariable("AV1_BENCH_FLAT") == "1";
             var only = (Environment.GetEnvironmentVariable("AV1_BENCH_CONFIGS") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries);
             Av1InterFrameEncoderGpu Files(Action<Av1InterFrameEncoderGpu>? set = null)
             {
@@ -55,13 +57,16 @@ public abstract partial class CodecsTestBase
                 ("16x16 blocks alone", () => Less(restoration: true, sizes: false)),
                 ("newer tools for one reference", () => Files(e => e.TransformTypes = e.RectangularBlocks = e.OverlappedBlocks = e.IntraTypes = e.DualFilters = true)),
             };
+            foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_SET") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
+                configs.Add(($"files, {part}", () => Files(e => { foreach (string option in part.Split('+')) SetAv1Option(e, option); })));
             using var layouts = new Av1KeyframeEncoderGpu(acc) { TileSizeSuperblocks = VideoFileEncoderGpu.Av1TileSuperblocks };   // its tile layout only
             foreach (var (name, w, h, clip) in Vp8BenchClips(count, "AV1_BENCH_CLIP"))
             {
                 if (w % 8 != 0 || h % 8 != 0) throw new ArgumentException($"{name} is {w}x{h}: this measurement needs multiples of 8.");
                 var tiles = layouts.GetTileLayout(w, h);
                 byte[] obu = FfmpegOracle.EncodeVideoI420(clip, w, h, ".obu", new[] { "-c:v", "libaom-av1", "-crf", $"{q / 4}", "-b:v", "0", "-usage", "good", "-cpu-used", "4",
-                    "-lag-in-frames", "0", "-aq-mode", "0", "-aom-params", "deltaq-mode=0", "-g", "9999" });
+                    "-lag-in-frames", "0", "-aq-mode", "0", "-aom-params", "deltaq-mode=0", "-g", "9999" }
+                    .Concat(flat ? new[] { "-qmin", $"{q / 4}", "-qmax", $"{q / 4}" } : System.Array.Empty<string>()).ToArray());
                 var shown = FfmpegOracle.DecodeVideoI420(obu, ".obu", w, h);
                 var sizes = FfmpegOracle.Probe(obu, ".obu", "-show_entries", "packet=size", "-of", "csv=p=0")
                     .Split(new[] { '\n', '\r', ',' }, StringSplitOptions.RemoveEmptyEntries).Select(s => int.Parse(s, CultureInfo.InvariantCulture)).ToList();
