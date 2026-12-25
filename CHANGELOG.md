@@ -329,7 +329,7 @@
   (CODECS_WASM_AB=1).
 - SpawnDev.ILGPU 5.4.84 picks the worker count of small barrier dispatches on Wasm by timing: the WebP lossy encoder 2261 -> 1981 ms
   (512x384, Chrome); the other jobs within a few ms.
-- Requires SpawnDev.ILGPU 5.4.96.
+- Requires SpawnDev.ILGPU 5.4.97.
 
 ## 1.1.21 (2026-12-24)
 
