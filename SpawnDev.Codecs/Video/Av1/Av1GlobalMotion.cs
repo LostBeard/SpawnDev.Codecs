@@ -13,6 +13,7 @@ using System.Numerics;
 using ILGPU;
 using ILGPU.Runtime;
 using SpawnDev.Codecs.Video.Av1.Decoder;
+using DecodedHeader = SpawnDev.Codecs.Video.Av1.Decoder.Av1FrameHeader;
 
 namespace SpawnDev.Codecs.Video.Av1;
 
@@ -20,7 +21,7 @@ namespace SpawnDev.Codecs.Video.Av1;
 internal sealed class Av1GlobalModels
 {
     /// <summary>Of each name of a reference (LAST_FRAME is 1): the type, and the six numbers of the model, in 1/65536.</summary>
-    private readonly int[] _types = new int[Av1FrameHeader.NumRefFrames];
+    private readonly int[] _types = new int[DecodedHeader.NumRefFrames];
     private readonly int[,] _params = Av1RefSlot.DefaultGmParams();
 
     /// <summary>The picture stands still against every reference: IDENTITY.</summary>
@@ -33,7 +34,7 @@ internal sealed class Av1GlobalModels
     internal static Av1GlobalModels Of(IReadOnlyList<int> names, int[] found)
     {
         int mask = 0;
-        var types = new int[Av1FrameHeader.NumRefFrames];
+        var types = new int[DecodedHeader.NumRefFrames];
         var models = Av1RefSlot.DefaultGmParams();
         for (int k = 0; k < names.Count; k++)
         {
@@ -93,13 +94,13 @@ internal sealed class Av1GlobalModels
         for (int name = 1; name < 8; name++)
         {
             int type = _types[name];
-            bw.WriteFlag(type != Av1FrameHeader.Identity);   // is_global
-            if (type == Av1FrameHeader.Identity) continue;
-            bw.WriteFlag(type == Av1FrameHeader.Rotzoom);    // is_rot_zoom
-            if (type != Av1FrameHeader.Rotzoom) bw.WriteFlag(false);   // is_translation
-            foreach (int n in type == Av1FrameHeader.Rotzoom ? new[] { 2, 3, 0, 1 } : new[] { 2, 3, 4, 5, 0, 1 })
+            bw.WriteFlag(type != DecodedHeader.Identity);   // is_global
+            if (type == DecodedHeader.Identity) continue;
+            bw.WriteFlag(type == DecodedHeader.Rotzoom);    // is_rot_zoom
+            if (type != DecodedHeader.Rotzoom) bw.WriteFlag(false);   // is_translation
+            foreach (int n in type == DecodedHeader.Rotzoom ? new[] { 2, 3, 0, 1 } : new[] { 2, 3, 4, 5, 0, 1 })
             {
-                int bits = Av1FrameHeader.WarpedModelPrecBits - (n < 2 ? Av1GlobalMotionKernels.ShiftBits : Av1GlobalMotionKernels.SlopeBits), one = n is 2 or 5 ? 1 << Av1FrameHeader.WarpedModelPrecBits : 0;
+                int bits = DecodedHeader.WarpedModelPrecBits - (n < 2 ? Av1GlobalMotionKernels.ShiftBits : Av1GlobalMotionKernels.SlopeBits), one = n is 2 or 5 ? 1 << DecodedHeader.WarpedModelPrecBits : 0;
                 WriteSigned(bw, Av1GlobalMotionKernels.Most, (before._params[name, n] - one) >> bits, (_params[name, n] - one) >> bits);
             }
         }
@@ -245,7 +246,7 @@ internal static class Av1GlobalMotionKernels
             // the shift at the picture's corner that leaves the mean of the vectors where it is
             long placeX = 8 * sx + (8 * cols - 1) * n, placeY = 8 * sy + (8 * rows - 1) * n;
             long x = Nearest(Nearest((su << 13) - a * placeX - b * placeY, n), 1 << 16 - ShiftBits), y = Nearest(Nearest((sv << 13) - c * placeX - d * placeY, n), 1 << 16 - ShiftBits);
-            if ((a | b | c | d) != 0 & x >= -Most & x <= Most & y >= -Most & y <= Most) type = affine == 0 ? Av1FrameHeader.Rotzoom : Av1FrameHeader.Affine;
+            if ((a | b | c | d) != 0 & x >= -Most & x <= Most & y >= -Most & y <= Most) type = affine == 0 ? DecodedHeader.Rotzoom : DecodedHeader.Affine;
             shiftX = (int)(x < -Most ? -Most : x > Most ? Most : x) << 16 - ShiftBits;
             shiftY = (int)(y < -Most ? -Most : y > Most ? Most : y) << 16 - ShiftBits;
             // from the mean distance of those that counted this time to the model they were measured against

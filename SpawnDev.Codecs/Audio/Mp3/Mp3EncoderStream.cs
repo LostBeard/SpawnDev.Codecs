@@ -58,7 +58,7 @@ public sealed class Mp3EncoderStream : IDisposable
         // the block types look two granules back, their attacks and the filters two more; main data goes back MaxBack bytes, into frames of at least this many
         int area = Math.Max(1, (int)(plan.Num / plan.SampleRate) - 4 - plan.SideBytes);
         _history = Math.Max(4 / plan.GranulesPerFrame, (plan.MaxBack + area - 1) / area);
-        _tag = plan.Options.WriteId3 ? Mp3EncoderGpu.Id3Tag(plan.Options) : Array.Empty<byte>();
+        _tag = plan.Options.WriteId3 ? Mp3EncoderGpu.Id3Tag(plan.Options) : System.Array.Empty<byte>();
         _budget = accelerator.Allocate1D<long>(K.BudgetLongs);
         _mainData = accelerator.Allocate1D<long>(1);
         _crc = accelerator.Allocate1D<int>(1);
