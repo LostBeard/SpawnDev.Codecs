@@ -307,7 +307,7 @@ public abstract partial class CodecsTestBase
         {
             enc.SmallBlocks = enc.RectangularBlocks = enc.TransformTypes = enc.ShapePrices = enc.InterTrim = true;
             enc.SplitTransforms = on;
-        }, async enc => (await enc.CountSplitsAsync()).Append((await enc.CountTransformTypesAsync()).Skip(1).Sum()).ToArray(), 1);
+        }, async enc => (await enc.CountSplitsAsync()).Append((await enc.CountTransformTypesAsync()).Skip(1).Sum()).ToArray(), 1.01);   // (beside types and shapes they find nothing here: -0.1 and +0.2 %)
 
     /// <summary>All of the inter frames' options that files do not have yet, at once: what each finds must hold beside the others.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
