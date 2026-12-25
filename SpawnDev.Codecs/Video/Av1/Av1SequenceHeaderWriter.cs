@@ -168,6 +168,9 @@ public sealed record Av1SequenceHeaderConfig
     /// <summary>Spatial layers, 1 to 4. With more than one there is an operating point for each number of them, the one with all first.</summary>
     public int SpatialLayers { get; init; } = 1;
 
+    /// <summary>Temporal layers, 1 to 8: with more than one, an operating point for each number of them too.</summary>
+    public int TemporalLayers { get; init; } = 1;
+
     /// <summary>
     /// Build a writer config from a parsed <see cref="Av1SequenceHeader"/>.
     /// Round-trip helper: parse(SH) -> ToConfig -> EmitPayload should
@@ -240,11 +243,14 @@ public static class Av1SequenceHeaderWriter
         bw.WriteFlag(false); // timing_info_present_flag
         bw.WriteFlag(false); // initial_display_delay_present_flag
         if (cfg.SpatialLayers is < 1 or > 4) throw new ArgumentOutOfRangeException(nameof(cfg), "SpatialLayers is 1..4.");
-        bw.WriteBits(cfg.SpatialLayers - 1, 5);  // operating_points_cnt_minus_1
-        for (int point = 0; point < cfg.SpatialLayers; point++)
+        if (cfg.TemporalLayers is < 1 or > 8) throw new ArgumentOutOfRangeException(nameof(cfg), "TemporalLayers is 1..8.");
+        int points = cfg.SpatialLayers * cfg.TemporalLayers;
+        bw.WriteBits(points - 1, 5);  // operating_points_cnt_minus_1
+        for (int point = 0; point < points; point++)
         {
-            // operating_point_idc: the layers it has (bits 8 and up), temporal layer 0. The level of all of them is enough for fewer
-            bw.WriteBits(cfg.SpatialLayers == 1 ? 0 : ((1 << (cfg.SpatialLayers - point)) - 1) << 8 | 1, 12);
+            // operating_point_idc: the spatial layers it has (bits 8 and up) and the temporal ones, all first. The level of all of them is enough for fewer
+            int spatial = cfg.SpatialLayers - point / cfg.TemporalLayers, temporal = cfg.TemporalLayers - point % cfg.TemporalLayers;
+            bw.WriteBits(points == 1 ? 0 : ((1 << spatial) - 1) << 8 | ((1 << temporal) - 1), 12);
             bw.WriteBits(cfg.SeqLevelIdx0, 5);
             if (cfg.SeqLevelIdx0 > 7) bw.WriteBits(cfg.SeqTier0, 1); // seq_tier; inferred 0 for the levels below 4.0
         }
@@ -381,7 +387,7 @@ public static class Av1SequenceHeaderWriter
             throw new ArgumentException("seq_tier 1 needs seq_level_idx above 7 (level 4.0): below it the tier bit is not coded.", nameof(cfg));
     }
 
-    private static int MinBitsForValue(int value)
+    internal static int MinBitsForValue(int value)
     {
         if (value < 0) throw new ArgumentOutOfRangeException(nameof(value));
         if (value == 0) return 1;

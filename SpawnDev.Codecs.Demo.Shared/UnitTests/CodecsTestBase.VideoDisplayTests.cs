@@ -87,6 +87,11 @@ public abstract partial class CodecsTestBase
                             var head = SpawnDev.Codecs.Video.Vp9.Vp9FrameHeaderParser.Parse(first);
                             if ((head.RenderWidth, head.RenderHeight) != (dw, dh)) failures.Add($"{what}: the frame's render size is {head.RenderWidth}x{head.RenderHeight}, not {dw}x{dh}");
                         }
+                        if (codec == VideoCodec.Av1)
+                        {
+                            var head = new SpawnDev.Codecs.Video.Av1.Decoder.Av1ObuParser().ParseTemporalUnit(first).First().Header;
+                            if ((head.RenderWidth, head.RenderHeight) != (dw, dh)) failures.Add($"{what}: the frame's render size is {head.RenderWidth}x{head.RenderHeight}, not {dw}x{dh}");
+                        }
                         if (OperatingSystem.IsBrowser() || !FfmpegOracle.IsAvailable()) continue;
                         string[] aspect = FfmpegOracle.Probe(file, ending, "-show_entries", "stream=sample_aspect_ratio", "-of", "csv=p=0").Trim().Replace("N/A", "1:1").Split(':');
                         double ratio = double.Parse(aspect[0]) / double.Parse(aspect[1]), asked = (double)dw * h / ((double)dh * w);

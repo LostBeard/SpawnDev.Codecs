@@ -150,7 +150,7 @@ public sealed class Av1ObuAssembleKernel : IDisposable
         tileOffsets[tileCount] = offset;
 
         int payload = bLen + (tileCount > 1 ? 1 : 0) + offset;
-        int frameObu = 1 + Leb128Length(payload) + payload;
+        int frameObu = (BlobInt32(blob, 16) >= 0 ? 2 : 1) + Leb128Length(payload) + payload;
         int candidates = BlobInt32(blob, 0);
         int chosen = 0;
         while (chosen < candidates - 1
@@ -171,7 +171,8 @@ public sealed class Av1ObuAssembleKernel : IDisposable
         int lebLen = Leb128Length(payload);
         int aOffset = tileOffsets[tileCount + 1];   // the chosen level: its TD + SH OBUs
         int aLen = tileOffsets[tileCount + 2];
-        int total = aLen + 1 + lebLen + payload;
+        int extension = BlobInt32(blob, 16), headBytes = extension >= 0 ? 2 : 1;   // -1: the stream has no layers
+        int total = aLen + headBytes + lebLen + payload;
         int i = idx.X;
         if (i == 0) outLen[0] = total;
         if (i >= total) return;
@@ -184,20 +185,20 @@ public sealed class Av1ObuAssembleKernel : IDisposable
         else
         {
             int j = i - aLen;
-            if (j == 0)
+            if (j < headBytes)
             {
-                value = FrameObuHeaderByte;
+                value = j > 0 ? extension : headBytes > 1 ? FrameObuHeaderByte | 4 : FrameObuHeaderByte;   // obu_extension_flag
             }
-            else if (j <= lebLen)
+            else if (j < headBytes + lebLen)
             {
-                int k = j - 1;
+                int k = j - headBytes;
                 int part = (payload >> (7 * k)) & 0x7F;
                 if (k < lebLen - 1) part |= 0x80;
                 value = part;
             }
             else
             {
-                int m = j - 1 - lebLen;
+                int m = j - headBytes - lebLen;
                 if (m < bLen)
                 {
                     value = blob[bOffset + m];

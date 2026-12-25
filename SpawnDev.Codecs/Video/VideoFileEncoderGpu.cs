@@ -233,6 +233,25 @@ public sealed record VideoFileEncodeOptions
     public bool Vp9ErrorResilient { get; init; }
     /// <summary>VP9: decoders can work on several frames at once (<see cref="Vp9EncoderGpu.FrameParallel"/>), for slightly larger files.</summary>
     public bool Vp9FrameParallel { get; init; }
+    /// <summary>AV1: a lost frame costs the frames after it no more than its picture, as nothing else of it is needed to read them, for larger files.</summary>
+    public bool Av1ErrorResilient { get; init; }
+    /// <summary>AV1: decoders can read several frames at once, as none needs what another ends with, for larger files.</summary>
+    public bool Av1FrameParallel { get; init; }
+    /// <summary>
+    /// AV1: temporal layers, 1 (none) to 6. With 2 every other frame, with 3 three of four, with 4 seven of eight are in the upper ones, which no frame of a lower one is predicted from: a server or a
+    /// player (<see cref="Av1.Decoder.Av1DecoderGpu.OperatingPoint"/>) can leave them out, for half, a quarter or an eighth of the frame rate and fewer bits. Larger files. Not with hidden frames.
+    /// </summary>
+    public int Av1TemporalLayers { get; init; } = 1;
+    /// <summary>
+    /// AV1: every so many frames after a key frame there is one that is coded without the frames before it, and none after it is predicted from those (an intra-only frame): from there on a
+    /// player that lost frames shows the right pictures again. Players cannot start or seek there, as at a key frame. Null: none.
+    /// </summary>
+    public int? Av1IntraOnlyInterval { get; init; }
+    /// <summary>
+    /// AV1: every so many frames after a key frame there is a switch frame (libaom's <c>sframe-dist</c>): it needs nothing of the frames before it but their pictures, and every later frame is
+    /// predicted from it or later ones, so that a player can change there from another encoding of the same film to this one. Null: none.
+    /// </summary>
+    public int? Av1SwitchFrameInterval { get; init; }
     /// <summary>
     /// Every this many frames (at least 2) the picture that many frames ahead is coded first, as a hidden frame that no player shows; the frames up to
     /// it are predicted from it too (alt-ref), not only from those before them. Null: no hidden frames. In VP8 that picture is coded again when its time comes, and
@@ -561,6 +580,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
             options.Av1Segments?.Check();
             CheckSegmentMap(options.Av1Segments?.Map, width, height, frameCount);
             options.Av1Superblocks?.Check();
+            if (options.Av1IntraOnlyInterval < 1 | options.Av1SwitchFrameInterval < 1) throw new ArgumentOutOfRangeException(nameof(options), "Av1IntraOnlyInterval and Av1SwitchFrameInterval are 1 frame and more.");
             CheckSuperblocks(options.Av1Superblocks, width, height, frameCount);
             Av1GrainEstimatorGpu.Check(options.Av1DenoiseLevel, nameof(VideoFileEncodeOptions.Av1DenoiseLevel), options.Av1FilmGrainIso != null || options.Av1FilmGrain != null, lossless: q == 0);
         }
@@ -577,6 +597,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
         }
         if (options.AltRefLevels is < 1 or > 5) throw new ArgumentOutOfRangeException(nameof(options), "AltRefLevels is 1 to 5.");
         if (options.AltRefLevels != 1 & !av1) throw new NotSupportedException("Several hidden frames at once (AltRefLevels) are for AV1 only.");
+        if (options.Av1TemporalLayers is < 1 or > Av1InterFrameEncoderGpu.MostTemporalLayers) throw new ArgumentOutOfRangeException(nameof(options), $"Av1TemporalLayers is 1 to {Av1InterFrameEncoderGpu.MostTemporalLayers}.");
+        if (options.Av1TemporalLayers > 1 && av1 & options.AltRefInterval != null) throw new NotSupportedException("Hidden frames (AltRefInterval) are predicted from in both directions: not with Av1TemporalLayers.");
         if (options.AltRefInterval is { } interval)
         {
             if (interval < 2) throw new ArgumentOutOfRangeException(nameof(options), "AltRefInterval is at least 2 frames.");
@@ -839,10 +861,15 @@ public sealed class VideoFileEncoderGpu : IDisposable
             _av1Inter.SegmentMapStart = 0;
             _av1Inter.Superblocks = vp8Options.Av1Superblocks;
             _av1Inter.SuperblockStart = 0;
+            _av1Inter.ErrorResilient = vp8Options.Av1ErrorResilient;
+            _av1Inter.FrameParallel = vp8Options.Av1FrameParallel;
+            _av1Inter.RenderSize = vp8Options.DisplaySize;
+            _av1Inter.SwitchFrame = false;
+            _av1Inter.TemporalLayer = 0;
             _av1Inter.FramesAhead = vp8Options.AltRefInterval == null ? 0 : vp8Options.AltRefLevels;
             _av1Inter.CompoundPrediction = vp8Options.AltRefInterval != null;
             _av1Inter.OrderHints = !(vp8Options.AltRefInterval >= Av1OrderHints.Reach);   // they cannot count farther
-            _av1Inter.Format = new Av1StreamFormat(Monochrome: vp8Options.Av1Monochrome, FullRange: format.FullRange, Chroma: format.Chroma, Color: format.Matrix == 2 ? null : (format.Primaries, format.Transfer, format.Matrix), ExtraBits: format.BitDepth - 8,
+            _av1Inter.Format = new Av1StreamFormat(TemporalLayers: vp8Options.Av1TemporalLayers, Monochrome: vp8Options.Av1Monochrome, FullRange: format.FullRange, Chroma: format.Chroma, Color: format.Matrix == 2 ? null : (format.Primaries, format.Transfer, format.Matrix), ExtraBits: format.BitDepth - 8,
                 FilmGrain: grain != null || denoiser != null);
         }
         if (av1) Av1Setup?.Invoke(_av1Inter!);
@@ -897,6 +924,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         // AV1: the superblocks' values are those of each frame (one frame's for all: both views have them)
         bool superblocksEach = av1 && EachFrame(vp8Options.Av1Superblocks, width, height);
         // with hidden frames: the picture alt-ref holds ahead of time (none: -1), inter frames since golden was refreshed
+        int layersFrom = 0;   // AV1: the frames after a key frame that the pattern of temporal layers starts at
         int altInterval = vp8Options.AltRefInterval ?? 0, altAt = -1, sinceGolden = 0;
         // no hidden frame is tried up to this picture: there is a scene cut before it
         int cutBefore = -1;
@@ -1008,11 +1036,31 @@ public sealed class VideoFileEncoderGpu : IDisposable
             else if (av1)
             {
                 var tiles = av1Tiles;
-                key = planned ?? (k == 0 || sinceKey >= keyInterval);
+                var between = Av1Between(sinceKey);
+                key = k == 0 || sinceKey >= keyInterval || between != Av1BetweenKind.IntraOnly && planned == true;
                 // before a frame that waits for its turn there is no key frame, which would take its place
                 bool settled = planned != null || coming.Count > 0;
                 _av1Inter!.FilmGrain = GrainAt(k);
                 int mostIntra = settled ? 100 : 50;
+                if (!key & between == Av1BetweenKind.IntraOnly)
+                {
+                    // as a key frame, for the bitrate too; but it is none, and no player starts here
+                    bool coded = false;
+                    n = keyBytes = await KeyFrameAsync(() =>
+                    {
+                        if (coded) _av1Inter!.UndoFrame();
+                        coded = true;
+                        return _av1Inter!.EncodeIntraOnlyFrameAsync(y.View, u.View, v.View, width, height, q, tiles, output.View);
+                    });
+                    longestInter = Math.Max(longestInter, n);
+                    layersFrom = sinceKey++;
+                    rate?.Coded(true, q, n);
+                    await StoreAsync(n, key: false, show: true);
+                    continue;
+                }
+                _av1Inter!.SwitchFrame = between == Av1BetweenKind.Switch;
+                if (between == Av1BetweenKind.Switch) layersFrom = sinceKey;
+                _av1Inter.TemporalLayer = Av1FramesAhead.TemporalLayer(sinceKey - layersFrom, vp8Options.Av1TemporalLayers);
                 if (!key) q = Av1FramesAhead.AtRatio(steps, InterQuantizer(), coming.Count > 0 ? Av1BetweenSteps : 1);
                 n = key ? 0 : await _av1Inter!.EncodeFrameAsync(y.View, u.View, v.View, width, height, q, tiles, output.View, maxIntraPercent: mostIntra);
                 if (!key && !settled && (n == 0 || n > KeyBytesAt(q))) key = true;   // a scene cut: the prediction is worth nothing
@@ -1033,7 +1081,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
                     }
                     // its reconstruction becomes the next inter frame's reference
                     n = keyBytes = await KeyFrameAsync(() => _av1Inter!.EncodeKeyFrameAsync(y.View, u.View, v.View, width, height, q, tiles, output.View, fpsNum, fpsDen));
-                    sinceKey = 0;
+                    sinceKey = layersFrom = 0;
                     cutBefore = -1;
                 }
                 else longestInter = Math.Max(longestInter, n);
@@ -1110,8 +1158,10 @@ public sealed class VideoFileEncoderGpu : IDisposable
             while (k > 0 && sinceKey < keyInterval)
             {
                 bool? planned = rate?.PlannedHidden;   // the second pass has those of the first
+                int due = NextBetween();   // frames until one that no hidden frame may wait at
+                if (due == 0) return;
                 // a group does not go past the next key frame
-                int next = Av1FramesAhead.Next(coming, k, vp8Options.AltRefLevels, Math.Min(Math.Min(k + altInterval, frameCount), k + keyInterval - sinceKey) - 1);
+                int next = Av1FramesAhead.Next(coming, k, vp8Options.AltRefLevels, Math.Min(Math.Min(k + altInterval, frameCount), k + Math.Min(due, keyInterval - sinceKey)) - 1);
                 if (next < 0 || !(planned ?? k > cutBefore)) return;
                 await LoadAsync(next);
                 int at = Av1FramesAhead.AtRatio(steps, InterQuantizer(), Av1AheadSteps[Math.Min(coming.Count, Av1AheadSteps.Length - 1)]);
@@ -1145,6 +1195,14 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 LastFramesAhead.Add(next);
             }
         }
+
+        // AV1: what stands so many frames after a key frame
+        Av1BetweenKind Av1Between(int after) => after > 0 && vp8Options.Av1IntraOnlyInterval is { } intra && after % intra == 0 ? Av1BetweenKind.IntraOnly
+            : after > 0 && vp8Options.Av1SwitchFrameInterval is { } switches && after % switches == 0 ? Av1BetweenKind.Switch : Av1BetweenKind.Inter;
+
+        // the frames until the next one that takes every reference
+        int NextBetween() => Math.Min(Until(vp8Options.Av1IntraOnlyInterval), Until(vp8Options.Av1SwitchFrameInterval));
+        int Until(int? interval) => interval is { } n ? (n - sinceKey % n) % n : int.MaxValue;
 
         // the last key frame's bytes, at the quantizer of the frame it is compared with
         double KeyBytesAt(int at) => at == keyQ ? keyBytes : VideoRateControl.KeyBytesAt(keyBytes, steps[keyQ], steps[at]);
