@@ -105,7 +105,18 @@ public abstract partial class CodecsTestBase
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_DistanceWeights_DecodesToTheReconstruction() => Av1FramesAheadAsync("weights");
 
-    private async Task Av1FramesAheadAsync(string kind)
+    /// <summary>
+    /// The frames of <see cref="Av1InterFrameEncoder_FramesAhead_DecodeToTheReconstruction"/> with both vectors of a block of two references by their real price (PairVectors), and all
+    /// vectors chosen again behind the other choices (VectorsAgain): blocks do take other vectors than the search's.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_PairVectors_DecodeToTheReconstruction() => Av1FramesAheadAsync("", byPrice: true);
+
+    /// <summary>The same of a fade, where skip_mode says most of what is between two frames.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_PairVectors_InAFade_DecodeToTheReconstruction() => Av1FramesAheadAsync("a fade", byPrice: true);
+
+    private async Task Av1FramesAheadAsync(string kind, bool byPrice = false)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);
@@ -153,6 +164,8 @@ public abstract partial class CodecsTestBase
                     enc.CompoundPrediction = pairs;
                     enc.DistanceWeights = kind == "weights";
                     enc.TransformedCosts = name.Contains("transformed costs");
+                    if (byPrice) enc.ToolPrices = enc.PairVectors = enc.VectorsAgain = true;
+                    int others = 0;   // blocks with other two vectors than the search found
                     enc.Format = format;
                     var units = new List<byte[]>();
                     var recons = new byte[frames][];
@@ -180,6 +193,7 @@ public abstract partial class CodecsTestBase
                             flags += skipBlocks;
                             flagged += skipUnits;
                             weighted += await enc.CountWeightedAsync();
+                            if (byPrice) others += await enc.CountPairVectorChoicesAsync();
                             if (enc.LastSyntax.SkipModes != skipBlocks > 0) failures.Add($"{what}: frame {f} has {skipBlocks} blocks with skip_mode and says {enc.LastSyntax}");
                             small += n[4] + n[6];
                             if (waiting > 0) both += n[3];
@@ -231,6 +245,8 @@ public abstract partial class CodecsTestBase
                     if (small == 0 && !fade && !name.StartsWith("16x16")) failures.Add($"{what}: no 8x8 block predicts from a frame ahead");
                     if (kind != "weights" ? weighted > 0 : weighted <= (fade ? both / 4 : 0)) failures.Add($"{what}: {weighted} blocks weight their two references");
                     if (!enc.OrderHints & flags > 0 | kind == "a fade" & flags == 0) failures.Add($"{what}: {flags} blocks with skip_mode");
+                    if (byPrice) Console.WriteLine($"[report] {acc.AcceleratorType}: {what}: {others} times a block of two references took other vectors, {flags} blocks with skip_mode");
+                    if (byPrice & pairs & q > 0 && others == 0) failures.Add($"{what}: no block of two references took other vectors than the search's");
                     if (units.Count != frames) failures.Add($"{what}: {units.Count} temporal units, {frames} frames");
                     using var dec = new Av1DecoderGpu(acc);
                     for (int f = 0; f < units.Count; f++)
