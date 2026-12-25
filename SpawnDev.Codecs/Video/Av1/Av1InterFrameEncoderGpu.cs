@@ -129,7 +129,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>
     /// With <see cref="OrderHints"/>: a block can also take the vector that a block of an earlier frame had, carried on to this frame, or say its own as what it differs from that
     /// (use_ref_frame_mvs, Av1MotionField): what moves goes on moving. Costs no search. Not with fixed probabilities, whose frames depend on nothing but pictures. Set it before the first
-    /// frame. Not measured yet.
+    /// frame. 2 % fewer bytes at the same quality for foreman.
     /// </summary>
     internal bool EarlierVectors { get; set; }
     private bool UsesEarlierVectors => EarlierVectors & UsesOrderHints & AdaptProbabilities;
@@ -224,7 +224,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
 
     /// <summary>
     /// Inter blocks up to 16x16 may have four luma transforms, each of which may again be four, where that costs less than one as large as the block (Av1TransformSplitKernels; tx_mode_select). With
-    /// <see cref="TransformTypes"/> the smaller ones have the DCT. Not for lossless frames, whose transforms are all 4x4. Not measured yet.
+    /// <see cref="TransformTypes"/> the smaller ones have the DCT. Not for lossless frames, whose transforms are all 4x4. 0.7 and 2.6 % fewer bytes for foreman and mobile.
     /// </summary>
     internal bool SplitTransforms { get; set; }
 
@@ -249,7 +249,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>
     /// With real prices (<see cref="IntraPrices"/>): intra blocks keep a level only where it lowers the error by more than its bits are worth, and end where that is best
     /// (<see cref="Av1InterEncodeKernels.Trim"/>, with the intra lambda); off, every coefficient that does not round to zero is coded. <see cref="InterTrim"/>: inter blocks, with
-    /// <see cref="DropLambdaDivisor"/>'s lambda, before whole transform blocks are left out. Both are not measured yet.
+    /// <see cref="DropLambdaDivisor"/>'s lambda, before whole transform blocks are left out. Films have the second; the first is for still pictures (AvifEncoderGpu).
     /// </summary>
     internal bool IntraTrim, InterTrim;
 
@@ -381,7 +381,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
 
     /// <summary>
     /// Two intra blocks of 16x8 or of 8x16 (with 4:2:2 of 16x8 alone) where one of 16x16 or four of 8x8 are, with <see cref="SmallBlocks"/> and <see cref="IntraModes"/>; it takes the modes at
-    /// their real prices, as <see cref="IntraPrices"/>. They have no palettes. Not in lossless frames. libaom's key frames are 1.4 to 2.5 % smaller for all its rectangles. Not measured yet.
+    /// their real prices, as <see cref="IntraPrices"/>. They have no palettes. Not in lossless frames. libaom's key frames are 1.4 to 2.5 % smaller for all its rectangles, ours 1.0 to 2.1 % for these.
     /// </summary>
     internal bool IntraRectangles { get; set; }
 

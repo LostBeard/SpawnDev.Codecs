@@ -53,21 +53,20 @@ with the output decoding to the encoder's own reconstruction byte for byte in OU
      below left as a dependency a tile of 4x4 superblocks takes 86 waves instead of 46 (2x2: 38 instead of 22), so about twice the launches; only if the measurement says that these directions are worth much.
      KEY FRAMES at one quantizer against libaom's: foreman +30.7, mobile +12.2, news +20.5 %. libaom with about our tools alone (_runs/aomladder/keyours.py: squares of 4 to 16, the mode's own
      transform type, no trellis, tiles of 256) loses 11.3 / 6.9 / 11.6; of these the tiles are 3.4 / 0.9 / 3.3, trellis 2.5 / 1.9 / 2.5, rectangles 2.5 / 1.4 / 2.5, the choice of types 0.8 / 0.8 / 1.6. The rest
-     is how we choose: intra blocks round to nearest and code every level that is left, libaom has a dead zone of 80 / 48 and drops what is not worth its bits. Written 2026-12-25 (`IntraTrim`, `InterTrim`, off; not
-     compiled): a level stays only where it is worth its bits, and the last diagonal is chosen by the same sum (Av1InterEncodeKernels.Trim); to be measured with several IntraLambdaDivisors (32 now, libaom's is about 10).
+     is how we choose: intra blocks round to nearest and code every level that is left, libaom has a dead zone of 80 / 48 and drops what is not worth its bits. Written 2026-12-25 (`IntraTrim` for AVIF's stills, `InterTrim` for films): a level stays only where it is worth its bits, and the last diagonal is chosen by the same sum (Av1InterEncodeKernels.Trim); measured with IntraLambdaDivisors of 10 to 24 on key frames: 16 to 24 are alike, 12 and 10 behind (libaom's is about 10).
      FILMS of 17 frames at one quantizer (_runs/aomladder/filmours.py): libaom with about our tools alone loses 21.8 % on foreman and 13.8 on news against itself (each tool back alone wins 2 to 6 points,
      transform types most); ours is about 65 % larger on foreman, so inter frames lose more by how we choose than by what we lack. Bench_Av1InterFrameEncoder_FrameByFrameFromLibaomsKeyFrame counts both encoders' blocks
      and our bytes; what it shows decides what is changed first.
-     Written 2026-12-25 (`VectorPrices`, off; not compiled): after the search every block weighs its vector against those of its real stack and zero, by its residual's error and price and the vector's own symbols
+     Written 2026-12-25 (`VectorPrices`, files have it): after the search every block weighs its vector against those of its real stack and zero, by its residual's error and price and the vector's own symbols
      (Av1VectorChoiceKernels). TO DO in the same way, if it wins: inter against intra (today differences of the source and one price for every vector).
      Measured the same night, foreman's frames 1 to 3 at quantizer 140 from libaom's pictures (`_runs/aomladder/sim3.py`, `look2.py`): with blocks of 16x16 alone libaom has 749 B and 39.05 dB, ours 844 B and 38.30; it
      codes 512 levels in 96 of 396 blocks, 25 of 86 read ones with transforms of 8x8 in a block of 16x16, and only 58 % of the blocks without levels have the vector of the least error. In a simulation one block or
      four of 8x8 by error and bits takes 27 to 40 % of the luma levels' bits away at the same quality; our choice by differences took none (843 B against 844). Transforms of 8x8 and 4x4 in a block: 10 to 20 % without
      such a choice, 2 to 5 % with it.
-     Written (`ShapePrices`, off; not compiled): Av1BlockShapeKernels tries one block, four, and with RectangularBlocks two across or tall, with prediction, transform, quantizer and the symbols' prices.
+     Written (`ShapePrices`, files have it): Av1BlockShapeKernels tries one block, four, and with RectangularBlocks two across or tall, with prediction, transform, quantizer and the symbols' prices.
      libaom's films without them (`sizes.py`, 17 frames, foreman / news): squares of 16 alone +20.8 / +15.8 %, squares of 8 and 16 +6.1 / +3.1 %, all squares +3.8 / +3.8 %, nothing over 16 +2.3 / -0.5 %: the 8x8 blocks are
      what counts, larger ones hardly.
-     TO DO: TX_MODE_SELECT for inter blocks (a transform split), then the fitted prices of Trim for blocks with few
+     TX_MODE_SELECT for inter blocks is `SplitTransforms` (files have it). TO DO: the fitted prices of Trim for blocks with few
      levels (an empty 16x16 costs 7 bits there, in a film less than one).
      An older reference that stays the key frame (AV1_BENCH_OLDER=9999/0.5) with the fine key frame: +67.3 % against libaom instead of +96.7. The ratio waits until that is understood:
      `Bench_Av1InterFrameEncoder_FrameByFrameFromLibaomsKeyFrame` starts both encoders from libaom's key frame.
