@@ -76,6 +76,7 @@ public sealed class Av1DecoderGpu : IDisposable
     internal Av1DecodePipelineGpu Pipeline => _pipe;
     private readonly Av1ObuParser _parser = new();
     private MemoryBuffer1D<byte, Stride1D.Dense>? _out;
+    private bool _damaged;   // a frame did not decode, and no key frame or intra-only frame came since
 
     /// <summary>How large a frame may be (<see cref="DecodeLimits.MaxPixels"/>). A larger one is refused with a <see cref="DecodeLimitException"/> before memory is taken for it.</summary>
     public DecodeLimits Limits { get; set; } = DecodeLimits.Default;
@@ -122,6 +123,7 @@ public sealed class Av1DecoderGpu : IDisposable
 
     /// <summary>Decode one packet (a temporal unit: an IVF frame, WebM block or MP4 sample). Returns its picture, or null
     /// when the packet shows nothing.</summary>
+    /// <exception cref="InvalidDataException">The packet is damaged. Behind a packet that threw, inter frames throw too until the next key frame or intra-only frame.</exception>
     public async Task<Av1VideoFrame?> DecodePacketAsync(ReadOnlyMemory<byte> packet)
     {
         var format = await DecodeCoreAsync(packet);
@@ -161,6 +163,29 @@ public sealed class Av1DecoderGpu : IDisposable
     {
         if (tu.IsEmpty) return null;
         await _pipe.EnsureKernelsAsync();
+        try { return await DecodeFramesAsync(tu); }
+        catch
+        {
+            _damaged = true;
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// A frame behind one that did not decode. Inter frames would predict from pictures that are not those of their stream, and are refused; a key frame or an intra-only frame begins anew: what the
+    /// slots held before is forgotten (libaom: need_resync).
+    /// </summary>
+    private void Resync(Av1FrameHeader h)
+    {
+        if (h.FrameType is not (Av1FrameType.Key or Av1FrameType.IntraOnly) || h.PrimaryRefFrame != Av1FrameHeader.PrimaryRefNone)
+            throw new InvalidDataException("AV1: a frame before this one did not decode; the stream goes on at the next key frame or intra-only frame.");
+        _pipe.ForgetReferences();
+        var slots = _parser.References.Slots;
+        for (int i = 0; i < slots.Length; i++) slots[i] = new Av1RefSlot();
+    }
+
+    private async Task<Av1PictureFormat?> DecodeFramesAsync(ReadOnlyMemory<byte> tu)
+    {
         Av1PictureFormat? shown = null;
         // frames one at a time: a frame header reads the reference state its predecessors left
         foreach (var f in _parser.ParseTemporalUnit(tu))
@@ -170,12 +195,17 @@ public sealed class Av1DecoderGpu : IDisposable
             if (h.ShowExistingFrame)
             {
                 _pipe.ShowExistingFrame(h.FrameToShowMapIdx);
-                if (h.FrameType == Av1FrameType.Key) _pipe.ShowExistingKeyFrame(h.FrameToShowMapIdx);
+                if (h.FrameType == Av1FrameType.Key)
+                {
+                    _pipe.ShowExistingKeyFrame(h.FrameToShowMapIdx);
+                    _damaged = false;   // every slot has the key frame now
+                }
                 await _pipe.FilmGrainAsync(h.FilmGrain, sh);
                 shown = Pack(sh);
             }
             else
             {
+                if (_damaged) Resync(h);
                 Limits.CheckPixels("AV1 frame", Math.Max(h.UpscaledWidth, h.FrameWidth), h.FrameHeight);
                 int err = await _pipe.ParseFrameAsync(tu, f, sh, _parser.References);
                 if (err == 0) err = await _pipe.ReconstructAsync();
@@ -186,6 +216,7 @@ public sealed class Av1DecoderGpu : IDisposable
                 await _pipe.SuperresAsync();
                 await _pipe.LoopRestorationAsync();
                 _pipe.EndFrame();
+                _damaged = false;
                 if (h.ShowFrame)
                 {
                     await _pipe.FilmGrainAsync(h.FilmGrain, sh);

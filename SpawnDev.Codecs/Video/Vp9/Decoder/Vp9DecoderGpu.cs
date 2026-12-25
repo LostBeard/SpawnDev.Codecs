@@ -150,6 +150,7 @@ public sealed class Vp9DecoderGpu : IDisposable
 
     /// <summary>Decode one packet (a WebM block or IVF frame; superframes included). Returns its picture, or null when the
     /// packet shows nothing (hidden frames only).</summary>
+    /// <exception cref="InvalidDataException">The packet is damaged. Behind a packet that threw, inter frames throw too until the next key frame or intra-only frame.</exception>
     public async Task<Vp9VideoFrame?> DecodePacketAsync(ReadOnlyMemory<byte> packet)
     {
         int show = await DecodePacketCoreAsync(_pipe, packet);
@@ -221,11 +222,19 @@ public sealed class Vp9DecoderGpu : IDisposable
         }
         DeviceTransfer.Upload(_packet.View, packet.Span);   // the compressed packet (necessary input)
         int show = -1;
-        foreach (var (offset, length) in Vp9Packets.Split(packet.Span))
+        try
         {
-            var h = await pipe.DecodeFrameAsync(packet.Slice(offset, length), _packet.View, offset);
-            if (h.ShowExistingFrame) show = h.FrameToShowBuffer;
-            else if (h.ShowFrame) show = h.NewBuffer;
+            foreach (var (offset, length) in Vp9Packets.Split(packet.Span))
+            {
+                var h = await pipe.DecodeFrameAsync(packet.Slice(offset, length), _packet.View, offset);
+                if (h.ShowExistingFrame) show = h.FrameToShowBuffer;
+                else if (h.ShowFrame) show = h.NewBuffer;
+            }
+        }
+        catch
+        {
+            pipe.Abandon();
+            throw;
         }
         return show;
     }
