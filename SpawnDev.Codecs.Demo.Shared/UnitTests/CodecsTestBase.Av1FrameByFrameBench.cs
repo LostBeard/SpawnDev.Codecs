@@ -1,0 +1,95 @@
+// SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
+//
+// Where the AV1 inter encoder's bytes go, frame by frame, beside libaom's: a measurement (CODECS_BENCH=1), desktop only. Both start from the same picture, libaom's own key frame
+// (far finer than the frames after it, see AV1_BENCH_KEYSTEPS in CodecsTestBase.Av1EncoderBench.cs), and code the frames after it at one quantizer index. The first of them has
+// nothing but that key frame to predict from on either side: its bytes and its PSNR compare the encoders themselves. (Ours starts with the default probabilities there, libaom with
+// what its key frame left.)
+//
+// Reported for each frame: bytes and luma PSNR, ours the levels of its filters, the 16x16 positions that are one block and that are smaller ones, inter and intra, and the blocks with
+// coefficients. AV1_BENCH_CLIP: a video of one's own, its sides multiples of 8 (a reference has the picture's own layout then); AV1_BENCH_FRAMES (default 4, with the key frame);
+// AV1_BENCH_Q: the quantizer index (default 140, libaom's crf 35); AV1_BENCH_CONFIGS: parts of the configurations' names.
+
+using System.Globalization;
+using ILGPU.Runtime;
+using SpawnDev.Codecs.Video;
+using SpawnDev.Codecs.Video.Av1;
+using SpawnDev.UnitTesting;
+using static SpawnDev.Codecs.Demo.Shared.UnitTests.TestHelpers;
+
+namespace SpawnDev.Codecs.Demo.Shared.UnitTests;
+
+public abstract partial class CodecsTestBase
+{
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task Bench_Av1InterFrameEncoder_FrameByFrameFromLibaomsKeyFrame()
+    {
+        RequireBenchmarks();
+        FfmpegOracle.RequireAvailable();
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        try
+        {
+            RequireFeatures(acc, SerialStreamKernels);
+            int count = int.Parse(Environment.GetEnvironmentVariable("AV1_BENCH_FRAMES") ?? "4", CultureInfo.InvariantCulture);
+            int q = int.Parse(Environment.GetEnvironmentVariable("AV1_BENCH_Q") ?? "140", CultureInfo.InvariantCulture);
+            var only = (Environment.GetEnvironmentVariable("AV1_BENCH_CONFIGS") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries);
+            Av1InterFrameEncoderGpu Files(Action<Av1InterFrameEncoderGpu>? set = null)
+            {
+                var e = VideoFileEncoderGpu.NewAv1Encoder(acc);
+                set?.Invoke(e);
+                return e;
+            }
+            // as files have it, but for what only a new encoder can be told: no filter after the loop filter, or no blocks smaller or larger than 16x16
+            Av1InterFrameEncoderGpu Less(bool restoration, bool sizes) => new(acc)
+            {
+                FilterIntra = true, IntraEdgeFilter = true, AdaptProbabilities = true, Palette = true, IntraPrices = true, HighPrecisionVectors = true, InterpolationFilters = true,
+                InterDeadZone = Av1ForwardQuantizerGpu.DeadZone(80, 48), DropLambdaDivisor = 16, Cdef = restoration, Restoration = restoration,
+                SmallBlocks = sizes, LargeBlocks = sizes, LargeTransforms = sizes, Intra4x4 = sizes,
+            };
+            var configs = new List<(string Name, Func<Av1InterFrameEncoderGpu> Make)>
+            {
+                ("as files have it", () => Files()),
+                ("no filters", () => { var e = Less(restoration: false, sizes: true); e.LoopFilterLevel = 0; return e; }),
+                ("no CDEF, no restoration", () => Less(restoration: false, sizes: true)),
+                ("drop divisor 8", () => Files(e => e.DropLambdaDivisor = 8)),
+                ("drop divisor 4", () => Files(e => e.DropLambdaDivisor = 4)),
+                ("16x16 blocks alone", () => Less(restoration: true, sizes: false)),
+                ("newer tools for one reference", () => Files(e => e.TransformTypes = e.RectangularBlocks = e.OverlappedBlocks = e.IntraTypes = e.DualFilters = true)),
+            };
+            using var layouts = new Av1KeyframeEncoderGpu(acc) { TileSizeSuperblocks = VideoFileEncoderGpu.Av1TileSuperblocks };   // its tile layout only
+            foreach (var (name, w, h, clip) in Vp8BenchClips(count, "AV1_BENCH_CLIP"))
+            {
+                if (w % 8 != 0 || h % 8 != 0) throw new ArgumentException($"{name} is {w}x{h}: this measurement needs multiples of 8.");
+                var tiles = layouts.GetTileLayout(w, h);
+                byte[] obu = FfmpegOracle.EncodeVideoI420(clip, w, h, ".obu", new[] { "-c:v", "libaom-av1", "-crf", $"{q / 4}", "-b:v", "0", "-usage", "good", "-cpu-used", "4",
+                    "-lag-in-frames", "0", "-aq-mode", "0", "-aom-params", "deltaq-mode=0", "-g", "9999" });
+                var shown = FfmpegOracle.DecodeVideoI420(obu, ".obu", w, h);
+                var sizes = FfmpegOracle.Probe(obu, ".obu", "-show_entries", "packet=size", "-of", "csv=p=0")
+                    .Split(new[] { '\n', '\r', ',' }, StringSplitOptions.RemoveEmptyEntries).Select(s => int.Parse(s, CultureInfo.InvariantCulture)).ToList();
+                if (shown.Count != clip.Count || sizes.Count != clip.Count) throw new Exception($"libaom: {sizes.Count} packets and {shown.Count} pictures for {clip.Count} frames");
+                double Psnr(int f, byte[] picture) => LumaPsnr(new List<byte[]> { clip[f] }, new List<byte[]> { picture }, w, h);
+                Console.WriteLine(FormattableString.Invariant($"[report] {acc.AcceleratorType}: {name}, {w}x{h}, quantizer index {q}; libaom's key frame: {sizes[0]} B, {Psnr(0, shown[0]):F2} dB; then ")
+                    + string.Join(", ", Enumerable.Range(1, clip.Count - 1).Select(f => FormattableString.Invariant($"{sizes[f]} B {Psnr(f, shown[f]):F2} dB"))));
+
+                using var start = acc.Allocate1D(shown[0]);
+                foreach (var (config, make) in configs)
+                {
+                    if (only.Length > 0 && !only.Any(config.Contains)) continue;
+                    using var enc = make();
+                    await enc.WarmUpAsync();
+                    enc.SetReference(start.View, w, h, q, tiles);
+                    for (int f = 1; f < clip.Count; f++)
+                    {
+                        var (y, u, v) = Vp8BenchPlanes(clip[f], w, h);
+                        int bytes = (await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles)).Length;
+                        double psnr = Psnr(f, await enc.ReadReconAsync());
+                        int[] at = await enc.CountPositionsAsync(), blocks = await enc.CountBlocksAsync(), coded = await enc.CountCodedBlocksAsync();
+                        Console.WriteLine(FormattableString.Invariant($"[report] {config}, frame {f}: {bytes} B ({100.0 * bytes / sizes[f] - 100:+0;-0;0} %), {psnr:F2} dB ({psnr - Psnr(f, shown[f]):+0.00;-0.00;0.00}); ")
+                            + $"levels {enc.LastFilterLevels.Luma}/{enc.LastFilterLevels.Chroma}, CDEF {(enc.LastCdef is { } c ? string.Join(" ", c.Sets.Select(s => $"{s.YPri}/{s.YSec}")) : "none")}; "
+                            + $"positions inter {at[0]} + {at[1]} split, intra {at[2]} + {at[3]} split; blocks 8 to 64: {string.Join(" ", blocks)}, coded {string.Join(" ", coded)}");
+                    }
+                }
+            }
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+}

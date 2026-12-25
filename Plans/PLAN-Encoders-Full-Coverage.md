@@ -41,7 +41,10 @@ with the output decoding to the encoder's own reconstruction byte for byte in OU
    - [ ] R5 crf that gives libvpx's / libaom's quality. First the measurement: `Bench_VideoFileEncoder_Vp8 / Vp9 / Av1_QualityOfCrf` (which quantizer gives the PSNR of ffmpeg's crf N; key
      frames finer by `KeyStepRatio`, default 1, worth it?). Then `VideoFileEncodeOptions.Crf` from its numbers; `QIndex` stays one quantizer for every frame. Bench written 2026-12-23, not run yet.
      2026-12-25, READ FROM LIBAOM'S HEADERS (foreman_cif, 17 frames, one pass, no frames ahead, crf 15 / 25 / 35 / 48): its key frame's step is 0.25 / 0.23 / 0.21 / 0.16 of the other frames' (quantizer index
-     10 / 19 / 39 / 80 against 60 / 100 / 140 / 192), and at crf 35 the key frame has half of all bytes. So `KeyStepRatio` belongs at 4 to 6, not at 1.25; the AV1 bench has AV1_BENCH_KEYSTEPS for it.
+     10 / 19 / 39 / 80 against 60 / 100 / 140 / 192), and at crf 35 the key frame has half of all bytes. The AV1 bench has AV1_BENCH_KEYSTEPS for it. MEASURED (foreman_cif, 17 frames, files' tools, Velocity): a ratio of 0.25 makes OUR files 20.6 % LARGER at the same quality (+96.7 %
+     against libaom instead of +65.3 %): the inter frames get only 3 to 5 % smaller and the clip 0.3 to 1.0 dB better, so they do not hold on to the key frame's quality. libaom's first inter frame at crf 35 takes
+     674 bytes at 39.5 dB from a key frame of 45.2 dB; its GOLDEN (slot 0) stays the key frame for all 16 frames, no pairs, one interpolation filter a frame. So the ratio waits until that is understood:
+     `Bench_Av1InterFrameEncoder_FrameByFrameFromLibaomsKeyFrame` starts both encoders from libaom's key frame.
      libvpx, the same clip: VP9's key frame has exactly 0.25 of the step at every crf, its golden frames (the 8th, 10th, 16th) 0.50; VP8's golden frame, every 7th as ours, has quantizer index 8 to 14 where
      the frames around it have 19 to 88 (1 Mbit/s). Ours gave golden frames no finer step: `GoldenStepRatio` (1), in the crf bench as `4/2`. The bitrate modes have 1.25 for key frames
      (`RateKeyStepRatio`). To decide by the benches: all three ratios. `KeyBytesAt` (scene cuts) took the key frame's bytes to fall by step^-1.2; ours fall by step^-0.8 (four clips,
