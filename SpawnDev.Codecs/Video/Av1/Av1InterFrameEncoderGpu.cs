@@ -471,7 +471,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _tables;   // the decoder's, for the prediction (a binding of its own)
 
     // per picture size and tile grid
-    private (int, int, int, int, bool, int, ChromaSampling, bool, int, bool, bool, bool) _key = (-1, 0, 0, 0, false, 0, ChromaSampling.Yuv420, false, 0, false, false, false);
+    private (int, int, int, int, bool, int, ChromaSampling, bool, int, bool, bool, bool, bool, bool) _key = (-1, 0, 0, 0, false, 0, ChromaSampling.Yuv420, false, 0, false, false, false, false, false);
     private bool _neutralChroma;   // still to set: the chroma of a stream that has none
     private Av1FrameSeqEncodeParams _p;
     private int _tileStride, _scratchIntLen, _intraScratchAt;
@@ -2424,7 +2424,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _source = null;
         _sourceLuma = _referenceLuma = _half = _quarter = null;
         _hasReference = false;
-        _key = (-1, 0, 0, 0, false, 0, ChromaSampling.Yuv420, false, 0, false, false, false);
+        _key = (-1, 0, 0, 0, false, 0, ChromaSampling.Yuv420, false, 0, false, false, false, false, false);
     }
 
     /// <inheritdoc/>
