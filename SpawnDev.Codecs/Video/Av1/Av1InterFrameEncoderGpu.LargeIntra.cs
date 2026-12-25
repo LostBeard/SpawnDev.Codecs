@@ -27,6 +27,7 @@ internal sealed partial class Av1InterFrameEncoderGpu
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1ResidualArgs> _largeIntraCost = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs> _largeIntraChoose = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs> _largeIntraReconstruct = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs> _largeIntraPick = null!;
     private Task? _largeIntraLoad, _inverseLoad, _coefficientsLoad;
 
     private MemoryBuffer1D<int, Stride1D.Dense>? _largeIntraWork, _largeIntraBlocks, _largeIntraScratch, _largeIntraRecords, _largeIntraInverse;
@@ -47,6 +48,7 @@ internal sealed partial class Av1InterFrameEncoderGpu
             async () => _largeIntraChoose = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 ArrayView<int>, ArrayView<int>, Av1ResidualArgs>(Av1LargeIntraKernels.ChooseKernel),
             async () => _largeIntraReconstruct = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs>(Av1LargeIntraKernels.ReconstructKernel),
+            async () => _largeIntraPick = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs>(Av1LargeIntraKernels.PickKernel),
             LoadInverseAsync,
             LoadCoefficientsAsync);
     }
@@ -117,6 +119,14 @@ internal sealed partial class Av1InterFrameEncoderGpu
         for (args.FirstStep = 0; args.FirstStep < threads; args.FirstStep += _largeIntraThreads)
         {
             _largeIntraCost(new Index1D(Math.Min(_largeIntraThreads, threads - args.FirstStep)), _largeIntraWork.View, _largeIntraBlocks!.View, _intraTables.View, _coefs!.View, _largeIntraLevels!.View, args);
+            await pacer.LaunchedAsync();
+        }
+        if ((args.Modes & Av1InterEncodeKernels.WithDepths) != 0)
+        {
+            _largeIntraPick(new Index1D(blocks), _largeIntraBlocks!.View, _intraTables.View, _mi!.View, _xfInt!.View, args);
+            await pacer.LaunchedAsync();
+            (args.FirstStep, args.LastStep, args.Quarter) = (Av1InterEncodeKernels.IntraSteps, Av1InterEncodeKernels.IntraSteps + 1, 1);
+            _intraResidual(new Index1D(blocks), _source!.View, _frame!.View, _coefs!.View, _xfInt.View, _xfShort!.View, _intraTables.View, _mi.View, _intraLevels!.View, args);
             await pacer.LaunchedAsync();
         }
         _largeIntraChoose(new Index1D(blocks), _frame!.View, _coefs!.View, _largeIntraWork.View, _largeIntraBlocks!.View, _largeIntraRecords!.View, _intraTables.View, _mi!.View, _xfInt!.View, args);

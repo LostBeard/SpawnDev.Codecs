@@ -299,6 +299,17 @@ internal static class Av1TransformSplitKernels
             }
             else if (tx != largest & ((row | col) & 1) == 0) Atomic.Add(ref count[tx == 0 ? 1 : 0], 1);
         }
+        else if (bsize == Av1InterEncodeKernels.Block32x32 & mi[m + Av1Mi.RefFrame] == 0 & mi[m + Av1Mi.InterTxSize] == 2)
+        {
+            int origin = mi[m + Av1Mi.Origin];
+            for (int k = 0; k < 4; k++)
+            {
+                int fromRow = (origin >> 16) + (k >> 1) * 4, fromCol = (origin & 0xFFFF) + (k & 1) * 4;
+                Av1InterEncodeKernels.SlotOf(p, fromRow, fromCol, coefStride, out _, out int slot);
+                coded |= coefs[Av1FrameSequentialEncodeKernel.ContextAt(p, slot, 0, fromRow, fromCol)] != 0;
+            }
+            if (origin == ((row << 16) | col)) Atomic.Add(ref count[2], 1);
+        }
         mi[m + Av1Mi.Skip] = coded ? 0 : 1;
     }
 

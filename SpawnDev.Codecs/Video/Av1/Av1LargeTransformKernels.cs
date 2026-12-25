@@ -545,7 +545,7 @@ internal static class Av1LargeTransformKernels
         if (!((miRow < tile.TileMiRowEnd) & (miCol < tile.TileMiColEnd) & (miRow < p.FrameMiRows) & (miCol < p.FrameMiCols))) return;
         int cell = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride, log2 = Av1InterEncodeKernels.BlockLog2(mi, cell);
         if (log2 < 2 || mi[cell + Av1Mi.Skip] != 0) return;
-        bool intra = mi[cell + Av1Mi.RefFrame] == 0;   // (its luma transform has no other type at this size)
+        bool intra = mi[cell + Av1Mi.RefFrame] == 0;
 
         int part = slot & ((1 << (2 * log2 - 2)) - 1);
         miRow = mi[cell + Av1Mi.Origin] >> 16; miCol = mi[cell + Av1Mi.Origin] & 0xFFFF;
@@ -555,13 +555,30 @@ internal static class Av1LargeTransformKernels
         var room = sym.SubView(slotBase + header + 1, share);   // the slot's part: as many entries as the view has
         var tileCoefs = coefs.SubView((long)g * s.CoefStride, s.CoefStride);
         var lv = levels.SubView((long)t * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength);
-        int planes = Av1InterEncodeKernels.Planes(p);
-        for (int plane = 0; plane < planes; plane++)
+        // an intra block's luma may have four transforms of 16x16, each of a type of its own; as large as the block it has no other type than DCT_DCT
+        int first = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride, more = intra & log2 == 2 & mi[first + Av1Mi.InterTxSize] == 2 ? 3 : 0, planes = Av1InterEncodeKernels.Planes(p);
+        for (int k = 0; k < planes + more; k++)
         {
-            int skipContext = Av1FrameSequentialEncodeKernel.GetTxbSkipContext(tileCoefs, tile, sbCols, plane, miRow, miCol, 2 << log2, 2 << log2);
-            int signContext = Av1FrameSequentialEncodeKernel.GetDcSignContext(tileCoefs, tile, sbCols, plane, miRow, miCol, 2 << log2, 2 << log2);
-            Coefficients<Av1SlotShare>(tab, coefs, levelsAt + BlockAt(p, block, log2) + PlaneOffset(p, log2, plane), false, room, 0, ref n, from, lv,
-                WidthOf(p, log2, plane), HeightOf(p, log2, plane), plane, skipContext, signContext, intra ? 0 : InterType(plane, 8 << log2));
+            int plane = k < more ? 0 : k - more, unit = k <= more ? k : 0, units4 = 2 << log2, w = WidthOf(p, log2, plane), h = HeightOf(p, log2, plane), type = 0, typeEntry = 0;
+            int row = miRow, col = miCol, skipContext;
+            if (more != 0 & plane == 0)
+            {
+                units4 = 4;
+                w = h = 16;
+                row += (unit >> 1) * 4;
+                col += (unit & 1) * 4;
+                type = mi[(row * p.FrameMiCols + col) * Av1Mi.Stride + Av1Mi.TxType];
+                typeEntry = TypeEntry(tab, p.AllTypes != 0, false, 2, type, mi[first + Av1Mi.YMode]);
+                skipContext = Av1TransformSplitKernels.SkipContext(tileCoefs, tile, sbCols, row, col, 4, 4);
+            }
+            else
+            {
+                skipContext = Av1FrameSequentialEncodeKernel.GetTxbSkipContext(tileCoefs, tile, sbCols, plane, row, col, units4, units4);
+                if (!intra) typeEntry = InterType(plane, 8 << log2);
+            }
+            int signContext = Av1FrameSequentialEncodeKernel.GetDcSignContext(tileCoefs, tile, sbCols, plane, row, col, units4, units4);
+            Coefficients<Av1SlotShare>(tab, coefs, levelsAt + BlockAt(p, block, log2) + PlaneOffset(p, log2, plane) + unit * 256, false, room, 0, ref n, from, lv,
+                w, h, plane, skipContext, signContext, typeEntry, type);
         }
         int own = n - from;
         sym[slotBase] = header + (own < 0 ? 0 : own < share ? own : share);

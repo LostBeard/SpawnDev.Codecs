@@ -1191,7 +1191,8 @@ internal static class Av1InterEncodeKernels
     /// residual as <see cref="ResidualKernel"/> does. A thread's prediction scratch is <paramref name="xfInt"/> at args.ScratchStart + thread *
     /// <see cref="IntraScratchInts"/>; <paramref name="tab"/>: the decoder's tables. With args.SplitBits a 16x16 position is coded as one block, then as
     /// four 8x8 blocks, and stays the one of the lower rate-distortion cost; with <see cref="WithIntraHalves"/> two of 16x8 and two of 8x16 compete too; with <see cref="WithIntra4x4"/> so is each
-    /// 8x8 block against four 4x4 blocks. A launch does all of these steps or some (args.FirstStep, args.LastStep).
+    /// 8x8 block against four 4x4 blocks. A launch does all of these steps or some (args.FirstStep, args.LastStep). Step <see cref="IntraSteps"/>, by itself, is the luma of the block of 32x32 whose
+    /// first quarter the position is, in four transforms of 16x16, for Av1LargeIntraKernels.
     /// </summary>
     /// <remarks>A kernel of its own, for the time WebGPU takes to build the pipelines: they grow faster than the shaders, and two are built side by side.
     /// Every transform type goes one way here (<see cref="TypedResidual"/>, DCT_DCT too: the same forward transforms, and the decoder's inverse).</remarks>
@@ -1238,13 +1239,13 @@ internal static class Av1InterEncodeKernels
         for (int step = args.FirstStep; step < args.LastStep; step++)
         {
             bool large = step == 0, decide = step == IntraSteps - 1, half = !large & step < FirstQuarter, second = half & (step & 1) == 0, upright = half & step > 2;
-            bool small = !large & !decide & !half & (step & 1) == 0;
+            bool joined = step == IntraSteps, small = !large & !decide & !half & !joined & (step & 1) == 0;
             // the 8x8 unit where the block starts, and its size in 4x4 units (that of the 8x8 block that four of 4x4 are)
-            int leaf = large | decide ? 0 : !half ? (step - FirstQuarter) >> 1 : !second ? 0 : upright ? 1 : 2;
-            int w4 = large | decide | (half & !upright) ? 4 : 2, h4 = large | decide | upright ? 4 : 2;
+            int leaf = large | decide | joined ? 0 : !half ? (step - FirstQuarter) >> 1 : !second ? 0 : upright ? 1 : 2;
+            int w4 = joined ? 8 : large | decide | (half & !upright) ? 4 : 2, h4 = joined ? 8 : large | decide | upright ? 4 : 2;
             int r = miRow + (leaf >> 1) * 2, c = miCol + (leaf & 1) * 2;
             // (4:2:2 has no chroma transforms for 8x16)
-            bool run = decide ? choose : large ? whole : half ? choose & halves & !(upright & p.HalfChroma != 0) : (!whole | choose) & (!small | (args.Modes & WithIntra4x4) != 0);
+            bool run = decide ? choose : joined ? xfInt[stateAt + JoinedState] != 0 : large ? whole : half ? choose & halves & !(upright & p.HalfChroma != 0) : (!whole | choose) & (!small | (args.Modes & WithIntra4x4) != 0);
             if (run) run = (r < p.FrameMiRows) & (c < p.FrameMiCols) && mi[(r * p.FrameMiCols + c) * Av1Mi.Stride + Av1Mi.RefFrame] == 0;
             if (run)
             {
@@ -1260,28 +1261,39 @@ internal static class Av1InterEncodeKernels
                 else
                 {
                     long cost = 0;
-                    int bsize = large ? Block16x16 : small ? Block4x4 : !half ? Block8x8 : upright ? Block8x16 : Block16x8;
-                    int parts = !small ? planes : ssy != 0 ? 3 + planes : ssx != 0 ? 8 : 4 * planes, part = 0;
+                    int bsize = joined ? Block32x32 : large ? Block16x16 : small ? Block4x4 : !half ? Block8x8 : upright ? Block8x16 : Block16x8;
+                    int parts = joined ? 1 : !small ? planes : ssy != 0 ? 3 + planes : ssx != 0 ? 8 : 4 * planes, part = 0;
                     // a block's luma in one transform; then, WithDepths, with the same mode in transforms of half and of a quarter of its size, each predicted from those before it
                     bool sizes = !small & (args.Modes & WithDepths) != 0;
                     int depth = 0, unit = 0, chosenDepth = 0, deepest = w4 * h4 > 4 ? 2 : 1, slotAt = PlaneCoefs(p, slotBase, w4, h4, leaf, 0);
                     long lumaCost = 0, partsCost = 0, lumaMode = 0;
+                    if (joined)
+                    {
+                        // the block in one transform is priced already: these have to cost less
+                        SwapLuma(frame, coefs, xfInt, positionAt, mi, r, c, args.CoefStride, p, swap: false);
+                        lumaCost = Long(xfInt, stateAt + JoinedState + 1);
+                        depth = 1;
+                    }
                     while (part < parts)
                     {
-                        int length = depth == 0 ? 0 : (w4 * h4 > 4 ? 16 : 8) >> depth, length4 = length >> 2, across = depth == 0 ? 1 : w4 * 4 / length;
+                        int length = depth == 0 ? 0 : (joined ? 32 : w4 * h4 > 4 ? 16 : 8) >> depth, length4 = length >> 2, across = depth == 0 ? 1 : w4 * 4 / length;
                         int unitRow = unit / across * length4, unitCol = unit % across * length4;
                         // of four 4x4 blocks: their luma, then the chroma of all four, which belongs to the last; with full chroma each has its own, with 4:2:2 each second
                         // one that of both beside each other: luma, luma, U, V, and again
                         int plane = !small ? part : ssy != 0 ? (part < 4 ? 0 : part - 3) : ssx != 0 ? ((part & 3) < 2 ? 0 : (part & 3) - 1) : part % planes;
                         int b = !small ? 0 : ssy != 0 ? (part < 4 ? part : 3) : ssx != 0 ? (part >> 2) * 2 + ((part & 3) == 0 ? 0 : 1) : part / planes;
-                        int br = r + (b >> 1), bc = c + (b & 1), at = PlaneCoefs(p, slotBase, w4, h4, leaf, plane) + SmallCoefs(p, plane, br, bc) + unit * length * length;
+                        int br = r + (b >> 1), bc = c + (b & 1), at = unit * length * length + (joined ? args.LevelsAt + Av1LargeTransformKernels.Block32At(p, r, c)
+                            : PlaneCoefs(p, slotBase, w4, h4, leaf, plane) + SmallCoefs(p, plane, br, bc)), slot = slotBase;
                         br += unitRow;
                         bc += unitCol;
+                        if (joined) SlotOf(p, br, bc, args.CoefStride, out _, out slot);
                         int w = small ? 4 : w4 * 4 >> SsX(p, plane), h = small ? 4 : h4 * 4 >> SsY(p, plane), cell = (br * p.FrameMiCols + bc) * Av1Mi.Stride, blockW = w, blockH = h;
+                        // smaller transforms have the mode that the block has
+                        int given = depth == 0 ? 0 : joined ? xfInt[stateAt + JoinedState] : (mi[cell + Av1Mi.YMode] + 1) | (mi[cell + Av1Mi.AngleDelta] & 15) << 8 | mi[cell + Av1Mi.FilterIntra] << 16;
                         if (depth > 0) w = h = length;
                         var quantizer = OfPlane(args, plane);
                         long took = Weighed(IntraPlane(src, frame, quantizer.QDc, quantizer.QAc, quantizer.Lambda, br, bc, plane, w, h, bsize, tile, xfInt, sAt, tab, mi, args.Modes, p, ints, shorts,
-                            args.DeadZone, args.PricesAt, tileCoefs, lv, depth > 0, unitRow, unitCol, blockW, blockH, out int once, out long modeCost), WeightOf(p, plane));
+                            args.DeadZone, args.PricesAt, tileCoefs, lv, given, unitRow, unitCol, blockW, blockH, out int once, out long modeCost), WeightOf(p, plane));
                         // the transform type: luma's is IntraPlane's choice, which the block codes; chroma's what the decoder derives from the uv mode
                         int type = plane == 0 ? mi[cell + Av1Mi.TxType] : tab[Av1Tables.UvModeToTxType + mi[cell + Av1Mi.UvMode]];
                         int sampleAt = TypedTransform(src, frame, ints, shorts, br, bc, plane, w, h, type, tile, tab, out int stride, out int matrixAt);
@@ -1293,9 +1305,9 @@ internal static class Av1InterEncodeKernels
                             Av1LevelChoice.Keep(ints, 0, true, w, h, quantizer.QDc, quantizer.QAc, args.DeadZone, lv);
                         }
                         else Av1ForwardQuantizerGpu.QuantizeBlockDeadZone(ints, 0, w * h, quantizer.QDc, quantizer.QAc, args.DeadZone);
-                        TypedReconstruct(frame, coefs, at, Av1FrameSequentialEncodeKernel.ContextAt(p, slotBase, plane, br, bc), sampleAt, stride, matrixAt, quantizer.QDc, quantizer.QAc, ints,
+                        TypedReconstruct(frame, coefs, at, Av1FrameSequentialEncodeKernel.ContextAt(p, slot, plane, br, bc), sampleAt, stride, matrixAt, quantizer.QDc, quantizer.QAc, ints,
                             w, h, type, tile, xfInt, sAt, tab);
-                        if (!small) Av1FrameSequentialEncodeKernel.SpreadContext(p, coefs, slotBase, plane, br, bc, depth > 0 ? length4 : w4, depth > 0 ? length4 : h4);
+                        if (!small) Av1FrameSequentialEncodeKernel.SpreadContext(p, coefs, slot, plane, br, bc, depth > 0 ? length4 : w4, depth > 0 ? length4 : h4);
                         int copy = 0;   // the best luma so far: 1 to keep it, 2 to bring it back
                         bool next = false;   // to smaller transforms
                         if (depth == 0)
@@ -1330,7 +1342,7 @@ internal static class Av1InterEncodeKernels
                             if (all | over)
                             {
                                 unit = 0;
-                                if (depth < deepest)
+                                if (depth < deepest & !joined)
                                 {
                                     depth++;
                                     next = true;
@@ -1342,15 +1354,22 @@ internal static class Av1InterEncodeKernels
                                     depth = 0;
                                     cost += lumaCost;
                                     part++;
-                                    if (chosenDepth > 0) SetTransforms(mi, r, c, w4, h4, (w4 * h4 > 4 ? 2 : 1) - chosenDepth, p);
+                                    if (chosenDepth > 0 & !joined) SetTransforms(mi, r, c, w4, h4, (w4 * h4 > 4 ? 2 : 1) - chosenDepth, p);
                                 }
                             }
                         }
                         if (next) partsCost = lumaMode + ((long)args.Lambda * DepthPrice(tab, args.PricesAt, mi, tile, r, c, bsize, w4, h4, depth) >> 9);
-                        if (copy != 0) CopyLuma(frame, coefs, slotBase, slotAt, xfInt, lumaAt, mi, r, c, w4, h4, p, copy == 1);
+                        if (copy != 0 & !joined) CopyLuma(frame, coefs, slotBase, slotAt, xfInt, lumaAt, mi, r, c, w4, h4, p, copy == 1);
                     }
                     int side = 0;
-                    if (halves | (args.Modes & WithIntra4x4) != 0 | args.Quarter != 0)
+                    if (joined)
+                    {
+                        // what they are stays in the scratch; the quarters are back
+                        SwapLuma(frame, coefs, xfInt, positionAt, mi, r, c, args.CoefStride, p, swap: true);
+                        xfInt[stateAt + JoinedState] = chosenDepth;
+                        SetLong(xfInt, stateAt + JoinedState + 1, lumaCost);
+                    }
+                    else if (halves | (args.Modes & WithIntra4x4) != 0 | args.Quarter != 0)
                     {
                         SkipFlags(mi, coefs, slotBase, r, c, w4, h4, small, p);
                         if (halves | !large | args.Quarter != 0)
@@ -1396,7 +1415,7 @@ internal static class Av1InterEncodeKernels
             SetLong(xfInt, stateAt + 6, leafCost);
             xfInt[stateAt + 8] = wholeSide;
         }
-        else if (args.Quarter != 0)
+        else if (args.Quarter != 0 & args.FirstStep < IntraSteps)
             SetLong(xfInt, args.CostsAt + (i * 4 + args.Quarter - 1) * 2, (choose & splitCost < wholeCost ? splitCost : wholeCost) + ((long)args.Lambda * wholeSide >> 9));
     }
 
@@ -1405,6 +1424,41 @@ internal static class Av1InterEncodeKernels
     /// four, and the choice.
     /// </summary>
     public const int IntraSteps = 14, FirstQuarter = 5;
+
+    /// <summary>
+    /// In a thread's scratch, for step <see cref="IntraSteps"/>: where what the steps hand on ends, the block's luma mode (Av1LargeIntraKernels' word, 0: none; afterwards 1 where four transforms cost
+    /// less, else 0), then what that luma may cost, and costs; and where its samples, contexts and transform types are (<see cref="SwapLuma"/>).
+    /// </summary>
+    private const int JoinedState = 9;
+    internal const int JoinedAt = IntraScratchInts - 3, JoinedLumaAt = Av1IntraPred.ScratchInts;
+
+    /// <summary>
+    /// The reconstructed luma of an area of 32x32, its cells' contexts (after 1024 samples) and transform types (after 64 of those) to a thread's scratch at <paramref name="at"/>, or in exchange for
+    /// what is there.
+    /// </summary>
+    private static void SwapLuma(ArrayView<int> frame, ArrayView<int> coefs, ArrayView<int> scratch, int at, ArrayView<int> mi, int miRow, int miCol, int coefStride, Av1FrameSeqEncodeParams p, bool swap)
+    {
+        int origin = PlaneAt(p, 0, miRow, miCol, out int stride);
+        for (int k = 0; k < 1024; k++)
+        {
+            int pixel = origin + (k >> 5) * stride + (k & 31), v = frame[pixel];
+            if (swap) frame[pixel] = scratch[at + k];
+            scratch[at + k] = v;
+        }
+        for (int k = 0; k < 64; k++)
+        {
+            int row = miRow + (k >> 3), col = miCol + (k & 7), type = (row * p.FrameMiCols + col) * Av1Mi.Stride + Av1Mi.TxType;
+            SlotOf(p, row, col, coefStride, out _, out int slotBase);
+            int context = Av1FrameSequentialEncodeKernel.ContextAt(p, slotBase, 0, row, col), had = coefs[context], was = mi[type];
+            if (swap)
+            {
+                coefs[context] = scratch[at + 1024 + k];
+                mi[type] = scratch[at + 1088 + k];
+            }
+            scratch[at + 1024 + k] = had;
+            scratch[at + 1088 + k] = was;
+        }
+    }
 
     internal static long Long(ArrayView<int> a, int at) => ((long)a[at + 1] << 32) | (uint)a[at];
 
@@ -1504,7 +1558,7 @@ internal static class Av1InterEncodeKernels
     private const int PositionInts = 3 * (256 + 16 + 256) + 2 * Av1Mi.Stride + 16, LeafInts = 3 * (64 + 4 + 64) + 2 * Av1Mi.Stride + 4;
 
     /// <summary>Ints of an intra thread's scratch: the decoder's predictor's, a 16x16 and an 8x8 block to come back to, and what its steps hand on.</summary>
-    public const int IntraScratchInts = Av1IntraPred.ScratchInts + PositionInts + LeafInts + LumaInts + 9;
+    public const int IntraScratchInts = Av1IntraPred.ScratchInts + PositionInts + LeafInts + LumaInts + JoinedState + 3;
 
     /// <summary>
     /// Copies a coded position of <paramref name="size4"/> 4x4 units a side (4 or 2), one block or two halves, to the thread's scratch at <paramref name="at"/> (<paramref name="keep"/>), or
@@ -1617,7 +1671,7 @@ internal static class Av1InterEncodeKernels
     /// <paramref name="bsize"/>: the block's size; a 4x4 block has no angle deltas and no palette, and the last of four has the chroma of all.
     /// With <see cref="WithTypes"/> luma's choice, a palette too, then tries every transform type that a block of its size may have.
     /// Returns the choice's cost (plane 1: U and V together, with U's quantizer; plane 2: 0; no choice without modes); <paramref name="once"/>: what its transform type costs where it has levels, 512 a bit;
-    /// <paramref name="modeCost"/>: what of the cost is the mode's. With <paramref name="isPart"/> the block has its mode: this is luma's transform of <paramref name="w"/> x <paramref name="h"/> at
+    /// <paramref name="modeCost"/>: what of the cost is the mode's. With <paramref name="given"/> (mode + 1 | (angle delta + 3) << 8 | filter << 16) the block has its mode: this is luma's transform of <paramref name="w"/> x <paramref name="h"/> at
     /// <paramref name="unitRow"/> and <paramref name="unitCol"/> 4x4 units in the block of <paramref name="blockW"/> x <paramref name="blockH"/>, which chooses its type alone, and the cost is without the mode's.
     /// </summary>
     /// <remarks>
@@ -1630,10 +1684,11 @@ internal static class Av1InterEncodeKernels
     private static long IntraPlane(ArrayView<int> src, ArrayView<int> frame, int qDc, int qAc, int lambdaArg, int miRow, int miCol, int plane, int w, int h, int bsize,
         Av1FrameSeqEncodeParams p, ArrayView<int> scratch, int sAt, ArrayView<int> tab, ArrayView<int> mi, int modes, Av1FrameSeqEncodeParams frameP,
         ArrayView<int> ints, ArrayView<short> shorts, int deadZone, int pricesAt, ArrayView<int> tileCoefs, ArrayView<byte> lv,
-        bool isPart, int unitRow, int unitCol, int blockW, int blockH, out int once, out long modeCost)
+        int given, int unitRow, int unitCol, int blockW, int blockH, out int once, out long modeCost)
     {
         once = 0;
         modeCost = 0;
+        bool isPart = given != 0;
         int txSizeIdx = Av1LargeTransformKernels.TxOf(w, h), typeSize = Av1LargeTransformKernels.TxOf(w < h ? w : h, w < h ? w : h);   // (transform types go by the largest square in the transform)
         int cell = (miRow * frameP.FrameMiCols + miCol) * Av1Mi.Stride;
         // where the plane's samples start: the chroma of four 4x4 blocks, which the last one has, starts with the first
@@ -1662,10 +1717,9 @@ internal static class Av1InterEncodeKernels
         int edgeType = edgeFilter ? EdgeType(mi, rowAt - unitRow, colAt - unitCol, plane, p, frameP.FrameMiCols) : 0;
         if (isPart)
         {
-            // the mode that the block has
-            int filtered = mi[cell + Av1Mi.FilterIntra];
-            mode = mi[cell + Av1Mi.YMode];
-            delta = (ang & 15) - 3;
+            int filtered = given >> 16;
+            mode = (given & 255) - 1;
+            delta = (given >> 8 & 15) - 3;
             filter = filtered == 0 ? -1 : filtered >> 1;
             txType = tab[Av1Tables.YModeToTxType + (filter >= 0 ? tab[Av1Tables.FimodeToIntradir + filter] : mode)];
         }
