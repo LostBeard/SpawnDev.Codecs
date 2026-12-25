@@ -1,24 +1,7 @@
 # SpawnDev.Codecs CHANGELOG
 
-## 1.1.21 (unreleased)
+## 1.1.22 (unreleased)
 
-- **FIXED: compressing could write a damaged stream without an error, or hang the GPU, when other work had used its memory before** (`WeightPackGpu`,
-  `ZlibCompressorGpu` and the PNG encoder that uses it; every release so far, on desktop GPUs: a browser clears the memory it hands to WebGPU). A damaged stream has the
-  right size but does not decompress to what went in. The Huffman codes were assigned to four symbols that no block uses, by lengths that were never written: whatever the memory
-  held became an index and the number of rounds of a loop. Memory that held zeros, as it usually does, gave the right stream. Found on a Radeon RX 590,
-  where `WeightPackGpu` hung after GDeflate; it could happen on every GPU.
-- **FIXED: MP3 files with a variable bit rate could lose a frame, or their encoding could end the program, where a short noise and a loud, clean tone meet within a few milliseconds** (`Mp3EncoderGpu` with `VbrQuality`; since 1.1.0).
-  A short window's gain multiplies its values by up to 16384, and that was left out where the finest step was worked out: the granule got values far over the 8206 that MP3 can hold, and its
-  bits ran into its neighbour's.
-- **FIXED: damaged EXIF data in a PNG or WebP file could end the program** (`WebPDecoderGpu` since 1.0.0, `PngDecoderGpu` since 1.1.4, and all that load pictures through them).
-- **FIXED: GDeflate streams of 2 GB and more** (`GDeflateDecompressorGpu`; since 1.0.0) are refused now (`GDeflateError.TooLarge`), before memory is taken.
-- **FIXED: a damaged MP4 file could take all memory** (`Mp4Demuxer`, and with it `VideoLoaderGpu`, `AudioLoaderGpu` and AVIF animations; `Av1Packets`; since 1.1.18) **or end the program**
-  (`Mp4BoxReader`; since 1.0.0).
-- **MP4 files have one reader** (`Mp4Demuxer`, also for `Av1Packets`), and what its tables may take is bounded by the file: the second part of the fix above. Films that repeat a picture by naming it
-  again are read as before, and share its memory. A damaged file is an `InvalidDataException`, whatever part of it is damaged.
-- **FIXED: a damaged or cut-off WebM or MKV file could take all memory, also without end** (`MatroskaContainer`, and with it `VideoLoaderGpu` and `AudioLoaderGpu`; since 1.0.0). Every error of a damaged file is an
-  `InvalidDataException` there now, with the first error inside.
-- **FIXED: Opus sound in some WebM files lost a little at its end** (`VideoLoaderGpu`, `WebMVideoLoaderGpu`, `MatroskaFrame.DiscardPaddingNs`; since 1.1.0).
 - **WebM, MKV and MP4 films that are cut off give what is whole** (`MatroskaContainer.Frames`, `Mp4Demuxer`, `VideoLoaderGpu`, `WebMVideoLoaderGpu`, `AudioLoaderGpu`): a stopped download or
   recording gives every frame and packet up to its end, and `IsCutOff` says that there was more. Until now it was refused when it ended within a frame, and MP4 always. An MP4 file needs its index
   (the `moov` box) for that: where it stands at the end, the message says that it is missing. A file that ends before its first whole frame, or that is damaged in its middle, is an
@@ -75,26 +58,8 @@
 - **FIXED: a large RLE-compressed BMP was unpacked by one thread in one launch**, however long its data; Windows resets a GPU that works
   about 2 s on one submission. A launch now does a fixed amount of work (16384 bytes and pixels) and the next one goes on from there.
   API: `BmpKernels.Rle` is now `RleAsync`.
-- **FIXED: VP8 key frames were wrong on an AMD Radeon RX 590 with OpenCL** (`Vp8KeyframeEncoderGpu`; measured on 1.1.20's code, which
-  is in every release since 1.0.0): the coefficient tokens were not those of the picture, so the frame decoded to garbage and was far
-  too large (834x470 at q 100: 852647 instead of 41027 bytes). CPU, CUDA, WebGPU and Wasm were right. The entropy kernel copied each
-  block into a private array before coding it; it now reads the coefficients in place, from one buffer that holds all four planes, and
-  binds 9 storage buffers instead of 12. The cause is the card's OpenCL compiler (AMD-APP 3584.0): the copy stood in four branches that
-  differed only in the plane they read, and the compiled kernel read the U plane in all four. The generated source gives the right
-  tokens on the CPU, from the same inputs.
-  API: `Vp8FrameEntropyKernel.RunAsync` / `RunBatchAsync` take one `levels` view laid out by the new `Vp8LevelLayout` instead of four
-  coefficient views, and `Vp8FrameEntropyBatchStrides` lost `Y4Stride`, `Y2Stride` and `UvStride`.
-- **FIXED: a VP9 encoder that got a smaller picture after a larger one threw** ("Unknown parent accelerator"; `VideoFileEncoderGpu` and `Vp9EncoderGpu`, since 1.1.0): it
-  had freed the buffer of the tiles and used it again, unless the new picture needed a larger one. A new encoder for every size was not affected.
-- **FIXED: AV1 pictures with palettes in 4x16 or 16x4 blocks were decoded with wrong colours** (`Av1DecoderGpu` and the loaders, since 1.1.17): two such blocks shared one
-  palette. libaom writes them for screen content and for drawings with few colours, 4:2:0 at its default settings included. The pictures are libdav1d's now.
-- **FIXED: AV1 pictures with a palette block over the right or the bottom edge were decoded wrong** (since 1.1.17): the part outside the picture was written over the left edge of
-  the next rows, over the top of the chroma planes, or over the parameters of the loop restoration. Sizes of whole 64x64 areas were not affected.
-- **FIXED: AV1 pictures in 4:2:0 or 4:2:2 with chroma palettes in 4x16 or 16x4 blocks were decoded with wrong colours** (since 1.1.17): the block's map of colours lay 2 pixels off
-  and was partly written over by its neighbour's.
-- **FIXED: VP9 files in BT.709 loaded with the colours of BT.601** (`WebMVideoLoaderGpu`, `VideoLoaderGpu`; since 1.1.0): the loaders did not
-  look at the colour space in VP9's frame headers. They now convert by the matrix and range it names, as ffmpeg and ComfyUI do; `Vp9PictureFormat` has
-  `ColorSpace`, `MatrixCoefficients` and `FullRange`. VP9 in MP4 reports the transfer characteristics its container names.
+- **VP9 files load with the colours of every matrix and range that VP9's frame headers name** (`WebMVideoLoaderGpu`, `VideoLoaderGpu`), as in ffmpeg and ComfyUI; 1.1.21 did so for BT.709 in
+  studio range. `Vp9PictureFormat` has `ColorSpace`, `MatrixCoefficients` and `FullRange`. VP9 in MP4 reports the transfer characteristics its container names.
 - **NEW: pictures with any number of colours as PNG and BMP files with a palette** (`PngEncodeOptions.MaxColors` with `PngColorMode.Palette`, `BmpEncodeOptions.MaxColors` with
   `Indexed8`): reduced to up to 256 colours, for PNG alpha included and with one palette for an animation, with ordered or Floyd-Steinberg dithering (`Dither`, the new
   `PaletteDither`). `PngEncodeOptions` is a record now, so `with` works on it.
@@ -348,6 +313,24 @@
 - SpawnDev.ILGPU 5.4.84 picks the worker count of small barrier dispatches on Wasm by timing: the WebP lossy encoder 2261 -> 1981 ms
   (512x384, Chrome); the other jobs within a few ms.
 - Requires SpawnDev.ILGPU 5.4.96.
+
+## 1.1.21 (2026-12-24)
+
+Fixes only, no new features. If your program opens files from others, please update.
+
+- **Fixed: damaged picture, video and sound files could end the program, hang it or take all of its memory** (EXIF data in WebP
+  files since 1.0.0 and in PNG files since 1.1.4; MP4, WebM and Matroska files; AV1 streams; GDeflate streams). The readers now
+  throw an `InvalidDataException`. A damaged or cut-off WebM or Matroska file could take all memory without end (since 1.0.0).
+- **Fixed: the zlib, PNG and weight compressors could write a damaged stream on desktop GPUs, without an error.**
+- **Fixed: AV1 pictures with palettes (screen content) had wrong colours in some blocks** (since 1.1.17).
+- **Fixed: VP9 files in BT.709 loaded with the colours of BT.601** (`VideoLoaderGpu`, `WebMVideoLoaderGpu`; since 1.1.0).
+- **Fixed: the VP9 encoder threw when a smaller picture followed a larger one** (since 1.1.0).
+- **Fixed: MP3 files with a variable bit rate could lose a frame, or their encoding could fail** (since 1.1.0), where a short noise
+  and a loud, clean tone meet within a few milliseconds. A short noise over a steady low tone at a high quality was enough.
+- **Fixed: Opus sound in some WebM files lost a little at its end** (`VideoLoaderGpu`, `WebMVideoLoaderGpu`; since 1.1.0).
+- **Fixed: VP8 key frames were garbage on a Radeon RX 590 with OpenCL** (since 1.0.0). `Vp8KeyframeEncoderGpu` is used as before; only
+  code that calls `Vp8FrameEntropyKernel` itself has to change: it takes all levels in one buffer now, laid out by `Vp8LevelLayout`.
+- Requires SpawnDev.EBML 3.1.2, and SpawnDev.ILGPU 5.4.80 as before.
 
 ## 1.1.20 (2026-12-16)
 
