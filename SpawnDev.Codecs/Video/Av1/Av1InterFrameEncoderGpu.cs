@@ -325,7 +325,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
 
     private int IntraLambda(int qAc) => (int)Math.Min(int.MaxValue, (long)qAc * qAc / IntraLambdaDivisor);
 
-    private bool PricesIntra => IntraPrices | ((Palette | Intra4x4) & IntraModes);
+    private bool PricesIntra => IntraPrices | ((Palette | Intra4x4 | IntraRectangles) & IntraModes);
 
     /// <summary>Tests only: the loop filter level of luma and chroma of every frame; null: the encoder picks them (0: no filter).</summary>
     internal int? LoopFilterLevel;
@@ -371,7 +371,16 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// </summary>
     internal bool Intra4x4 { get; init; }
 
-    /// <summary>With <see cref="Intra4x4"/>: a wave of intra blocks is six launches, one for each size and 8x8 block, instead of one: shorter ones, the same choice.</summary>
+    /// <summary>
+    /// Two intra blocks of 16x8 or of 8x16 (with 4:2:2 of 16x8 alone) where one of 16x16 or four of 8x8 are, with <see cref="SmallBlocks"/> and <see cref="IntraModes"/>; it takes the modes at
+    /// their real prices, as <see cref="IntraPrices"/>. They have no palettes. Not in lossless frames. libaom's key frames are 1.4 to 2.5 % smaller for all its rectangles. Not measured yet.
+    /// </summary>
+    internal bool IntraRectangles { get; set; }
+
+    /// <summary>
+    /// With <see cref="Intra4x4"/>: a wave of intra blocks is six launches, one for each size and 8x8 block (eight with <see cref="IntraRectangles"/>), instead of one: shorter ones, the same
+    /// choice.
+    /// </summary>
     internal bool IntraStepByStep { get; init; }
 
     /// <summary>With <see cref="Restoration"/>: a luma unit's width and height, 64, 128 or 256 pixels. 0: 128, 256 above 640x480, until measured.</summary>
@@ -614,7 +623,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         static bool Again(Task? load) => load == null || load.IsFaulted || load.IsCanceled;
         if (Again(_kernelsLoad)) _kernelsLoad = LoadKernelsAsync();
         if (lossless && Again(_losslessLoad)) _losslessLoad = LoadLosslessAsync();
-        bool rectangles = (Format.Chroma == ChromaSampling.Yuv422 | TransformTypes | RectangularBlocks) & !lossless;
+        bool rectangles = (Format.Chroma == ChromaSampling.Yuv422 | TransformTypes | RectangularBlocks | IntraRectangles) & !lossless;
         if (TransformTypes & !lossless && Again(_typesLoad)) _typesLoad = LoadTypesAsync();
         if (rectangles && Again(_rectanglesLoad)) _rectanglesLoad = LoadRectanglesAsync();
         await _kernelsLoad!;
@@ -1441,17 +1450,18 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         bool palettes = Palette & IntraModes, prices = PricesIntra;
         if (prices) _intraTables.View.SubView(Av1TableData.Data.Length, _prices!.Length).CopyFrom(_prices.View);
         if (palettes) await ChoosePalettesAsync(pacer, qDc, qAc, SmallBlocks ? IntraSplitBits : 0);   // before the waves
-        bool below8 = Intra4x4 & IntraModes;
+        bool below8 = Intra4x4 & IntraModes, halves = IntraRectangles & IntraModes & SmallBlocks;
         // the inter blocks' skip flags, which the prices of the intra blocks next to them ask for
-        if (below8) FindSkipped(keyFrame);
+        if (below8 | halves) FindSkipped(keyFrame);
         for (int d = 0; d < 2 * (rows16 - 1) + cols16; d++)
         for (int step = 0, next; step < Av1InterEncodeKernels.IntraSteps; step = next)
         {
             // a frame of one column has no block in every other wave
             int positions = Av1InterEncodeKernels.IntraWaveCount(d, cols16, rows16);
             if (positions == 0) break;
-            // step by step: the 16x16 block, each 8x8 block with its four 4x4 blocks, the choice
-            next = !(below8 & IntraStepByStep) ? Av1InterEncodeKernels.IntraSteps : step == 0 ? 1 : Math.Min(step + 2, Av1InterEncodeKernels.IntraSteps);
+            // step by step: the 16x16 block, both kinds of halves, each 8x8 block with its four 4x4 blocks, the choice
+            int end = !(below8 & IntraStepByStep) ? Av1InterEncodeKernels.IntraSteps : step == 0 ? 1 : Math.Min(step + 2, Av1InterEncodeKernels.IntraSteps);
+            next = end == 1 & !halves ? Av1InterEncodeKernels.FirstQuarter : end;
             _intraResidual(new Index1D(positions), _source!.View, _frame!.View, _coefs!.View,
                 _xfInt!.View, _xfShort!.View, _intraTables.View, _mi!.View,
                 new Av1ResidualArgs(_p, 0, _coefStride, d, _intraScratchAt,
@@ -1459,8 +1469,8 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                         | (FilterIntra ? Av1InterEncodeKernels.WithFilterIntra : 0) | (IntraEdgeFilter ? Av1InterEncodeKernels.WithEdgeFilter : 0)
                         | (palettes ? Av1InterEncodeKernels.WithPalette : 0) | (prices ? Av1InterEncodeKernels.WithPrices : 0) | (keyFrame ? Av1InterEncodeKernels.KeyFrame : 0)
                         | (below8 ? Av1InterEncodeKernels.WithIntra4x4 : 0) | (IntraTypes ? Av1InterEncodeKernels.WithTypes : 0)
-                        | (BelowLeft ? Av1InterEncodeKernels.WithBelowLeft : 0) | (prices & IntraTrim ? Av1InterEncodeKernels.WithTrim : 0),
-                    qDc, qAc, IntraLambda(qAc), IntraDeadZone, SmallBlocks ? IntraSplitBits : 0, Av1TableData.Data.Length, step, next));
+                        | (BelowLeft ? Av1InterEncodeKernels.WithBelowLeft : 0) | (prices & IntraTrim ? Av1InterEncodeKernels.WithTrim : 0) | (halves ? Av1InterEncodeKernels.WithIntraHalves : 0),
+                    qDc, qAc, IntraLambda(qAc), IntraDeadZone, SmallBlocks ? IntraSplitBits : 0, Av1TableData.Data.Length, step, end));
             await pacer.LaunchedAsync();
         }
     }
@@ -1891,6 +1901,28 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         return n;
     }
 
+    /// <summary>
+    /// The intra blocks of 16x8 and of 8x16 of the last frame, and how many of both have chroma from luma, filter, go by an angle, are skipped, are next to an inter block (diagnostics).
+    /// </summary>
+    internal async Task<int[]> CountIntraRectanglesAsync()
+    {
+        int[] mi = await ReadModeInfoAsync();
+        var n = new int[7];
+        for (int m = 0, row = 0; row < _p.FrameMiRows; row++)
+            for (int col = 0; col < _p.FrameMiCols; col++, m += Av1Mi.Stride)
+            {
+                int size = mi[m + Av1Mi.BSize] - 1, mode = mi[m + Av1Mi.YMode];
+                if (mi[m + Av1Mi.RefFrame] != 0 || size is not (Av1InterEncodeKernels.Block16x8 or Av1InterEncodeKernels.Block8x16) || mi[m + Av1Mi.Origin] != ((row << 16) | col)) continue;
+                n[size == Av1InterEncodeKernels.Block16x8 ? 0 : 1]++;
+                if (_p.Monochrome == 0 & mi[m + Av1Mi.UvMode] == 13) n[2]++;
+                if ((mi[m + Av1Mi.FilterIntra] & 1) != 0) n[3]++;
+                if (mode is >= 1 and <= 8) n[4]++;
+                if (mi[m + Av1Mi.Skip] != 0) n[5]++;
+                if ((row > 0 && mi[m - _p.FrameMiCols * Av1Mi.Stride + Av1Mi.RefFrame] > 0) || (col > 0 && mi[m - Av1Mi.Stride + Av1Mi.RefFrame] > 0)) n[6]++;
+            }
+        return n;
+    }
+
     /// <summary>The 4x4 cells of the last frame whose luma is predicted from above, from both sides, straight (90 or 180 degrees), from below left, by angle (diagnostics).</summary>
     internal async Task<int[]> CountDirectionalCellsAsync()
     {
@@ -2210,7 +2242,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         var strides = new Av1FrameBatchStrides { TileStride = _tileStride, ScratchIntStride = _scratchIntLen, WaveSlots = wave, CoefStride = _coefStride };
         bool lossless = _p.BaseQIndex == 0;
         var (symbolize, symbolizeGroup) = lossless ? (_symbolizeLossless, _symbolizeLosslessGroup) : LastSyntax.SelectTransforms & !keyFrame ? (_symbolizeSplit, _symbolizeSplitGroup)
-            : _p.HalfChroma != 0 | _p.AllTypes != 0 | RectangularBlocks & !keyFrame ? (_symbolizeRectangles, _symbolizeRectanglesGroup) : (_symbolize, _symbolizeGroup);
+            : _p.HalfChroma != 0 | _p.AllTypes != 0 | RectangularBlocks & !keyFrame | IntraRectangles ? (_symbolizeRectangles, _symbolizeRectanglesGroup) : (_symbolize, _symbolizeGroup);
         var symPlacement = SerialThreadPlacement.Create(_acc, symbolizeGroup, threads);
         var tilePlacement = SerialThreadPlacement.Create(_acc, _rangeCodeGroup, tileCount);
         var largePlacement = LargeTransforms ? SerialThreadPlacement.Create(_acc, _coefficientsGroup, threads) : symPlacement;

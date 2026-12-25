@@ -50,7 +50,40 @@ public abstract partial class CodecsTestBase
     /// Every frame decodes to the encoder's reconstruction, in our decoder and in ffmpeg's; every type is in use; the key frames have fewer bytes, all in all.
     /// </summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
-    public async Task Av1InterFrameEncoder_IntraTypes_DecodesToTheReconstruction()
+    public Task Av1InterFrameEncoder_IntraTypes_DecodesToTheReconstruction()
+        => Av1IntraChoiceAsync("the choice", ("the reduced sets", "every type"), Av1PatternSample, (enc, all, on) => { enc.TransformTypes = all; enc.IntraTypes = on; }, enc => enc.CountIntraTypesAsync(),
+            (all, type) => type < 4 | type == 9 | (all & type is 10 or 11));   // DCT and ADST each way, none, and one way only
+
+    /// <summary>Bands of 8 rows here and of 8 columns there, each with stripes of its own direction and brightness: blocks of 16x8 and 8x16.</summary>
+    private static int Av1BandsSample(int w, int x, int y, int scene, int most)
+    {
+        bool upright = ((x >> 5) + (y >> 5) + scene & 1) != 0;
+        int band = upright ? x >> 3 : y >> 3, along = upright ? y : x, across = upright ? x : y;
+        uint hash = (uint)(band * 374761393 + (along >> 5) * 668265263 + scene * 91138233);
+        hash = (hash ^ (hash >> 13)) * 1274126177;
+        double slope = ((int)(hash >> 8 & 7) - 3.5) * 0.35, v = 70 + (hash >> 16 & 127) + 24 * Math.Sin((along + across * slope) * (0.25 + (hash >> 24 & 3) * 0.15));
+        return Math.Clamp((int)Math.Round(v * most / 255), 0, most);
+    }
+
+    /// <summary>
+    /// Key frames, and inter frames of a new scene, with and without intra blocks of 16x8 and 8x16, with the tools that files have and with rectangular inter blocks, smaller transforms, more
+    /// transform types and trimmed levels.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_IntraRectangles_DecodesToTheReconstruction()
+        => Av1IntraChoiceAsync("rectangles", ("the files' tools", "newer tools"), Av1BandsSample, (enc, newer, on) =>
+        {
+            enc.IntraRectangles = on;
+            enc.RectangularBlocks = enc.SplitTransforms = enc.TransformTypes = enc.IntraTypes = enc.IntraTrim = enc.InterTrim = newer;
+        }, enc => enc.CountIntraRectanglesAsync(), (_, kind) => kind switch { 5 or 6 => null, _ => true });   // (skipped ones, and those next to inter blocks: as it comes)
+
+    /// <summary>
+    /// Key frames, and inter frames of a new scene, with and without a choice of intra blocks (<paramref name="set"/>), each in two sets of tools (<paramref name="tools"/>; the second argument:
+    /// the second one). Every frame decodes to the encoder's reconstruction, in our decoder and in ffmpeg's; of what <paramref name="count"/> counts everything is in use that
+    /// <paramref name="allowed"/> says, and nothing else (null: either); the key frames have fewer bytes, all in all.
+    /// </summary>
+    private async Task Av1IntraChoiceAsync(string option, (string Plain, string Rich) tools, Func<int, int, int, int, int, int> picture, Action<Av1InterFrameEncoderGpu, bool, bool> set,
+        Func<Av1InterFrameEncoderGpu, Task<int[]>> count, Func<bool, int, bool?> allowed)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);
@@ -58,7 +91,8 @@ public abstract partial class CodecsTestBase
         {
             using var layouts = new Av1KeyframeEncoderGpu(acc) { TileSizeSuperblocks = VideoFileEncoderGpu.Av1TileSuperblocks };   // its tile layout only
             var failures = new List<string>();
-            var every = new long[2, 16];   // [every type of the frame, type]
+            var every = new long[2, 16];   // [the second set of tools, what is counted]
+            int kinds = 0;
             long[] keys = new long[2];
             Av1StreamFormat deep = new(ExtraBits: 2, Chroma: ChromaSampling.Yuv444), wide = new(Chroma: ChromaSampling.Yuv422), grey = new(Monochrome: true);
             foreach (var (name, w, h, q, format) in new (string, int, int, int, Av1StreamFormat)[]
@@ -67,7 +101,7 @@ public abstract partial class CodecsTestBase
             })
                 foreach (bool all in new[] { false, true })
                 {
-                    string what = $"{w}x{h} q{q}, {name}, {(all ? "every type" : "the reduced sets")}";
+                    string what = $"{w}x{h} q{q}, {name}, {(all ? tools.Rich : tools.Plain)}";
                     try
                     {
                         var tiles = layouts.GetTileLayout(w, h);
@@ -76,26 +110,26 @@ public abstract partial class CodecsTestBase
                         foreach (bool on in new[] { false, true })
                         {
                             using var enc = VideoFileEncoderGpu.NewAv1Encoder(acc);
-                            enc.TransformTypes = all;
-                            enc.IntraTypes = on;
+                            set(enc, all, on);
                             enc.Format = format;
                             using var dec = new Av1DecoderGpu(acc);
                             var units = new List<byte[]>();
                             var recons = new List<byte[]>();
                             for (int f = 0; f < 3; f++)
                             {
-                                // another part of the pattern in every frame: little of the last one is of use
+                                // another part of the picture in every frame: little of the last one is of use
                                 int scene = f;
-                                var (y, u, v) = Av1ReferencePicture((a, x, line, _, most) => Av1PatternSample(a, x + scene * 517, line + scene * 233, scene + 1, most), w, h, f, format);
+                                var (y, u, v) = Av1ReferencePicture((a, x, line, _, most) => picture(a, x + scene * 517, line + scene * 233, scene + 1, most), w, h, f, format);
                                 units.Add(f < 2 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, q, tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles));
                                 recons.Add(await enc.ReadReconAsync());
                                 bytes[on ? 1 : 0, f < 2 ? 0 : 1] += units[f].Length;
                                 if (f < 2) keys[on ? 1 : 0] += units[f].Length;
                                 if (!on) continue;
-                                int[] n = await enc.CountIntraTypesAsync();
-                                for (int t = 0; t < 16; t++) { used[t] += n[t]; every[all ? 1 : 0, t] += n[t]; }
+                                int[] n = await count(enc);
+                                kinds = n.Length;
+                                for (int t = 0; t < kinds; t++) { used[t] += n[t]; every[all ? 1 : 0, t] += n[t]; }
                             }
-                            string form = $"{what}, {(on ? "with" : "without")} the choice";
+                            string form = $"{what}, {(on ? "with" : "without")} {option}";
                             for (int f = 0; f < units.Count; f++)
                             {
                                 var decoded = await dec.DecodePacketAsync(units[f]);
@@ -108,17 +142,14 @@ public abstract partial class CodecsTestBase
                             for (int f = 0; f < Math.Min(shown.Count, units.Count); f++)
                                 if (!recons[f].AsSpan(0, shown[f].Length).SequenceEqual(shown[f])) failures.Add($"{form}, frame {f}: ffmpeg differs from the encoder's reconstruction");
                         }
-                        Console.WriteLine($"[report] {acc.AcceleratorType}: {what}: 2 key frames of {bytes[0, 0]} B, with the choice of {bytes[1, 0]} B; an inter frame of {bytes[0, 1]} B, with it of {bytes[1, 1]} B; types: {string.Join(" ", used)}");
+                        Console.WriteLine($"[report] {acc.AcceleratorType}: {what}: 2 key frames of {bytes[0, 0]} B, with {option} of {bytes[1, 0]} B; an inter frame of {bytes[0, 1]} B, with {option} of {bytes[1, 1]} B; used: {string.Join(" ", used.Take(kinds))}");
                     }
                     catch (Exception e) { failures.Add($"{what}: {Cause(e)}"); }
                 }
-            if (keys[1] >= keys[0]) failures.Add($"the key frames have {keys[1]} B with the choice, {keys[0]} B without");
+            if (keys[1] >= keys[0]) failures.Add($"the key frames have {keys[1]} B with {option}, {keys[0]} B without");
             for (int all = 0; all < 2; all++)
-                for (int t = 0; t < 16; t++)
-                {
-                    bool allowed = t < 4 | t == 9 | (all == 1 & t is 10 or 11);   // DCT and ADST each way, none, and one way only
-                    if (allowed != every[all, t] > 0) failures.Add($"{(all == 1 ? "every type" : "the reduced sets")}: {every[all, t]} blocks of type {t}");
-                }
+                for (int t = 0; t < kinds; t++)
+                    if (allowed(all == 1, t) is { } use && use != every[all, t] > 0) failures.Add($"{(all == 1 ? tools.Rich : tools.Plain)}: {every[all, t]} blocks of kind {t}");
             NoFailures(failures);
         }
         finally { ReleaseAccelerator(ctx, acc); }
@@ -284,7 +315,7 @@ public abstract partial class CodecsTestBase
         => Av1ChoiceAsync("every new tool", Av1AreasSample, (enc, on) =>
         {
             enc.SmallBlocks = true;
-            enc.OlderReference = enc.CompoundPrediction = enc.TransformTypes = enc.RectangularBlocks = enc.OverlappedBlocks = enc.IntraTypes = enc.DualFilters = enc.SplitTransforms = enc.WarpedMotion = enc.MaskedCompound = enc.EarlierVectors = on;
+            enc.OlderReference = enc.CompoundPrediction = enc.TransformTypes = enc.RectangularBlocks = enc.OverlappedBlocks = enc.IntraTypes = enc.DualFilters = enc.SplitTransforms = enc.WarpedMotion = enc.MaskedCompound = enc.EarlierVectors = enc.IntraRectangles = on;
             if (on) enc.InterpolationFilters = true;
             enc.OlderInterval = 3;
         }, async enc => (await enc.CountHalvesAsync()).Concat(await enc.CountOverlapsAsync()).Append((await enc.CountTransformTypesAsync()).Skip(1).Sum())

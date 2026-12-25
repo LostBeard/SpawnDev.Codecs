@@ -92,12 +92,12 @@ public abstract partial class CodecsTestBase
             using var key = new Av1KeyframeEncoderGpu(acc);   // its tile layout only
             const int w = 354, h = 290, q = 80;               // 8x8 blocks at the right and lower edge
             var tiles = key.GetTileLayout(w, h);
-            foreach (bool below8 in new[] { true, false })
+            foreach (var (below8, halves) in new[] { (true, false), (true, true), (false, false) })
             {
                 var files = new List<byte[]>[2];
                 for (int steps = 0; steps < 2; steps++)
                 {
-                    using var enc = new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = true, FilterIntra = true, IntraPrices = true, Intra4x4 = below8, IntraStepByStep = steps != 0 };
+                    using var enc = new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = true, FilterIntra = true, IntraPrices = true, Intra4x4 = below8, IntraRectangles = halves, IntraStepByStep = steps != 0 };
                     files[steps] = new List<byte[]>();
                     for (int f = 0; f < 2; f++)
                     {
@@ -105,8 +105,8 @@ public abstract partial class CodecsTestBase
                         files[steps].Add(f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, q, tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles));
                     }
                 }
-                for (int f = 0; f < 2; f++) True(files[0][f].AsSpan().SequenceEqual(files[1][f]), $"4x4 blocks {below8}, frame {f}: {files[1][f].Length} bytes step by step, {files[0][f].Length} in one launch, or others");
-                Console.WriteLine($"[report] {acc.AcceleratorType}: AV1 {w}x{h} q{q}, 4x4 intra blocks {below8}: {files[0][0].Length} / {files[0][1].Length} B, the same step by step");
+                for (int f = 0; f < 2; f++) True(files[0][f].AsSpan().SequenceEqual(files[1][f]), $"4x4 blocks {below8}, 16x8 and 8x16 {halves}, frame {f}: {files[1][f].Length} bytes step by step, {files[0][f].Length} in one launch, or others");
+                Console.WriteLine($"[report] {acc.AcceleratorType}: AV1 {w}x{h} q{q}, 4x4 intra blocks {below8}, 16x8 and 8x16 {halves}: {files[0][0].Length} / {files[0][1].Length} B, the same step by step");
             }
         }
         finally { ReleaseAccelerator(ctx, acc); }
