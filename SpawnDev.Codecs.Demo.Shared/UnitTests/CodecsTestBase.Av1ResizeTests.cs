@@ -5,6 +5,9 @@
 using SpawnDev.Codecs.Video;
 using SpawnDev.Codecs.Video.Av1;
 using SpawnDev.Codecs.Video.Av1.Decoder;
+using SpawnDev.Codecs.Video.Vp9;
+using SpawnDev.Codecs.Video.Vp9.Decoder;
+using ILGPU.Runtime;
 using SpawnDev.UnitTesting;
 using static SpawnDev.Codecs.Demo.Shared.UnitTests.TestHelpers;
 
@@ -136,11 +139,11 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>
-    /// Films with <see cref="VideoFileEncodeOptions.Av1Resize"/>, with the options that touch the frames' headers: the pictures have the sizes that were asked for, ffmpeg decodes the same, and the
+    /// Films with <see cref="VideoFileEncodeOptions.Resize"/>, with the options that touch the frames' headers: the pictures have the sizes that were asked for, ffmpeg decodes the same, and the
     /// loader hands all of them out as large as the film. What cannot go together is refused.
     /// </summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
-    public async Task VideoFileEncoder_Av1Resize_LoadsAtOneSize()
+    public async Task VideoFileEncoder_Resize_LoadsAtOneSize()
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);
@@ -154,9 +157,11 @@ public abstract partial class CodecsTestBase
             }).ToList();
             using var encoder = new VideoFileEncoderGpu(acc);
             using var loader = new VideoLoaderGpu(acc);
+            using var map = acc.Allocate1D<byte>(((w + 15) / 16) * ((h + 15) / 16) * frames);
             var failures = new List<string>();
-            VideoFileEncodeOptions With(Func<int, int> resize) => new() { Codec = VideoCodec.Av1, Container = VideoContainer.WebM, QIndex = 80, FrameChannels = 3, Av1Resize = resize };
+            VideoFileEncodeOptions With(Func<int, int> resize) => new() { Codec = VideoCodec.Av1, Container = VideoContainer.WebM, QIndex = 80, FrameChannels = 3, Resize = resize };
             int[] some = { 0, 12, 12, 16, 0, 9, 0 };
+            VideoFileEncodeOptions Vp9(VideoFileEncodeOptions o) => o with { Codec = VideoCodec.Vp9 };
             foreach (var (name, resize, options) in new (string, Func<int, int>, Func<VideoFileEncodeOptions, VideoFileEncodeOptions>)[]
             {
                 ("several sizes", f => some[f], o => o),
@@ -164,19 +169,32 @@ public abstract partial class CodecsTestBase
                 ("the first ones smaller, with key frames between", f => f < 4 ? 14 : 0, o => o with { KeyFrameInterval = 3 }),
                 ("with super-resolution, an intra-only and a switch frame, for a bitrate", f => f % 2 * 10, o => o with { Av1SuperResolution = 11, Av1IntraOnlyInterval = 2, Av1SwitchFrameInterval = 3, VideoBitrate = 400_000 }),
                 ("three temporal layers, shown wider", f => some[f], o => o with { Av1TemporalLayers = 3, DisplaySize = (352, 112) }),
+                ("VP9, several sizes", f => some[f], Vp9),
+                ("VP9, all of one smaller size, in MP4", _ => 12, o => Vp9(o) with { Container = VideoContainer.Mp4 }),
+                ("VP9, the first ones smaller, with key frames between, shown wider", f => f < 4 ? 14 : 0, o => Vp9(o) with { KeyFrameInterval = 3, DisplaySize = (352, 112) }),
+                ("VP9, hidden frames, segments, for a bitrate", f => some[f], o => Vp9(o) with { AltRefInterval = 3, Vp9Segments = Vp9Segments.AdaptiveQuantization(), VideoBitrate = 400_000 }),
             })
             {
                 try
                 {
                     byte[] file = await encoder.EncodeAsync(clip, w, h, 24, 1, null, options(With(resize)));
                     var pictures = new List<byte[]>();
-                    using (var dec = new Av1DecoderGpu(acc))
-                        await foreach (var f in dec.DecodeFileAsync(file))
-                        {
-                            var size = (Av1SuperResolutionGpu.CodedWidth(w, resize(pictures.Count)), Av1SuperResolutionGpu.CodedWidth(h, resize(pictures.Count)));
-                            if ((f.Format.Width, f.Format.Height) != size) failures.Add($"{name}: picture {pictures.Count} is {f.Format.Width}x{f.Format.Height} instead of {size}");
-                            pictures.Add(f.Planes);
-                        }
+                    void Picture(int width, int height, byte[] planes)
+                    {
+                        var size = (Av1SuperResolutionGpu.CodedWidth(w, resize(pictures.Count)), Av1SuperResolutionGpu.CodedWidth(h, resize(pictures.Count)));
+                        if ((width, height) != size) failures.Add($"{name}: picture {pictures.Count} is {width}x{height} instead of {size}");
+                        pictures.Add(planes);
+                    }
+                    if (options(With(resize)).Codec == VideoCodec.Vp9)
+                    {
+                        using var dec = new Vp9DecoderGpu(acc);
+                        await foreach (var f in dec.DecodeFileAsync(file)) Picture(f.Format.Width, f.Format.Height, f.Planes);
+                    }
+                    else
+                    {
+                        using var dec = new Av1DecoderGpu(acc);
+                        await foreach (var f in dec.DecodeFileAsync(file)) Picture(f.Format.Width, f.Format.Height, f.Planes);
+                    }
                     if (pictures.Count != frames) failures.Add($"{name}: {pictures.Count} pictures decoded, {frames} encoded");
                     if (FfmpegOracle.IsAvailable())
                     {
@@ -201,6 +219,9 @@ public abstract partial class CodecsTestBase
             {
                 ("hidden frames", With(_ => 12) with { AltRefInterval = 3 }),
                 ("a lossless film", With(_ => 12) with { QIndex = 0 }),
+                ("a lossless VP9 film", Vp9(With(_ => 12)) with { QIndex = 0 }),
+                ("a map of segments", Vp9(With(_ => 12)) with { Vp9Segments = new Vp9Segments { Map = map.View, Quantizer = new int?[] { 0, 9 } } }),
+                ("a VP8 film", With(_ => 12) with { Codec = VideoCodec.Vp8 }),
             })
                 if (await CaughtAsync<NotSupportedException>(() => encoder.EncodeAsync(clip, w, h, 24, 1, null, wrong)) == null) failures.Add($"{name}: not refused");
             foreach (var (name, wrong) in new[] { ("7", With(_ => 7)), ("17", With(_ => 17)), ("less than half of the width", With(_ => 12) with { Av1SuperResolution = 12 }) })

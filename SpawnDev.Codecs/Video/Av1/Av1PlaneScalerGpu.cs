@@ -21,7 +21,7 @@ public struct Av1ScaleArgs
 /// <summary>Planes in other sizes: a sinc in a Lanczos window of three lobes, in each direction.</summary>
 internal sealed class Av1PlaneScalerGpu : IDisposable
 {
-    private const int Taps = 12, WeightBits = 12;
+    internal const int Taps = 12, WeightBits = 12;
 
     private readonly Accelerator _acc;
     private readonly Dictionary<(int From, int To), MemoryBuffer1D<int, Stride1D.Dense>> _weights = new();
@@ -88,7 +88,7 @@ internal sealed class Av1PlaneScalerGpu : IDisposable
     /// For each sample of a line of <paramref name="to"/>: the first of one of <paramref name="from"/> samples that it is made of, and the weights of that and the next eleven. A shorter line gets
     /// what it can hold: enough for half the length.
     /// </summary>
-    private static int[] Weights(int from, int to)
+    internal static int[] Weights(int from, int to)
     {
         var all = new int[to * (Taps + 1)];
         double ratio = (double)from / to, reach = Math.Max(1, ratio);

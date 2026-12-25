@@ -12,6 +12,7 @@
 
 using SpawnDev.Codecs.Container.Ivf;
 using SpawnDev.Codecs.Container.Matroska;
+using SpawnDev.Codecs.Container.Mp4;
 
 namespace SpawnDev.Codecs.Video.Vp9.Decoder;
 
@@ -89,7 +90,7 @@ public static class Vp9Packets
     }
 
     /// <summary>
-    /// The VP9 packets of a WebM / Matroska file (its first V_VP9 track) or an IVF file (FourCC VP90), in file order.
+    /// The VP9 packets of a WebM / Matroska file (its first V_VP9 track), an MP4 file (its first vp09 track) or an IVF file (FourCC VP90), in file order.
     /// </summary>
     public static IEnumerable<byte[]> ReadFile(byte[] file) => ReadFileWithAlpha(file).Select(p => p.Packet);
 
@@ -105,6 +106,12 @@ public static class Vp9Packets
             var header = IvfReader.ParseHeader(file);
             if (header.FourCc != "VP90") throw new InvalidDataException($"IVF FourCC {header.FourCc} is not VP90.");
             foreach (var f in IvfReader.EnumerateFrames(file)) yield return (f.Data.ToArray(), null);
+            yield break;
+        }
+        if (file.Length >= 8 && file[4] == (byte)'f' && file[5] == (byte)'t' && file[6] == (byte)'y' && file[7] == (byte)'p')
+        {
+            var video = Mp4Demuxer.Read(file).FirstOrDefault(t => t.SampleEntry == "vp09") ?? throw new InvalidDataException("MP4: no vp09 track.");
+            foreach (var sample in video.Samples) yield return (sample.Data, null);
             yield break;
         }
         var mkv = new MatroskaContainer(new MemoryStream(file, writable: false));

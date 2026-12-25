@@ -134,7 +134,7 @@ public sealed class Vp9DecoderGpu : IDisposable
         => _pack ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, long, long, long, int>(
             Vp9OutputKernels.PackPlanesKernel));
 
-    /// <summary>Decode the packets of a WebM / Matroska (first V_VP9 track) or IVF file; one picture per shown packet.</summary>
+    /// <summary>Decode the packets of a WebM / Matroska (first V_VP9 track), MP4 (first vp09 track) or IVF file; one picture per shown packet.</summary>
     /// <remarks>WebM alpha (BlockAdditional, AlphaMode 1) is decoded too: <see cref="Vp9VideoFrame.Alpha"/>.</remarks>
     public async IAsyncEnumerable<Vp9VideoFrame> DecodeFileAsync(byte[] file)
     {

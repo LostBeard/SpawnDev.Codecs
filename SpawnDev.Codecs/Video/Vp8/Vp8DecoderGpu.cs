@@ -20,6 +20,7 @@ using ILGPU;
 using ILGPU.Runtime;
 using SpawnDev.Codecs.Container.Ivf;
 using SpawnDev.Codecs.Container.Matroska;
+using SpawnDev.Codecs.Container.Mp4;
 using SpawnDev.ILGPU;
 using SpawnDev.SpawnJS.JSObjects;
 
@@ -62,10 +63,10 @@ public sealed class Vp8VideoFrameJS : IDisposable
     public void Dispose() => Planes.Dispose();
 }
 
-/// <summary>Demux of VP8 packets from IVF and WebM / Matroska files.</summary>
+/// <summary>Demux of VP8 packets from IVF, WebM / Matroska and MP4 files.</summary>
 public static class Vp8Packets
 {
-    /// <summary>The frames of an IVF (FourCC VP80) or WebM / Matroska (first V_VP8 track) file, with each frame's WebM alpha packet or null.</summary>
+    /// <summary>The frames of an IVF (FourCC VP80), WebM / Matroska (first V_VP8 track) or MP4 (first vp08 track) file, with each frame's WebM alpha packet or null.</summary>
     public static IEnumerable<(byte[] Packet, byte[]? Alpha)> ReadFileWithAlpha(byte[] file)
     {
         ArgumentNullException.ThrowIfNull(file);
@@ -79,6 +80,12 @@ public static class Vp8Packets
             foreach (var f in IvfReader.EnumerateFrames(file)) yield return (f.Data.ToArray(), null);
             yield break;
         }
+        if (file.Length >= 8 && file[4] == (byte)'f' && file[5] == (byte)'t' && file[6] == (byte)'y' && file[7] == (byte)'p')
+        {
+            var video = Mp4Demuxer.Read(file).FirstOrDefault(t => t.SampleEntry == "vp08") ?? throw new InvalidDataException("MP4: no vp08 track.");
+            foreach (var sample in video.Samples) yield return (sample.Data, null);
+            yield break;
+        }
         var mkv = new MatroskaContainer(new MemoryStream(file, writable: false));
         var track = mkv.Tracks.FirstOrDefault(t => t.CodecId == "V_VP8")
             ?? throw new InvalidDataException("No V_VP8 track in the file.");
@@ -86,7 +93,7 @@ public static class Vp8Packets
             if (f.TrackNumber == track.TrackNumber) yield return (f.Data, f.BlockAdditional);
     }
 
-    /// <summary>The frames of an IVF or WebM file.</summary>
+    /// <summary>The frames of an IVF, WebM / Matroska or MP4 file.</summary>
     public static IEnumerable<byte[]> ReadFile(byte[] file) => ReadFileWithAlpha(file).Select(p => p.Packet);
 }
 
@@ -342,7 +349,7 @@ public sealed class Vp8DecoderGpu : IDisposable
         return planes.AsSpan(0, _alpha.Width * _alpha.Height).ToArray();
     }
 
-    /// <summary>Decode the packets of an IVF (VP80) or WebM / Matroska (first V_VP8 track) file; one picture per shown frame.</summary>
+    /// <summary>Decode the packets of an IVF (VP80), WebM / Matroska (first V_VP8 track) or MP4 (first vp08 track) file; one picture per shown frame.</summary>
     /// <remarks>WebM alpha (BlockAdditional, AlphaMode 1) is decoded too: <see cref="Vp8VideoFrame.Alpha"/>.</remarks>
     public async IAsyncEnumerable<Vp8VideoFrame> DecodeFileAsync(byte[] file)
     {

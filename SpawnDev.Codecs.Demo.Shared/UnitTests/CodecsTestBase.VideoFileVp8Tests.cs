@@ -330,4 +330,43 @@ public abstract partial class CodecsTestBase
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
+
+    /// <summary>A film in MP4 has the packets of the one in WebM, for VP8 and VP9: the decoders read both files, and show the same pictures.</summary>
+    [TestMethod(Timeout = 900000, Category = "NotOnWebGL")]
+    public async Task VideoDecoders_Mp4File_ShowsWhatTheWebMShows()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            const int w = 80, h = 64, frames = 4;
+            var clip = Enumerable.Range(0, frames).Select(n =>
+            {
+                byte[] patches = Vp9AppearingPatchesFrame(w, h, n).Y;
+                return Enumerable.Range(0, w * h * 3).Select(i => patches[i / 3] / 255f).ToArray();
+            }).ToList();
+            using var encoder = new VideoFileEncoderGpu(acc);
+            using var vp8 = new Vp8DecoderGpu(acc);
+            using var vp9 = new Vp9DecoderGpu(acc);
+            var failures = new List<string>();
+            foreach (var codec in new[] { VideoCodec.Vp8, VideoCodec.Vp9 })
+            {
+                async Task<List<byte[]>> PicturesAsync(VideoContainer container)
+                {
+                    byte[] file = await encoder.EncodeAsync(clip, w, h, 24, 1, null, new() { Codec = codec, Container = container, FrameChannels = 3 });
+                    var pictures = new List<byte[]>();
+                    if (codec == VideoCodec.Vp8) await foreach (var f in vp8.DecodeFileAsync(file)) pictures.Add(f.Planes);
+                    else await foreach (var f in vp9.DecodeFileAsync(file)) pictures.Add(f.Planes);
+                    return pictures;
+                }
+                var webm = await PicturesAsync(VideoContainer.WebM);
+                var mp4 = await PicturesAsync(VideoContainer.Mp4);
+                if (webm.Count != frames || mp4.Count != frames) failures.Add($"{codec}: {webm.Count} pictures from WebM, {mp4.Count} from MP4, {frames} encoded");
+                for (int f = 0; f < Math.Min(webm.Count, mp4.Count); f++)
+                    if (!webm[f].AsSpan().SequenceEqual(mp4[f])) failures.Add($"{codec}: picture {f} from MP4 is another one");
+            }
+            NoFailures(failures);
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
 }

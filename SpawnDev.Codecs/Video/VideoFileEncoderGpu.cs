@@ -250,12 +250,13 @@ public sealed record VideoFileEncodeOptions
     /// </summary>
     public int Av1SuperResolution { get; init; }
     /// <summary>
-    /// AV1: frames of several sizes. Called with the number of a picture, it says how much of that one is coded: 9 to 16 for 8 / this of its width and height, down to half of them at 16; 0 for all of
-    /// it. For a film that must stay below a bitrate where much changes. A frame may be predicted from those of other sizes, and players show all of them as large as the pictures came; unlike
-    /// with <see cref="Av1SuperResolution"/>, how they enlarge them is up to them. Together with it at least half of the width must be left. Not with <see cref="QIndex"/> 0,
-    /// <see cref="AltRefInterval"/> or maps for <see cref="Av1Segments"/> and <see cref="Av1Superblocks"/>. Null, the default: every frame is as large as its picture.
+    /// VP9 and AV1: frames of several sizes. Called with the number of a picture, it says how much of that one is coded: 9 to 16 for 8 / this of its width and height, down to half of them at 16; 0
+    /// for all of it. For a film that must stay below a bitrate where much changes. A frame may be predicted from those of other sizes, and players show all of them as large as the pictures came;
+    /// unlike with <see cref="Av1SuperResolution"/>, how they enlarge them is up to them. Together with that at least half of the width must be left. Not with <see cref="QIndex"/> 0, maps for
+    /// <see cref="Vp9Segments"/>, <see cref="Av1Segments"/> and <see cref="Av1Superblocks"/>, or AV1's hidden frames (<see cref="AltRefInterval"/>). Null, the default: every frame is as large as
+    /// its picture.
     /// </summary>
-    public Func<int, int>? Av1Resize { get; init; }
+    public Func<int, int>? Resize { get; init; }
     /// <summary>
     /// AV1: every so many frames after a key frame there is one that is coded without the frames before it, and none after it is predicted from those (an intra-only frame): from there on a
     /// player that lost frames shows the right pictures again. Players cannot start or seek there, as at a key frame. Null: none.
@@ -616,12 +617,13 @@ public sealed class VideoFileEncoderGpu : IDisposable
         if (options.AltRefLevels is < 1 or > 5) throw new ArgumentOutOfRangeException(nameof(options), "AltRefLevels is 1 to 5.");
         if (options.AltRefLevels != 1 & !av1) throw new NotSupportedException("Several hidden frames at once (AltRefLevels) are for AV1 only.");
         if (options.Av1TemporalLayers is < 1 or > Av1InterFrameEncoderGpu.MostTemporalLayers) throw new ArgumentOutOfRangeException(nameof(options), $"Av1TemporalLayers is 1 to {Av1InterFrameEncoderGpu.MostTemporalLayers}.");
-        if (av1 & options.Av1Resize != null)
+        if (options.Resize != null)
         {
-            if (options.AltRefInterval != null) throw new NotSupportedException("Frames of several sizes (Av1Resize) are not coded while hidden frames (AltRefInterval) wait to be shown.");
-            if (q == 0) throw new NotSupportedException("A smaller picture is no lossless one (QIndex 0): not with Av1Resize.");
-            if (options.Av1Segments?.Map != null || options.Av1Superblocks is { } blocks && (blocks.Quantizer != null || blocks.FilterLevel != null))
-                throw new NotSupportedException("A map (Av1Segments, Av1Superblocks) is for one size of the frames: not with Av1Resize.");
+            if (codec == VideoCodec.Vp8) throw new NotSupportedException("VP8 frames are predicted from frames of their own size only: Resize is for VP9 and AV1.");
+            if (av1 & options.AltRefInterval != null) throw new NotSupportedException("AV1 frames of several sizes (Resize) are not coded while hidden frames (AltRefInterval) wait to be shown.");
+            if (q == 0) throw new NotSupportedException("A smaller picture is no lossless one (QIndex 0): not with Resize.");
+            if (av1 ? options.Av1Segments?.Map != null || options.Av1Superblocks is { } blocks && (blocks.Quantizer != null || blocks.FilterLevel != null) : options.Vp9Segments?.Map != null)
+                throw new NotSupportedException("A map (Vp9Segments, Av1Segments, Av1Superblocks) is for one size of the frames: not with Resize.");
         }
         if (options.Av1TemporalLayers > 1 && av1 & options.AltRefInterval != null) throw new NotSupportedException("Hidden frames (AltRefInterval) are predicted from in both directions: not with Av1TemporalLayers.");
         if (options.AltRefInterval is { } interval)
@@ -869,7 +871,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
             : vp8 ? Vp8InterFrameEncoderGpu.GetMaxEncodedSize(width, height) : Vp9EncoderGpu.GetMaxEncodedSize(width, height, format.Chroma, format.BitDepth);
         Av1TileLayout av1Tiles = default;
         int codedWidth = av1 ? Av1SuperResolutionGpu.CodedWidth(width, vp8Options.Av1SuperResolution) : width;
-        var resize = av1 ? vp8Options.Av1Resize : null;
+        var resize = vp8Options.Resize;
         Av1TileLayout TilesOf(int codedWidth, int codedHeight)
             => Av1Level.TileLayout(codedWidth, codedHeight, Av1TileSuperblocks, Av1TileLayout.HardwareDecoderMaxTiles, fpsNum, fpsDen, av1LevelLimit);
         var grain = av1 ? GrainOf(vp8Options, width, height, lossless: false) : null;
@@ -932,7 +934,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 _vp9.SegmentMapStart = 0;
                 _vp9.ErrorResilient = vp8Options.Vp9ErrorResilient;
                 _vp9.FrameParallel = vp8Options.Vp9FrameParallel;
-                _vp9.RenderSize = vp8Options.DisplaySize;
+                _vp9.RenderSize = vp8Options.DisplaySize ?? (resize != null ? (width, height) : null);
+                _vp9.Resize = 0;
                 Vp9Setup?.Invoke(_vp9);
             }
         }
@@ -1021,6 +1024,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
                     else
                     {
                         _vp9!.Frame = HiddenVp9AltRef;
+                        if (resize != null) _vp9.Resize = resize(ahead);
                         _vp9.MaxIntraPercent = plannedHidden == null ? 50 : 100;
                     }
                     async Task<int> HiddenFrameAsync(int at) => vp8 ? await _vp8!.EncodeFrameAsync(y.View, u.View, v.View, width, height, at, output.View)
@@ -1150,6 +1154,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 {
                     key = planned ?? (k == 0 || sinceKey >= keyInterval);
                     _vp9!.MaxIntraPercent = planned == null ? 50 : 100;
+                    if (resize != null) _vp9.Resize = resize(k);
                     bool golden = ++sinceGolden >= _vp9.GoldenInterval;   // as VP8's
                     _vp9.Frame = altInterval == 0 ? null : new() { AltRefSignBias = k < altAt, RefreshGolden = golden };
                     if (golden) sinceGolden = 0;
