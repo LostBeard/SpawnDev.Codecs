@@ -466,5 +466,6 @@ internal static partial class Vp9ParseKernels
             if (r.Count > Vp8BoolDecoderGpu.BdValueSize && r.Count < Vp8BoolDecoderGpu.LotsOfBits && status == 0) status = 3;
         }
         work[a[Vp9PArg.StatusOffset] + tileCol] = status;
+        if (status != 0) results[Vp9CompArgs.RDamage] = 1;   // (from any tile, all of them the same number)
     }
 }

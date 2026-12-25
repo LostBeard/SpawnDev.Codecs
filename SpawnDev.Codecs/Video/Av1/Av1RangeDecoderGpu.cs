@@ -241,6 +241,10 @@ public static class Av1RangeDecoderGpu
         }
     }
 
+    /// <summary>More bits were read than the data have (libaom aom_daala_reader_has_overflowed: od_ec_dec_tell in bytes against the length).</summary>
+    internal static bool HasOverrun(ref Av1RangeDecoderGpuState state)
+        => ((state.Bptr - state.BufStart) * 8 - state.Cnt + state.TellOffs + 7) >> 3 > state.BufEnd - state.BufStart;
+
     /// <summary>od_ec_dec_normalize: the shared tail of every symbol decode (used by the AV1 decoder's int-context reads).</summary>
     internal static void NormalizeState(ref Av1RangeDecoderGpuState state, ArrayView<byte> buf, uint dif, uint rng)
         => Normalize(ref state, buf, dif, rng);

@@ -2,6 +2,8 @@
 //
 // The video decoders in a stream with damaged packets, as a live stream with losses has them: what fails says so, nothing is lost by it, and the stream goes on at the next key frame.
 
+using ILGPU.Runtime;
+using SpawnDev.Codecs.Video;
 using SpawnDev.Codecs.Video.Av1.Decoder;
 using SpawnDev.Codecs.Video.Vp8;
 using SpawnDev.Codecs.Video.Vp9.Decoder;
@@ -148,6 +150,148 @@ public abstract partial class CodecsTestBase
                     ("a key frame that is cut off", 0, p => p[..(p.Length / 2)]), ("a key frame's OBU with its forbidden bit", 0, p => Changed(p, 2, (byte)(p[2] | 0x80))), ("a key frame above the limit", 0, null),
                     ("an inter frame that is cut off", 1, p => p[..(p.Length / 2)]), ("an inter frame's OBU with its forbidden bit", 1, p => Changed(p, 2, (byte)(p[2] | 0x80))), ("an inter frame above the limit", 1, null),
                 }, SaysThatAFrameFailed, failures, times: 12);
+            foreach (string f in failures.Take(12)) Console.WriteLine($"[report] {f}");
+            NoFailures(failures);
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
+    /// VP9 frames cut to every length: an exception, or the right picture where what is missing is not needed, never another picture (the reader of the data gives zeros behind their end). The same
+    /// for the overload that leaves the picture on the accelerator, and for a file with such a frame, which the loader refuses.
+    /// </summary>
+    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
+    public async Task Vp9DecoderGpu_DataThatEndEarly_AreRefused()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            var v = Vp9VectorsAll().First(x => x.Name == "vp90-2-02-size-64x64.webm");
+            var packets = Vp9Packets.ReadFile(v.File).ToList();
+            using var decoder = new Vp9DecoderGpu(acc);
+            using var dst = acc.Allocate1D<byte>(64 * 64 * 3 / 2);
+            var failures = new List<string>();
+            int refused = 0, early = 0, right = 0;
+            foreach (int k in new[] { 0, 1 })
+                for (int length = 1; length < packets[k].Length; length++)
+                    foreach (bool onDevice in length % 8 == 0 ? new[] { false, true } : new[] { false })
+                    {
+                        if (k > 0) await decoder.DecodePacketAsync(packets[0]);
+                        string what = $"frame {k}, {length} of {packets[k].Length} bytes{(onDevice ? ", on the accelerator" : "")}";
+                        try
+                        {
+                            byte[]? picture;
+                            if (onDevice)
+                            {
+                                await decoder.DecodePacketAsync(packets[k][..length], dst.View);
+                                picture = await DeviceTransfer.DownloadAsync(dst.View, dst.Length);
+                            }
+                            else picture = (await decoder.DecodePacketAsync(packets[k][..length]))?.Planes;
+                            if (picture == null || Md5Hex(picture) != v.FrameMd5[k]) failures.Add($"{what}: another picture");
+                            else right++;
+                        }
+                        catch (InvalidDataException e)
+                        {
+                            refused++;
+                            if (e.Message.Contains("end before its blocks")) early++;
+                        }
+                        catch (Exception e) { failures.Add($"{what}: {Cause(e)}"); }
+                    }
+            if (early == 0) failures.Add("no frame was refused because its data end early");
+            for (int i = 0; i < packets.Count; i++)
+                if (Md5Hex((await decoder.DecodePacketAsync(packets[i]))!.Planes) != v.FrameMd5[i]) failures.Add($"picture {i} is another one behind all that");
+
+            // a file: the loader leaves the pictures on the accelerator and asks once, at its end
+            byte[] cut = packets[2][..(packets[2].Length / 2)];
+            using var loader = new VideoLoaderGpu(acc);
+            Equal(packets.Count, (await loader.LoadAsync(IvfOf("VP90", 64, 64, packets))).Frames.Count, "frames of the whole file");
+            foreach (int place in new[] { 2, packets.Count - 1 })
+                try
+                {
+                    var damaged = packets.ToList();
+                    damaged[place] = place == 2 ? cut : packets[place][..(packets[place].Length / 2)];
+                    failures.Add($"a file whose frame {place} ends early is read, {(await loader.LoadAsync(IvfOf("VP90", 64, 64, damaged))).Frames.Count} frames");
+                }
+                catch (InvalidDataException) { }
+            Console.WriteLine($"[report] {acc.AcceleratorType}: VP9 cut to every length: {refused} refused, {early} of them because the data end early, {right} right, {failures.Count} failures");
+            foreach (string f in failures.Take(12)) Console.WriteLine($"[report] {f}");
+            NoFailures(failures);
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    private static byte[] IvfOf(string fourCc, int width, int height, IEnumerable<byte[]> packets)
+    {
+        var file = new MemoryStream();
+        void Write(long value, int bytes) { for (int i = 0; i < bytes; i++) file.WriteByte((byte)(value >> 8 * i)); }
+        file.Write("DKIF"u8);
+        Write(0, 2); Write(32, 2);
+        file.Write(System.Text.Encoding.ASCII.GetBytes(fourCc));
+        Write(width, 2); Write(height, 2); Write(30, 4); Write(1, 4); Write(packets.Count(), 4); Write(0, 4);
+        int time = 0;
+        foreach (byte[] packet in packets)
+        {
+            Write(packet.Length, 4); Write(time++, 8);
+            file.Write(packet);
+        }
+        return file.ToArray();
+    }
+
+    /// <summary>
+    /// AV1 frames whose last tile is cut, with sizes that fit the shorter data: refused, or right where what is missing is not needed. (The decoder looks up to two bytes ahead of what it has used, so
+    /// up to two missing bytes can give another picture that only the padding bits would show, as in libaom's decoder without that check.)
+    /// </summary>
+    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
+    public async Task Av1DecoderGpu_DataThatEndEarly_AreRefused()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            var v = Av1Vectors().First(x => x.Name == "av1-1-b8-06-mfmv.ivf");
+            using var decoder = new Av1DecoderGpu(acc);
+            var failures = new List<string>();
+            int early = 0, right = 0;
+            // the last OBU of a temporal unit with so many bytes less, and the size it has then
+            static byte[] Shorter(byte[] tu, int less)
+            {
+                int at = 0, header = 0, start = 0, size = 0;
+                while (at < tu.Length)
+                {
+                    header = at;
+                    int p = at + ((tu[at] & 4) != 0 ? 2 : 1), shift = 0;
+                    size = 0;
+                    do { size |= (tu[p] & 0x7F) << shift; shift += 7; } while ((tu[p++] & 0x80) != 0);
+                    start = p;
+                    at = p + size;
+                }
+                var bytes = new List<byte>();
+                for (int rest = size - less; ; rest >>= 7)
+                {
+                    bytes.Add((byte)(rest > 127 ? rest & 0x7F | 0x80 : rest));
+                    if (rest <= 127) break;
+                }
+                return tu[..(header + ((tu[header] & 4) != 0 ? 2 : 1))].Concat(bytes).Concat(tu[start..(start + size - less)]).ToArray();
+            }
+            foreach (int k in new[] { 0, 1 })
+            {
+                byte[] tu = v.TemporalUnits[k];
+                foreach (int less in new[] { 3, 4, 8, 20, 100, tu.Length / 4, tu.Length / 2, tu.Length * 3 / 4 })
+                {
+                    for (int i = 0; i < k; i++) await decoder.DecodePacketAsync(v.TemporalUnits[i]);
+                    try
+                    {
+                        var picture = await decoder.DecodePacketAsync(Shorter(tu, less));
+                        if (picture == null || Md5Hex(picture.Planes) != v.Frames[k].Md5) failures.Add($"frame {k} of {tu.Length} bytes, {less} less: another picture");
+                        else right++;
+                    }
+                    catch (InvalidDataException e) when (e.Message.Contains("end before its blocks")) { early++; }
+                    catch (Exception e) { failures.Add($"frame {k} of {tu.Length} bytes, {less} less: {Cause(e)}"); }
+                }
+            }
+            if (early == 0) failures.Add("no frame was refused because its data end early");
+            Console.WriteLine($"[report] {acc.AcceleratorType}: AV1 frames with shorter data: {early} refused, {right} right, {failures.Count} failures");
             foreach (string f in failures.Take(12)) Console.WriteLine($"[report] {f}");
             NoFailures(failures);
         }

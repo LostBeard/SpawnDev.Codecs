@@ -208,6 +208,7 @@ public sealed class VideoLoaderGpu : IDisposable
                     await pictures.AddAsync(shown.Format, shown.Planes);
                     return true;
                 });
+                await dec.ThrowIfDamagedAsync();   // once for all frames: whether the data of one ended early
                 break;
             }
             default:

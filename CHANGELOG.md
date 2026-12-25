@@ -9,6 +9,8 @@
 - **FIXED: a `Vp9DecoderGpu` that met about ten damaged packets refused every later one** (since 1.1.0).
 - **After a packet that did not decode, `Vp8DecoderGpu`, `Vp9DecoderGpu` and `Av1DecoderGpu` go on at the next key frame** (VP9 and AV1 also at an intra-only frame): the inter frames before it throw, as
   they do in libvpx and libaom. They would predict from the wrong pictures, and VP8 and AV1 gave those without a word. New: `Vp8DecodeError.AfterDamage`.
+- **VP9 and AV1 frames whose data end early are refused** (`InvalidDataException`; `Vp9DecoderGpu`, `Av1DecoderGpu`, `VideoLoaderGpu`, `WebMVideoLoaderGpu`, AVIF): until now such a frame gave another
+  picture without a word. For a VP9 picture that stays on the accelerator (`DecodePacketAsync(packet, dst)`), that takes a readback of one number a frame; elsewhere it costs nothing.
 - **NEW: `DecodeLimits`**: how much a decoder may make of a file, as the property `Limits` of every picture, film, sound and archive decoder and of the loaders. By default a picture or frame may have
   268,435,456 pixels (16384 x 16384), an archive may give 2 GB and a sound 8 GB; `DecodeLimits.None` lifts that. Above a limit there is a `DecodeLimitException`, before
   memory is taken; `DeflateDecodeOptions.MaxOutputBytes` throws it too. Until now only the formats themselves were a bound: pictures up to 2 GB of RGBA.

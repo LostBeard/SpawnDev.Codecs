@@ -52,7 +52,9 @@ internal static class Vp9CompArgs
     public const int Offset = 0, Size = 1, Lossless = 2, IntraOnly = 3, Switchable = 4, AllowHp = 5, SignBias = 6;   // 6..8 = LAST, GOLDEN, ALTREF
     public const int Count = 9;
     public const int RTxMode = 0, RRefMode = 1, RCompFixed = 2, RCompVar0 = 3, RCompVar1 = 4, RError = 5;
-    public const int ResultCount = 6;
+    /// <summary>Not 0 when the data of a frame ended early or were not valid, in the compressed header or in any tile; no frame clears it, the host does when it has read it.</summary>
+    public const int RDamage = 6;
+    public const int ResultCount = 7;
 }
 
 /// <summary>Kernels for the frame contexts and the compressed header.</summary>
@@ -199,6 +201,7 @@ internal static class Vp9CompressedHeaderKernels
         results[Vp9CompArgs.RCompVar0] = compVar0;
         results[Vp9CompArgs.RCompVar1] = compVar1;
         results[Vp9CompArgs.RError] = error;
+        if (error != 0) results[Vp9CompArgs.RDamage] = 1;
     }
 
     private static int ReadBit(ref Vp8BoolDecoderGpuState r, ArrayView<byte> buf) => Vp8BoolDecoderGpu.DecodeBool(ref r, buf, 128);
@@ -268,6 +271,7 @@ public sealed class Vp9FrameContextsGpu : IDisposable
         _args = _acc.Allocate1D<int>(Vp9CompArgs.Count);
         _segs = _acc.Allocate1D(Vp9CompressedHeaderKernels.BuildSegments());   // constant table (syntax order)
         _results = _acc.Allocate1D<int>(Vp9CompArgs.ResultCount);
+        _results.View.MemSetToZero();
         _tables = _acc.Allocate1D(Vp9T.Packed);
         _sum = _acc.Allocate1D<int>(Vp9Cnt.Size);
         _totals = _acc.Allocate1D<int>(16);
@@ -364,7 +368,11 @@ public sealed class Vp9FrameContextsGpu : IDisposable
     /// <summary>The compressed header's results (tx mode, reference mode, compound refs, error) on the accelerator.</summary>
     public ArrayView<int> Results => _results.View;
 
-    /// <summary>Read the six result ints (a tiny scalar readback).</summary>
+    /// <summary>Asks for <see cref="Vp9CompArgs.RDamage"/> (a readback of one int; together with that of a picture one wait does for both).</summary>
+    internal Task<int[]> ReadDamageAsync() => _results.View.SubView(Vp9CompArgs.RDamage, 1).CopyToHostAsync();
+    internal void ClearDamage() => _results.View.SubView(Vp9CompArgs.RDamage, 1).MemSetToZero();
+
+    /// <summary>Read the result ints (a tiny scalar readback).</summary>
     public async Task<Vp9CompressedHeaderResult> ReadResultsAsync()
     {
         var r = await _results.View.CopyToHostAsync();

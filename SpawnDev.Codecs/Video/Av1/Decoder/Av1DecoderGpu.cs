@@ -234,7 +234,7 @@ public sealed class Av1DecoderGpu : IDisposable
                 Limits.CheckPixels("AV1 frame", Math.Max(h.UpscaledWidth, h.FrameWidth), h.FrameHeight);
                 int err = await _pipe.ParseFrameAsync(tu, f, sh, _parser.References);
                 if (err == 0) err = await _pipe.ReconstructAsync();
-                if (err != 0) throw new InvalidDataException($"AV1: the frame did not decode (error {err}).");
+                if (err != 0) throw new InvalidDataException(err == Av1DecodeError.TileTruncated ? "AV1: the data of a tile end before its blocks do." : $"AV1: the frame did not decode (error {err}).");
                 // each stage returns at once when the frame header turns it off
                 await _pipe.DeblockAsync();
                 await _pipe.CdefAsync();

@@ -186,6 +186,21 @@ internal sealed class Vp9DecodePipeline : IDisposable
     /// <summary>A packet could not be taken apart into its frames: see <see cref="Vp9HeaderReader.AbandonFrame"/>.</summary>
     internal void Abandon() => _reader.AbandonFrame();
 
+    /// <summary>
+    /// Whether the data of a frame since the last call ended early or were not valid. The kernels cannot throw: they read zeros behind the end, and the picture is another one. Decoding does not wait for
+    /// the accelerator, so who asks for a picture asks for this too.
+    /// </summary>
+    internal Task<int[]> ReadDamageAsync() => _contexts.ReadDamageAsync();
+
+    /// <summary>Throws when <paramref name="damage"/> says so (libvpx: "Frame data is corrupted"); inter frames are refused from there on until a key frame.</summary>
+    internal void ThrowIf(int[] damage)
+    {
+        if (damage[0] == 0) return;
+        _contexts.ClearDamage();
+        Abandon();
+        throw new InvalidDataException("VP9: a frame's data end before its blocks do, or are not valid.");
+    }
+
     /// <summary>The frame behind its header <paramref name="h"/>.</summary>
     private async Task<Vp9FrameInfo> DecodeAsync(Vp9FrameInfo h, ReadOnlyMemory<byte> frame, ArrayView<byte> frameView, int frameOffset, Func<Vp9FrameInfo, Task>? afterRecon)
     {

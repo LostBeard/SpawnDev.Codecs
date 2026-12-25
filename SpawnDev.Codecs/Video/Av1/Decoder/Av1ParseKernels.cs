@@ -177,6 +177,7 @@ internal static partial class Av1ParseKernels
             DecodePartition<TTools>(ref r, data, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left,
                 miRow, miCol, sbSize, rowStart, colStart, rowEnd, colEnd);
         }
+        if (Av1RangeDecoderGpu.HasOverrun(ref r)) SetError(st, fm, Av1DecodeError.TileTruncated);
         Av1RangeDecoderGpu.Save(st, ts + Av1TileState.Decoder, ref r);
     }
 

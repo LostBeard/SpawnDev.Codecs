@@ -151,13 +151,16 @@ public sealed class Vp9DecoderGpu : IDisposable
     public async Task<byte[]?> DecodeAlphaPacketAsync(ReadOnlyMemory<byte> alphaPacket)
     {
         _alphaPipe ??= new Vp9DecodePipeline(_acc) { Limits = _limits };
-        int show = await DecodePacketCoreAsync(_alphaPipe, alphaPacket);
+        int show = await DecodeCheckedAsync(_alphaPipe, alphaPacket);
         if (show < 0) return null;
         var l = _alphaPipe.Frames.Layout(show);
         long size = (long)l.Width * l.Height;
         using var dst = _acc.Allocate1D<byte>(Format(_alphaPipe, show).PlanarBytes);
         Pack(_alphaPipe, show, dst.View);
-        return await DeviceTransfer.DownloadAsync(dst.View, size);   // the luma plane comes first
+        var damage = _alphaPipe.ReadDamageAsync();
+        byte[] plane = await DeviceTransfer.DownloadAsync(dst.View, size);   // the luma plane comes first
+        _alphaPipe.ThrowIf(await damage);
+        return plane;
     }
 
     /// <summary>Decode one packet (a WebM block or IVF frame; superframes included). Returns its picture, or null when the
@@ -165,31 +168,42 @@ public sealed class Vp9DecoderGpu : IDisposable
     /// <exception cref="InvalidDataException">The packet is damaged. Behind a packet that threw, inter frames throw too until the next key frame or intra-only frame.</exception>
     public async Task<Vp9VideoFrame?> DecodePacketAsync(ReadOnlyMemory<byte> packet)
     {
-        int show = await DecodePacketCoreAsync(_pipe, packet);
+        int show = await DecodeCheckedAsync(_pipe, packet);
         if (show < 0) return null;
         var format = Format(_pipe, show);
         using var dst = _acc.Allocate1D<byte>(format.PlanarBytes);
         Pack(_pipe, show, dst.View);
-        return new Vp9VideoFrame(format, await DeviceTransfer.DownloadAsync(dst.View, format.PlanarBytes));
+        var damage = _pipe.ReadDamageAsync();   // asked for with the picture: one wait for both
+        byte[] planes = await DeviceTransfer.DownloadAsync(dst.View, format.PlanarBytes);
+        _pipe.ThrowIf(await damage);
+        return new Vp9VideoFrame(format, planes);
     }
 
     /// <summary>
     /// Decode one packet and write its picture (tight planar Y, U, V; see <see cref="Vp9PictureFormat.PlanarBytes"/>) into
     /// <paramref name="dst"/> on the accelerator. Returns the picture's format, or null when the packet shows nothing.
     /// </summary>
+    /// <exception cref="InvalidDataException">The packet is damaged, or its data end early (<paramref name="dst"/> may be written then). Behind a packet that threw, inter frames throw too until the next key frame or intra-only frame.</exception>
     public async Task<Vp9PictureFormat?> DecodePacketAsync(ReadOnlyMemory<byte> packet, ArrayView1D<byte, Stride1D.Dense> dst)
     {
-        int show = await DecodePacketCoreAsync(_pipe, packet);
+        int show = ChecksEveryFrame ? await DecodeCheckedAsync(_pipe, packet) : await DecodePacketCoreAsync(_pipe, packet);
         if (show < 0) return null;
         var format = Format(_pipe, show);
         if (dst.Length < format.PlanarBytes) throw new ArgumentException($"dst holds {dst.Length} bytes, the picture needs {format.PlanarBytes}.", nameof(dst));
         Pack(_pipe, show, dst);
+        if (ChecksEveryFrame) _pipe.ThrowIf(await _pipe.ReadDamageAsync());
         return format;
     }
 
+    /// <summary>Measurements only: whether a picture that stays on the accelerator is given only when the accelerator has said that its data were whole (a readback of one int a frame).</summary>
+    internal bool ChecksEveryFrame { get; set; } = true;
+
+    /// <summary>For <see cref="DecodePacketOnDeviceAsync"/>, which does not look: throws when the data of any frame since the last look ended early or were not valid. Once behind the last packet of a file.</summary>
+    internal async Task ThrowIfDamagedAsync() => _pipe.ThrowIf(await _pipe.ReadDamageAsync());
+
     /// <summary>
     /// Decode one packet; its picture (tight planar Y, U, V) stays on the accelerator in a buffer of the decoder's, as large as it has to be, which the next packet overwrites.
-    /// Null when the packet shows nothing.
+    /// Null when the packet shows nothing. Nothing says here that a frame's data ended early: <see cref="ThrowIfDamagedAsync"/> does.
     /// </summary>
     internal async Task<(Vp9PictureFormat Format, ArrayView1D<byte, Stride1D.Dense> Planes)?> DecodePacketOnDeviceAsync(ReadOnlyMemory<byte> packet)
     {
@@ -217,12 +231,20 @@ public sealed class Vp9DecoderGpu : IDisposable
     public async Task<Vp9VideoFrameJS?> DecodePacketAsync(TypedArray packet)
     {
         ArgumentNullException.ThrowIfNull(packet);
-        int show = await DecodePacketCoreAsync(_pipe, packet.ReadBytes());
+        int show = await DecodeCheckedAsync(_pipe, packet.ReadBytes());
         if (show < 0) return null;
         var format = Format(_pipe, show);
         using var dst = _acc.Allocate1D<byte>(format.PlanarBytes);
         Pack(_pipe, show, dst.View);
-        return new Vp9VideoFrameJS(format, await DeviceTransfer.DownloadUint8ArrayAsync(dst.View, format.PlanarBytes));
+        var damage = _pipe.ReadDamageAsync();
+        var planes = await DeviceTransfer.DownloadUint8ArrayAsync(dst.View, format.PlanarBytes);
+        try { _pipe.ThrowIf(await damage); }
+        catch
+        {
+            planes.Dispose();
+            throw;
+        }
+        return new Vp9VideoFrameJS(format, planes);
     }
 
     /// <summary>
@@ -234,12 +256,28 @@ public sealed class Vp9DecoderGpu : IDisposable
     {
         ArgumentNullException.ThrowIfNull(alphaPacket);
         _alphaPipe ??= new Vp9DecodePipeline(_acc) { Limits = _limits };
-        int show = await DecodePacketCoreAsync(_alphaPipe, alphaPacket.ReadBytes());
+        int show = await DecodeCheckedAsync(_alphaPipe, alphaPacket.ReadBytes());
         if (show < 0) return null;
         var l = _alphaPipe.Frames.Layout(show);
         using var dst = _acc.Allocate1D<byte>(Format(_alphaPipe, show).PlanarBytes);
         Pack(_alphaPipe, show, dst.View);
-        return await DeviceTransfer.DownloadUint8ArrayAsync(dst.View, (long)l.Width * l.Height);   // the luma plane comes first
+        var damage = _alphaPipe.ReadDamageAsync();
+        var plane = await DeviceTransfer.DownloadUint8ArrayAsync(dst.View, (long)l.Width * l.Height);   // the luma plane comes first
+        try { _alphaPipe.ThrowIf(await damage); }
+        catch
+        {
+            plane.Dispose();
+            throw;
+        }
+        return plane;
+    }
+
+    /// <summary>Decodes a packet; one that shows nothing has no picture whose readback could ask for its damage, so that is asked for here: the exception belongs to its packet.</summary>
+    private async Task<int> DecodeCheckedAsync(Vp9DecodePipeline pipe, ReadOnlyMemory<byte> packet)
+    {
+        int show = await DecodePacketCoreAsync(pipe, packet);
+        if (show < 0 && !packet.IsEmpty) pipe.ThrowIf(await pipe.ReadDamageAsync());
+        return show;
     }
 
     private async Task<int> DecodePacketCoreAsync(Vp9DecodePipeline pipe, ReadOnlyMemory<byte> packet)
