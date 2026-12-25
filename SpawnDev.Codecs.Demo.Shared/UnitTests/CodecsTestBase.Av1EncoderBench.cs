@@ -19,6 +19,7 @@
 // AV1_BENCH_CDEFSETS: what files have, with up to so many CDEF strength sets a frame (2, 4, 8).
 // AV1_BENCH_AHEAD: what files have, with hidden frames: pictures a group / how many wait at once / the quantizer steps of each of these against the frames without any, and those of the
 // frames between them (such as 8/3/0.7/0.85/1/1.1); AV1_BENCH_AHEADTOOLS=1: these with every tool that came after files' (the four above),
+// AV1_BENCH_AHEADTOOLS=2: also with more transform types for intra blocks and a filter for each direction; AV1_BENCH_NEWER=1: all of those without hidden frames,
 // AV1_BENCH_INTRATYPES=1: what files have, with every transform type for intra blocks, and with every one for all blocks; AV1_BENCH_TRANSFORMED: what files have, chosen by transformed differences, with what a bit is worth times this (TransformedSteps, such as 1); AV1_BENCH_ORDERHINTS=0: without order hints; AV1_BENCH_SMOOTH: the farthest hidden picture averaged with so many on either side / SmoothingStrength (such as 3/1);
 // AV1_BENCH_WEIGHTS: the configurations of AV1_BENCH_AHEAD, also with references weighted by their distance, that have to be so many steps closer than the mean (such as 0.25,0.5);
 // AV1_BENCH_DUAL=1: what files have, with an interpolation filter for each direction; AV1_BENCH_LAG: how many frames libaom looks ahead.
@@ -145,8 +146,9 @@ public abstract partial class CodecsTestBase
                 double[] z = part.Split('/').Select(s => double.Parse(s, CultureInfo.InvariantCulture)).ToArray();
                 int levels = (int)z[1];
                 if (z.Length != levels + 3) throw new FormatException($"AV1_BENCH_AHEAD: {part} has {z.Length} numbers, {levels} levels need {levels + 3}.");
-                bool tools = Environment.GetEnvironmentVariable("AV1_BENCH_AHEADTOOLS") == "1";
-                string name = $"files, hidden frames {part}{(tools ? ", every newer tool" : "")}{(weights == "" ? "" : $", weighted by distance from {weights}")}";
+                string which = Environment.GetEnvironmentVariable("AV1_BENCH_AHEADTOOLS") ?? "0";
+                bool tools = which is "1" or "2", all = which == "2";
+                string name = $"files, hidden frames {part}{(all ? ", all newer tools" : tools ? ", every newer tool" : "")}{(weights == "" ? "" : $", weighted by distance from {weights}")}";
                 plans[name] = ((int)z[0], z[2..^1], z[^1]);
                 configs.Add((name, () =>
                 {
@@ -154,6 +156,7 @@ public abstract partial class CodecsTestBase
                     e.FramesAhead = levels;
                     e.CompoundPrediction = true;
                     e.TransformTypes = e.RectangularBlocks = e.OverlappedBlocks = e.OlderReference = tools;
+                    e.IntraTypes = e.DualFilters = all;
                     e.OrderHints = Environment.GetEnvironmentVariable("AV1_BENCH_ORDERHINTS") != "0";
                     e.SmoothingStrength = smoothing[1];
                     e.DistanceWeights = weights != "";
@@ -163,6 +166,13 @@ public abstract partial class CodecsTestBase
             }
             double[] quantizerSteps = Enumerable.Range(0, 256).Select(q => (double)Av1DequantTables.AcQuantQtx(q, 0, 8)).ToArray();
             string lag = Environment.GetEnvironmentVariable("AV1_BENCH_LAG") ?? "0";
+            if (Environment.GetEnvironmentVariable("AV1_BENCH_NEWER") == "1")
+                configs.Add(("files, all newer tools", () =>
+                {
+                    var e = VideoFileEncoderGpu.NewAv1Encoder(acc);
+                    e.OlderReference = e.CompoundPrediction = e.TransformTypes = e.RectangularBlocks = e.OverlappedBlocks = e.IntraTypes = e.DualFilters = true;
+                    return e;
+                }));
             bool everyType = Environment.GetEnvironmentVariable("AV1_BENCH_TYPES") == "1";
             if (everyType) configs.Add(("files, every transform type", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.TransformTypes = true; return e; }));
             if (Environment.GetEnvironmentVariable("AV1_BENCH_DUAL") == "1")
