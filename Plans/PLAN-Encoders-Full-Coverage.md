@@ -49,7 +49,8 @@ with the output decoding to the encoder's own reconstruction byte for byte in OU
      its name; first IntraDeadZone and IntraLambdaDivisor on key frames alone, AV1_BENCH_FRAMES=1). FOUND on the way: no intra block could be predicted from below left (angles past 180
      degrees, D203 and H_PRED with a positive delta), because the wave order never has the 16x16 position below left; libaom loses 21 % without directions at all. Written 2026-12-25 (`BelowLeft`, on; not
      compiled): they compete wherever the decoder has no such pixels by the coding order (it repeats the last one to the left) or they lie in the position to the left. Left out are 5 of a superblock's 16
-     positions, for 16x16 blocks and the lower left 8x8 block; those would need another wave order.
+     positions, for 16x16 blocks and the lower left 8x8 block; those would need another wave order: with
+     below left as a dependency a tile of 4x4 superblocks takes 86 waves instead of 46 (2x2: 38 instead of 22), so about twice the launches; only if the measurement says that these directions are worth much.
      An older reference that stays the key frame (AV1_BENCH_OLDER=9999/0.5) with the fine key frame: +67.3 % against libaom instead of +96.7. The ratio waits until that is understood:
      `Bench_Av1InterFrameEncoder_FrameByFrameFromLibaomsKeyFrame` starts both encoders from libaom's key frame.
      libvpx, the same clip: VP9's key frame has exactly 0.25 of the step at every crf, its golden frames (the 8th, 10th, 16th) 0.50; VP8's golden frame, every 7th as ours, has quantizer index 8 to 14 where
