@@ -198,7 +198,9 @@ reference_select = 0, every global motion type IDENTITY.
         frames +1 to +15 B). Two to eight colours for luma and for chroma of 16x16 and 8x8 intra blocks, chosen by
         k-means and real prices before the intra waves, coded with the neighbours' colours. Off until the bench says what its flag costs on camera pictures.
         Open: the choice does not know which colours the neighbours have (each saves up to 8 bits); whether an inter frame's block becomes intra does not ask palettes;
-        rectangular and larger blocks; copying from the same frame (intrabc), the other screen content tool.
+        rectangular and larger blocks; copying from the same frame (intrabc), the other screen content tool: worth nothing on two real
+        screen pictures (a page of GitHub, source code; libaom with tune-content=screen, crf 12 to 48: +0.0 % without it), where palettes are worth 24 and 33 % and tiles of 256 cost 2.4 and 2.7 % (2026-12-25,
+        _runs/screen/bc.py). So it comes last, for completeness.
   - [ ] Real prices for the intra modes (`IntraPrices`), written 2026-12-23, right on Velocity (two real clips with 8x8 blocks: 9.0 and 5.4 % fewer bytes than without either, 8.6 and 4.0 %
         with 8x8 blocks alone; a key frame 8.8 and 4.0 % against 5.9 and -1.4 %): every mode but DC counted as 2 bits, an angle as 1. By the default
         probabilities a key frame's mode costs 0.7 to 8.9 bits (its neighbours decide), an angle 1.1 to 4.5, chroma's vertical mode after luma's 1.1. Off until measured.

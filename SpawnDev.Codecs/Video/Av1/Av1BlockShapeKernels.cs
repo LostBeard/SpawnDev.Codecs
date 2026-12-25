@@ -173,30 +173,49 @@ internal static class Av1BlockShapeKernels
     {
         var p = args.P;
         int planes = Av1InterEncodeKernels.Planes(p);
-        long coded = Av1LargeTransformKernels.Worth(args.Lambda, SkipPrice(prices, 0)), empty = Av1LargeTransformKernels.Worth(args.Lambda, SkipPrice(prices, 1));
+        StartCost(prices, args.Lambda, out long coded, out long empty);
         for (int plane = 0; plane < planes; plane++)
         {
             Av1VectorChoiceKernels.Residual(reference, constants, tab, src, shorts, p, miRow, miCol, w4, h4, plane, name, mv, out int w, out int h);
-            int n = w * h;
-            Av1ForwardTypedGpu.Forward2d(shorts, ints, 0, n, 2 * n, w, h, 0, 0);
-            for (int c = 0; c < n; c++) ints[KeptAt + c] = ints[c];
-            if ((args.Modes & WithTrim) != 0) Av1InterEncodeKernels.QuantizeTrimmed(ints, w, h, args.QDc, args.QAc, args.Lambda, args.DeadZone, 0);
-            else Av1ForwardQuantizerGpu.QuantizeBlockDeadZone(ints, 0, n, args.QDc, args.QAc, args.DeadZone);
-            long left = 0, energy = 0;
-            for (int c = 0; c < n; c++)
-            {
-                long v = ints[KeptAt + c], e = v - (long)ints[c] * (c == 0 ? args.QDc : args.QAc);
-                energy += v * v;
-                left += e * e;
-            }
-            int context = plane == 0 ? 0 : 7, price = 0;   // a transform as large as the block; chroma between blocks without any
-            Av1LargeTransformKernels.Coefficients<Av1SymbolPrice>(tab, ints, 0, true, prices, 0, ref price, 0, scratch, w, h, plane, context, 0, Av1LargeTransformKernels.InterType(plane, w < h ? w : h));
-            long with = left + Av1LargeTransformKernels.Worth(args.Lambda, price), without = energy + Av1LargeTransformKernels.Worth(args.Lambda, Av1SymbolPrice.Of(prices,
-                Av1SymbolStreamGpu.NamedEntry(1, Av1ContextLayout.TxbSkipCdf + (Av1LargeTransformKernels.SizeContext(w, h) * Av1KeyframeConstantsGpu.TxbSkipContexts + context) * 3, 2)));
-            coded += with < without ? with : without;
-            empty += energy;
+            PlaneCost(tab, prices, ints, shorts, scratch, args, (args.Modes & WithTrim) != 0, plane, w, h, ref coded, ref empty);
         }
         return coded < empty ? coded : empty;
+    }
+
+    /// <summary>What a block's skip flag costs: with levels in some plane (<paramref name="coded"/>) and without any (<paramref name="empty"/>). <see cref="PlaneCost"/> adds the planes.</summary>
+    internal static void StartCost(ArrayView<int> prices, int lambda, out long coded, out long empty)
+    {
+        coded = Av1LargeTransformKernels.Worth(lambda, SkipPrice(prices, 0));
+        empty = Av1LargeTransformKernels.Worth(lambda, SkipPrice(prices, 1));
+    }
+
+    /// <summary>
+    /// Adds what a plane of an inter block leaves and costs, whose residual is in <paramref name="shorts"/>, row by row: with its levels or without any, whichever is less, to
+    /// <paramref name="coded"/>, and without any to <paramref name="empty"/>. By the symbols themselves: Av1InterEncodeKernels.Trim's prices are those of key frames, where few blocks are empty.
+    /// Uses 768 of <paramref name="ints"/>. <paramref name="trim"/>: the levels are those that are worth their bits.
+    /// </summary>
+    internal static void PlaneCost(ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> ints, ArrayView<short> shorts, ArrayView<byte> scratch, Av1ResidualArgs args, bool trim, int plane,
+        int w, int h, ref long coded, ref long empty)
+    {
+        int n = w * h;
+        Av1ForwardTypedGpu.Forward2d(shorts, ints, 0, n, 2 * n, w, h, 0, 0);
+        for (int c = 0; c < n; c++) ints[KeptAt + c] = ints[c];
+        if (trim) Av1InterEncodeKernels.QuantizeTrimmed(ints, w, h, args.QDc, args.QAc, args.Lambda, args.DeadZone, 0);
+        else Av1ForwardQuantizerGpu.QuantizeBlockDeadZone(ints, 0, n, args.QDc, args.QAc, args.DeadZone);
+        long left = 0, energy = 0;
+        for (int c = 0; c < n; c++)
+        {
+            long v = ints[KeptAt + c], e = v - (long)ints[c] * (c == 0 ? args.QDc : args.QAc);
+            energy += v * v;
+            left += e * e;
+        }
+        int context = plane == 0 ? 0 : 7, price = 0;   // a transform as large as the block; chroma between blocks without any
+        Av1LargeTransformKernels.Coefficients<Av1SymbolPrice>(tab, ints, 0, true, prices, 0, ref price, 0, scratch, w, h, plane, context, 0,
+            plane == 0 & args.P.AllTypes != 0 ? Av1LargeTransformKernels.TypeEntry(tab, true, true, w < h ? w >> 3 : h >> 3, 0, 0) : Av1LargeTransformKernels.InterType(plane, w < h ? w : h));
+        long with = left + Av1LargeTransformKernels.Worth(args.Lambda, price), without = energy + Av1LargeTransformKernels.Worth(args.Lambda, Av1SymbolPrice.Of(prices,
+            Av1SymbolStreamGpu.NamedEntry(1, Av1ContextLayout.TxbSkipCdf + (Av1LargeTransformKernels.SizeContext(w, h) * Av1KeyframeConstantsGpu.TxbSkipContexts + context) * 3, 2)));
+        coded += with < without ? with : without;
+        empty += energy;
     }
 
     /// <summary>The price of a block's skip flag, where one of its two neighbours has it.</summary>

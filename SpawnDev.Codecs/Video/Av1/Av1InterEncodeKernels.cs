@@ -1487,7 +1487,7 @@ internal static class Av1InterEncodeKernels
                             plane == 1 ? cflU : Av1IntraPred.CflAlpha(mi[cell + Av1Mi.Cfl], 2), p.BitDepth);
                     continue;
                 }
-                // the residual the block would code (pixels past the picture repeat its last column / row, as the residual pass's)
+                // the residual the block would code (past the picture the difference at its last column / row goes on, as in Residual)
                 int srcW = luma ? frameP.Width : frameP.ChromaWidth, srcH = luma ? frameP.Height : frameP.ChromaHeight;
                 int srcAt = luma ? frameP.YPlaneOff : pl == 1 ? frameP.UPlaneOff : frameP.VPlaneOff;
                 // CFL: the residual's products with the luma, whose quotient is the best alpha: 64 * sum(residual * ac) / sum(ac^2)
@@ -1496,11 +1496,11 @@ internal static class Av1InterEncodeKernels
                 int num = 0, den = 0, extra = p.BitDepth - 8, less = n > 64 ? 2 : 0;
                 for (int r = 0; r < h; r++)
                 {
-                    int sy = y + r < srcH ? y + r : srcH - 1, rowNum = 0, rowDen = 0;
+                    int row = y + r < srcH ? r : srcH - 1 - y, rowNum = 0, rowDen = 0;
                     for (int c = 0; c < w; c++)
                     {
-                        int sx = x + c < srcW ? x + c : srcW - 1;
-                        int v = src[srcAt + sy * srcW + sx] - frame[at + r * stride + c];
+                        int col = x + c < srcW ? c : srcW - 1 - x;
+                        int v = row < 0 | col < 0 ? 0 : src[srcAt + (y + row) * srcW + x + col] - frame[at + row * stride + col];
                         shorts[r * w + c] = (short)v;
                         int ac = cfl ? (Av1IntraPred.CflQ3(scratch, sAt, r, c) - lumaAvg) >> extra : 0;
                         rowNum += (v >> extra) * ac;
@@ -1795,8 +1795,8 @@ internal static class Av1InterEncodeKernels
     }
 
     /// <summary>
-    /// What the prediction in <paramref name="frame"/> leaves over of a transform block, row by row to <paramref name="shorts"/>; pixels past the picture repeat its last column or row.
-    /// Returns where the block starts in the frame.
+    /// What the prediction in <paramref name="frame"/> leaves over of a transform block, row by row to <paramref name="shorts"/>. Past the picture the difference at its
+    /// last column or row goes on, whatever the prediction has there: nobody sees those pixels, and this costs the fewest bits; a block that has none of the picture leaves nothing over. Returns where the block starts in the frame.
     /// </summary>
     internal static int Residual(ArrayView<int> src, ArrayView<int> frame, ArrayView<short> shorts, int miRow, int miCol, int plane, int w, int h, Av1FrameSeqEncodeParams p, out int stride)
     {
@@ -1808,11 +1808,11 @@ internal static class Av1InterEncodeKernels
         int srcAt = luma ? p.YPlaneOff : plane == 1 ? p.UPlaneOff : p.VPlaneOff;
         for (int r = 0; r < h; r++)
         {
-            int sy = y + r < srcH ? y + r : srcH - 1;
+            int row = y + r < srcH ? r : srcH - 1 - y;
             for (int c = 0; c < w; c++)
             {
-                int sx = x + c < srcW ? x + c : srcW - 1;
-                shorts[r * w + c] = (short)(src[srcAt + sy * srcW + sx] - frame[at + r * stride + c]);
+                int col = x + c < srcW ? c : srcW - 1 - x;
+                shorts[r * w + c] = (short)(row < 0 | col < 0 ? 0 : src[srcAt + (y + row) * srcW + x + col] - frame[at + row * stride + col]);
             }
         }
         return at;

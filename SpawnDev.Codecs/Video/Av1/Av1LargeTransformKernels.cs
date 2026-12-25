@@ -174,7 +174,7 @@ internal static class Av1LargeTransformKernels
         blocks[block * BlockInts] = state;
     }
 
-    /// <summary>Residual: thread = sample; the source's last row and column go on past the picture.</summary>
+    /// <summary>Residual: thread = sample; past the picture the difference at its last row and column goes on (Av1InterEncodeKernels.Residual).</summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ResidualKernel(Index1D i, ArrayView<int> src, ArrayView<int> prediction, ArrayView<int> blocks, ArrayView<int> work, Av1LargeTransformArgs a)
     {
@@ -182,16 +182,17 @@ internal static class Av1LargeTransformKernels
         if (blocks[block * BlockInts] == 0) return;
         BlockOf(a.Log2 == 3 ? block >> 2 : block, a, out int miRow, out int miCol);
         int at = Av1InterEncodeKernels.PlaneAt(a.P, plane, miRow, miCol, out int stride);
-        work[i] = Source(src, a.P, plane, miRow, miCol, col, row) - prediction[at + row * stride + col];
+        work[i] = Source(src, a.P, plane, miRow, miCol, ref col, ref row) - prediction[at + row * stride + col];
     }
 
-    private static int Source(ArrayView<int> src, Av1FrameSeqEncodeParams p, int plane, int miRow, int miCol, int col, int row)
+    /// <summary>A source pixel of a block; past the picture that of its last column or row, which <paramref name="col"/> and <paramref name="row"/> then are.</summary>
+    private static int Source(ArrayView<int> src, Av1FrameSeqEncodeParams p, int plane, int miRow, int miCol, ref int col, ref int row)
     {
         int w = plane == 0 ? p.Width : p.ChromaWidth, h = plane == 0 ? p.Height : p.ChromaHeight;
-        int x = (miCol * 4 >> Av1InterEncodeKernels.SsX(p, plane)) + col, y = (miRow * 4 >> Av1InterEncodeKernels.SsY(p, plane)) + row;
-        if (x >= w) x = w - 1;
-        if (y >= h) y = h - 1;
-        return src[(plane == 0 ? p.YPlaneOff : plane == 1 ? p.UPlaneOff : p.VPlaneOff) + y * w + x];
+        int x = miCol * 4 >> Av1InterEncodeKernels.SsX(p, plane), y = miRow * 4 >> Av1InterEncodeKernels.SsY(p, plane);
+        if (x + col >= w) col = w - 1 - x;
+        if (y + row >= h) row = h - 1 - y;
+        return src[(plane == 0 ? p.YPlaneOff : plane == 1 ? p.UPlaneOff : p.VPlaneOff) + (y + row) * w + x + col];
     }
 
     /// <summary>
@@ -389,8 +390,9 @@ internal static class Av1LargeTransformKernels
                 {
                     int k = col * h + row;
                     sum += Abs(coefs[a.LevelsAt + a.Half + from + k]);
-                    int s = Source(src, p, plane, miRow, miCol, col, row), pixel = at + row * stride + col, predicted = prediction[pixel];
+                    int x = col, y = row, s = Source(src, p, plane, miRow, miCol, ref x, ref y), pixel = at + row * stride + col, predicted = prediction[pixel];
                     int before = s - predicted, after = s - frame[pixel], own = s - Sample(predicted + work[from + k], p);
+                    if (x != col | y != row) before = after = own = 0;   // past the picture nothing counts
                     quarters += before * before - after * after;
                     whole1 += before * before - own * own;
                 }

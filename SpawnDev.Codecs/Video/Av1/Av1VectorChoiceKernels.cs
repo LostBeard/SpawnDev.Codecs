@@ -3,7 +3,7 @@
 // AV1 inter blocks: their vectors by what they really cost. The motion search (Av1InterEncodeKernels.RefineKernel) looks for the least difference and takes one price for every vector
 // that no neighbour in the grid has. What a vector costs in the stream is another matter: the decoder makes a stack of the vectors around a block (Av1MvRef.Find), and one of these takes a
 // few bits, often less than one, while another is coded as its difference to one of them. So here, with every block in its place, each block with one reference weighs the vector it has against
-// those of its stack and the zero vector: what the transformed and quantized residual of all planes leaves and costs (Av1InterEncodeKernels.Trim), and the symbols of the mode that gives the vector,
+// those of its stack and the zero vector: what the transformed and quantized residual of all planes leaves and costs (Av1BlockShapeKernels.PlaneCost), and the symbols of the mode that gives the vector,
 // with the probabilities the frame starts from.
 //
 // A block's stack depends on its neighbours' choices, so the blocks take turns, as the fields of a chess board: in every launch those of one colour choose, from one snapshot of the grid,
@@ -18,15 +18,19 @@ namespace SpawnDev.Codecs.Video.Av1;
 /// <summary>The pass that chooses AV1 inter blocks' vectors among those they have and those their neighbours give them (see the file header).</summary>
 internal static class Av1VectorChoiceKernels
 {
-    /// <summary>In a thread's transform ints, behind what the forward transform of 16x16 uses: the vector stack, then each different vector with the price of its cheapest mode.</summary>
-    private const int LocAt = 2 * 256 + 32, VectorsAt = LocAt + Av1InterEncodeKernels.LocInts;
+    /// <summary>In a thread's transform ints, behind what Av1BlockShapeKernels.PlaneCost uses: the vector stack, then each different vector with the price of its cheapest mode.</summary>
+    private const int LocAt = 768, VectorsAt = LocAt + Av1InterEncodeKernels.LocInts;
+
+    /// <summary>In args.Modes, beside the most entries of the stack: the levels are those that are worth their bits.</summary>
+    internal const int WithTrim = 512;
 
     /// <summary>
     /// Thread = 8x8 unit (raster, from args.Start on). <paramref name="chosen"/> gets the vector of the block that starts there: another than it has only for a block with one reference whose turn
-    /// it is (args.Diagonal: the colour, 0 or 1). args.Modes: the most entries of the stack a mode may choose from; args.Lambda: the squared error a bit is worth, in the transform's units.
+    /// it is (args.Diagonal: the colour, 0 or 1). args.Modes: the most entries of the stack a mode may choose from; args.Lambda: the squared error a bit is worth, in the transform's units;
+    /// args.SplitBits: what another vector has to save, in 1/512 bit.
     /// </summary>
-    public static void ChooseKernel(Index1D i, ArrayView<int> reference, ArrayView<int> meta, ArrayView<int> constants, ArrayView<int> src, ArrayView<int> prices, ArrayView<int> mi,
-        ArrayView<int> chosen, ArrayView<int> xfInt, ArrayView<short> xfShort, Av1ResidualArgs args)
+    public static void ChooseKernel(Index1D i, ArrayView<int> reference, ArrayView<int> constants, ArrayView<int> src, ArrayView<int> prices, ArrayView<int> mi, ArrayView<int> chosen,
+        ArrayView<int> xfInt, ArrayView<short> xfShort, ArrayView<byte> levels, Av1ResidualArgs args)
     {
         var p = args.P;
         int unit = args.Start + i, cols = p.FrameMiCols >> 1;
@@ -39,6 +43,7 @@ internal static class Av1VectorChoiceKernels
         {
             var ints = xfInt.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfIntLength, Av1FrameSequentialEncodeKernel.XfIntLength);
             var shorts = xfShort.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfShortLength, Av1FrameSequentialEncodeKernel.XfShortLength);
+            var scratch = levels.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength);
             var loc = ints.SubView(LocAt, Av1InterEncodeKernels.LocInts);
             var tables = constants.SubView(Av1InterEncodeKernels.TabAt, constants.IntLength - Av1InterEncodeKernels.TabAt);
             Av1InterEncodeKernels.SlotOf(p, miRow, miCol, 0, out var tile, out _);
@@ -47,7 +52,7 @@ internal static class Av1VectorChoiceKernels
 
             // every mode of a block with one reference, as Av1InterEncodeKernels.ModeKernel goes through them: NEARESTMV, GLOBALMV, then NEARMV and NEWMV with each entry
             int vectors = 0;
-            for (int candidate = 0; candidate < 2 * (1 + args.Modes); candidate++)
+            for (int candidate = 0; candidate < 2 * (1 + (args.Modes & (WithTrim - 1))); candidate++)
             {
                 int index = candidate < 2 ? 0 : (candidate - 2) >> 1;
                 int mode = candidate == 0 ? Av1InterEncodeKernels.NearestMvMode : candidate == 1 ? Av1InterEncodeKernels.GlobalMvMode
@@ -76,13 +81,14 @@ internal static class Av1VectorChoiceKernels
             for (int k = 0; k < vectors; k++)
             {
                 int vector = ints[VectorsAt + 2 * k];
-                long cost = (long)args.Lambda * ints[VectorsAt + 2 * k + 1] >> 9;
+                long cost = (long)args.Lambda * (ints[VectorsAt + 2 * k + 1] + (vector == had ? 0 : args.SplitBits)) >> 9;
+                Av1BlockShapeKernels.StartCost(prices, args.Lambda, out long coded, out long empty);
                 for (int plane = 0; plane < planes; plane++)
                 {
-                    Residual(reference, meta, tables, src, shorts, p, miRow, miCol, w4, h4, plane, from, vector, out int w, out int h);
-                    Av1ForwardTypedGpu.Forward2d(shorts, ints, 0, w * h, 2 * w * h, w, h, 0, 0);
-                    cost += Av1InterEncodeKernels.Trim(ints, w, h, args.QDc, args.QAc, args.Lambda, args.DeadZone, 0, out _);
+                    Residual(reference, constants, tables, src, shorts, p, miRow, miCol, w4, h4, plane, from, vector, out int w, out int h);
+                    Av1BlockShapeKernels.PlaneCost(tables, prices, ints, shorts, scratch, args, (args.Modes & WithTrim) != 0, plane, w, h, ref coded, ref empty);
                 }
+                cost += coded < empty ? coded : empty;
                 if (cost < least) { least = cost; best = vector; }
             }
         }
@@ -103,11 +109,11 @@ internal static class Av1VectorChoiceKernels
         int srcW = plane == 0 ? p.Width : p.ChromaWidth, srcH = plane == 0 ? p.Height : p.ChromaHeight, srcAt = plane == 0 ? p.YPlaneOff : plane == 1 ? p.UPlaneOff : p.VPlaneOff;
         for (int r = 0; r < h; r++)
         {
-            int sy = y + r < srcH ? y + r : srcH - 1;   // past the picture its last row and column, as the residual pass has it
+            int row = y + r < srcH ? r : srcH - 1 - y;   // past the picture as Av1InterEncodeKernels.Residual has it; every block has some of it
             for (int c = 0; c < w; c++)
             {
-                int sx = x + c < srcW ? x + c : srcW - 1;
-                shorts[r * w + c] = (short)(src[srcAt + sy * srcW + sx] - Av1InterPred.PredictTranslation(reference, meta, tables, name, plane, ssx, ssy, mv, 0, w, h, x, y, c, r,
+                int col = x + c < srcW ? c : srcW - 1 - x;
+                shorts[r * w + c] = (short)(src[srcAt + (y + row) * srcW + x + col] - Av1InterPred.PredictTranslation(reference, meta, tables, name, plane, ssx, ssy, mv, 0, w, h, x, y, col, row,
                     toLeft, toRight, toTop, toBottom, false, p.BitDepth));
             }
         }

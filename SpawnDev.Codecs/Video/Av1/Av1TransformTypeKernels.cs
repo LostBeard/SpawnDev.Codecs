@@ -2,7 +2,7 @@
 //
 // AV1 inter blocks: which transform type. A block of 8x8, 16x8 or 8x16 may have any of the sixteen (DCT, ADST, flipped ADST or none, each way), one of 16x16
 // twelve of them. Before the
-// residual pass (Av1InterEncodeKernels.TypedResidualKernel) every type is tried on what luma's prediction leaves over: the forward transform, the quantizer, the squared error it
+// residual pass (Av1InterEncodeKernels.TypedResidualKernel) every type is tried on what the prediction leaves over, chroma too, which has luma's type: the forward transform, the quantizer, the squared error it
 // leaves, and the symbols' prices with the probabilities the frame starts from (Av1LargeTransformKernels.Coefficients, the walk that writes them). The contexts, which are the
 // neighbours' coefficients, are not known yet: a transform as large as its block has one context for its first symbol anyway, and the sign of the first coefficient that of no neighbours.
 
@@ -24,29 +24,42 @@ internal static class Av1TransformTypeKernels
     {
         var p = args.P;
         if (!Av1DropKernels.Locate(mi, p, args.Start + i, out int miRow, out int miCol, out int w4, out int h4)) return;
-        int w = w4 * 4, h = h4 * 4, n = w * h, log4 = w4 < h4 ? w4 >> 1 : h4 >> 1;   // the largest square in it
+        int log4 = w4 < h4 ? w4 >> 1 : h4 >> 1, planes = Av1InterEncodeKernels.Planes(p);   // the largest square in it
         var work = ints.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfIntLength, Av1FrameSequentialEncodeKernel.XfIntLength);
         var residual = shorts.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfShortLength, Av1FrameSequentialEncodeKernel.XfShortLength);
         var scratch = levels.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength);
-        Av1InterEncodeKernels.Residual(src, prediction, residual, miRow, miCol, 0, w, h, p, out _);
         int set = Av1LargeTransformKernels.TypeSet(tab, true, true, log4), types = tab[Av1Tables.NumExtTxSet + set], best = 0;
         long least = long.MaxValue;
         for (int k = 0; k < types; k++)
         {
             int type = tab[Av1Tables.ExtTxInv + set * 16 + k];
-            Av1ForwardTypedGpu.Forward2d(residual, work, 0, n, 2 * n, w, h, tab[Av1Tables.VtxTab + type], tab[Av1Tables.HtxTab + type]);
             long cost = 0;
-            for (int c = 0; c < n; c++)
+            for (int plane = 0; plane < planes; plane++)
             {
-                int q = c == 0 ? args.QDc : args.QAc, v = work[c], size = v < 0 ? -v : v, level = Av1ForwardQuantizerGpu.LevelOf(size, q, args.DeadZone);
-                long e = size - (long)level * q;
-                cost += e * e;
-                work[n + c] = v < 0 ? -level : level;
+                if (cost <= least)   // chroma only where luma alone does not cost more already
+                {
+                    int w = w4 * 4 >> Av1InterEncodeKernels.SsX(p, plane), h = h4 * 4 >> Av1InterEncodeKernels.SsY(p, plane), n = w * h, any = 0;
+                    Av1InterEncodeKernels.Residual(src, prediction, residual, miRow, miCol, plane, w, h, p, out _);
+                    Av1ForwardTypedGpu.Forward2d(residual, work, 0, n, 2 * n, w, h, tab[Av1Tables.VtxTab + type], tab[Av1Tables.HtxTab + type]);
+                    long left = 0, energy = 0;
+                    for (int c = 0; c < n; c++)
+                    {
+                        int q = c == 0 ? args.QDc : args.QAc, v = work[c], size = v < 0 ? -v : v, level = Av1ForwardQuantizerGpu.LevelOf(size, q, args.DeadZone);
+                        long e = size - (long)level * q;
+                        energy += (long)size * size;
+                        left += e * e;
+                        any |= level;
+                        work[n + c] = v < 0 ? -level : level;
+                    }
+                    int context = plane == 0 ? 0 : 7, price = 0;   // chroma between blocks without any
+                    Av1LargeTransformKernels.Coefficients<Av1SymbolPrice>(tab, work, n, true, prices, 0, ref price, 0, scratch, w, h, plane, context, 0,
+                        plane == 0 ? Av1LargeTransformKernels.TypeEntry(tab, true, true, log4, type, 0) : 0, type);
+                    long with = left + Av1LargeTransformKernels.Worth(args.Lambda, price), without = energy + Av1LargeTransformKernels.Worth(args.Lambda, Av1SymbolPrice.Of(prices,
+                        Av1SymbolStreamGpu.NamedEntry(1, Av1ContextLayout.TxbSkipCdf + (Av1LargeTransformKernels.SizeContext(w, h) * Av1KeyframeConstantsGpu.TxbSkipContexts + context) * 3, 2)));
+                    // luma without levels cannot say a type: that is DCT_DCT's case alone, and with another luma keeps its levels (Av1DropKernels)
+                    cost += plane == 0 & type != 0 ? any != 0 ? with : long.MaxValue / 2 : with < without ? with : without;
+                }
             }
-            int price = 0;
-            Av1LargeTransformKernels.Coefficients<Av1SymbolPrice>(tab, work, n, true, prices, 0, ref price, 0, scratch, w, h, 0, 0, 0,
-                Av1LargeTransformKernels.TypeEntry(tab, true, true, log4, type, 0), type);
-            cost += Av1LargeTransformKernels.Worth(args.Lambda, price);
             if (cost < least | (cost == least & type == 0)) { least = cost; best = type; }
         }
         mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.TxType] = best;
