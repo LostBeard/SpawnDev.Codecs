@@ -53,7 +53,7 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// <summary>MV maps of two frames (the decoder's prev_frame_mvs layout): the one being written, the previous one.</summary>
     private MemoryBuffer1D<int, Stride1D.Dense>? _maps;
     private int[] _entropyArgsHost = new int[Vp9EArg.Count];
-    private int _miCount, _leafCount, _mapCur;
+    private int _miCount, _leafCount, _mapCur, _mapInts;
     /// <summary>The previous frame of the sequence: -1 none, 0 key, 1 inter.</summary>
     private int _lastFrameType = -1;
     private readonly MemoryBuffer1D<byte, Stride1D.Dense> _compressedHeader, _uncompressedHeader;
@@ -61,7 +61,11 @@ public sealed class Vp9EncoderGpu : IDisposable
     private readonly StageBuffer<byte> _stageY, _stageU, _stageV, _stageOut;
 
     // per picture size
-    private int _width = -1, _height = -1;
+    private int _width = -1, _height = -1;   // what is coded of the picture
+    private (int Width, int Height) _picture, _lastSize, _sizeBefore;   // the sequence's pictures; the last coded frame, and the one before it (UndoFrame)
+    // with Resize: the planes as they are coded, packed; a reference as large as the frame, for the search in whole pixels
+    private Vp9PlaneScalerGpu? _scaler;
+    private MemoryBuffer1D<byte, Stride1D.Dense>? _shrunk, _searchPlane;
     private ChromaSampling _allocatedChroma;
     private int _allocatedDepth = 8;
     /// <summary>Whether the loaded kernels read and write samples of two bytes.</summary>
@@ -430,6 +434,15 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// <summary>The planes use all values (0 to 255 with 8 bits; key frames say so), not the studio range of 16 to 235 and 240 (four and sixteen times that with 10 and 12 bits), the default.</summary>
     public bool FullRange { get; set; }
 
+    /// <summary>
+    /// 9 to 16: only 8 / this of the next frames' width and height is coded, down to half of them (libvpx's resize_mode); 0: all of it. The pictures come in one size, and frames are predicted from
+    /// those of other sizes; decoders give each in its own, players show all as large (<see cref="RenderSize"/>). The key frame of the sequence can have one too.
+    /// </summary>
+    internal int Resize { get; set; }
+
+    /// <summary>The size of what is coded of a picture of <paramref name="width"/> x <paramref name="height"/> now.</summary>
+    internal (int Width, int Height) CodedSize(int width, int height) => (Av1.Av1SuperResolutionGpu.CodedWidth(width, Resize), Av1.Av1SuperResolutionGpu.CodedWidth(height, Resize));
+
     /// <summary>The size a player is asked to show the pictures in, 1 .. 65536 each way (null, the default: as they are). Decoders give the coded size.</summary>
     public (int Width, int Height)? RenderSize
     {
@@ -752,33 +765,42 @@ public sealed class Vp9EncoderGpu : IDisposable
 
     /// <summary>
     /// The per-size buffers. Called at the start of an encode (every earlier one has ended with a wait, so replacing a
-    /// buffer cannot free memory a pending launch reads). A new size starts a new sequence.
+    /// buffer cannot free memory a pending launch reads). A new size of the <paramref name="picture"/> starts a new sequence; another part of it that is coded does not.
     /// </summary>
-    private void EnsureBuffers(int width, int height)
+    private void EnsureBuffers(int width, int height, (int Width, int Height) picture)
     {
-        if (width == _width && height == _height && _chroma == _allocatedChroma && _bitDepth == _allocatedDepth) return;
+        bool goesOn = picture == _picture && _chroma == _allocatedChroma && _bitDepth == _allocatedDepth;
+        if (width == _width && height == _height && goesOn) return;
         if (((width + 7) >> 3) > Vp9InterEntropy.MaxMiCols)
             throw new NotSupportedException($"VP9 encode: pictures wider than {Vp9InterEntropy.MaxMiCols * 8} pixels are not supported.");
         _src?.Dispose(); _tile?.Dispose(); _mi?.Dispose(); _sb?.Dispose(); _dq?.Dispose(); _scratch?.Dispose(); _levels?.Dispose(); _mvs?.Dispose();
         _mvsB?.Dispose(); _mvs8?.Dispose(); _leafCosts?.Dispose(); _intraFound?.Dispose(); _activity?.Dispose(); _filters?.Dispose(); _refChoices?.Dispose(); _mvsTried?.Dispose(); _vectorsByReference?.Dispose(); _compoundFound?.Dispose(); _half?.Dispose(); _quarter?.Dispose(); _leafPred?.Dispose(); _nearest?.Dispose(); _slotCounts?.Dispose();
+        _shrunk?.Dispose(); _searchPlane?.Dispose();
+        _shrunk = _searchPlane = null;
         _width = width;
         _height = height;
+        _picture = picture;
         _allocatedChroma = _chroma;
         _allocatedDepth = _bitDepth;
         int ssX = SsX, ssY = SsY, chromaCoefs = 4096 >> (ssX + ssY);
-        _refs = References.None;
         _heldSegments = (null, -1);
         var layout = Vp9PlaneLayout.For(width, height, ssX, ssY, _bitDepth);
         int shift = layout.SampleShift;
-        for (int i = 0; i < FrameBuffers; i++) _frames.Ensure(i, width, height, ssX, ssY, _bitDepth);
         int miCols = (width + 7) >> 3, miRows = (height + 7) >> 3;
         int sbCols = (miCols + 7) >> 3, sbRows = (miRows + 7) >> 3, sbCount = sbCols * sbRows;
         int miCount = miCols * miRows;
         _miCount = miCount;
-        _maps?.Dispose();
-        _maps = _acc.Allocate1D<int>(2L * miCount * Vp9PLayout.MvStride);
-        _maps.MemSetToZero();
-        _mapCur = 0;
+        if (!goesOn)
+        {
+            _refs = References.None;
+            for (int i = 0; i < FrameBuffers; i++) _frames.Ensure(i, picture.Width, picture.Height, ssX, ssY, _bitDepth);
+            // the vectors of two frames, of any size: one is taken back, and the next has the size of the one before it
+            _mapInts = ((picture.Width + 7) >> 3) * ((picture.Height + 7) >> 3) * Vp9PLayout.MvStride;
+            _maps?.Dispose();
+            _maps = _acc.Allocate1D<int>(2L * _mapInts);
+            _maps.MemSetToZero();
+            _mapCur = 0;
+        }
         _dqStride = 4096 + 2 * chromaCoefs;   // per superblock: 4096 luma, 1024 per chroma plane with 4:2:0
         _src = _acc.Allocate1D<byte>(layout.Bytes << shift);
         int leafCount = _leafCount = ((miCols + 1) >> 1) * ((miRows + 1) >> 1);
@@ -868,7 +890,11 @@ public sealed class Vp9EncoderGpu : IDisposable
             throw new ArgumentException($"output must be at least GetMaxEncodedSize({width}, {height}, {_chroma}, {_bitDepth}) = {most} bytes.", nameof(output));
 
         await EnsureKernelsAsync();
-        EnsureBuffers(width, height);
+        if (Resize is not 0 and (<= Av1.Av1SuperResolutionGpu.Eighths or > Av1.Av1SuperResolutionGpu.Most)) throw new ArgumentOutOfRangeException(nameof(Resize), "8/9 to 8/16 of the width and height can be coded.");
+        var coded = CodedSize(width, height);
+        EnsureBuffers(coded.Width, coded.Height, (width, height));
+        if (coded != (width, height)) (yPlane, uPlane, vPlane) = await ShrinkAsync(yPlane, uPlane, vPlane);
+        (width, height) = coded;
         var layout = Vp9PlaneLayout.For(width, height, SsX, SsY, _bitDepth);
         long yBytes = (long)layout.YStride * layout.YRows, uvBytes = (long)layout.UvStride * layout.UvRows;
         var options = Frame;
@@ -879,6 +905,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         if (options is { IntraOnly: true } && !key && ProfileOf(_chroma, _bitDepth) == 0 && (ColorSpace != Vp9ColorSpace.Bt601 || FullRange))
             throw new InvalidOperationException("With 4:2:0 and 8 bits an intra-only frame means BT.601 in the studio range, by the standard: decoders would show it and all pictures up to the next key frame in other colours than those before.");
         int cur = _refs.Free;
+        _frames.Ensure(cur, width, height, SsX, SsY, _bitDepth);
         var next = References.All(cur);
         long curBase = _frames.Offset(cur);
         int length;
@@ -913,13 +940,14 @@ public sealed class Vp9EncoderGpu : IDisposable
             // A key frame resets every saved context to the defaults. Its header has refresh_frame_context = 0, so
             // what a decoder adapts from the key frame's symbols is not saved: the next frame starts from the defaults.
             _contexts.BeginFrame(FrameInfo(intra: true));
-            (_lastFrameType, _lastShown) = (0, true);
+            (_lastFrameType, _lastShown, _lastSize) = (0, true, (width, height));
         }
         else
         {
             (References, int, int, bool, int, int, Vp9HeldDeltas, (Vp9SegmentationInfo?, int))? before =
                 KeepUndo ? (_refs, _sinceKey, _lastFrameType, _lastShown, _mapCur, _current, _heldDeltas, _heldSegments) : null;
             if (KeepUndo) _contexts.KeepSaved();
+            _sizeBefore = _lastSize;
             int stored = 0xFF;   // the bitstream's slots; without a choice every one of them gets the frame
             if (options != null)
             {
@@ -948,6 +976,31 @@ public sealed class Vp9EncoderGpu : IDisposable
         _refs = next;
         _current = cur;
         return new Vp9EncodedFrame(length, key);
+    }
+
+    /// <summary>The picture's planes in the size that is coded (<see cref="Resize"/>).</summary>
+    private async Task<(ArrayView1D<byte, Stride1D.Dense> Y, ArrayView1D<byte, Stride1D.Dense> U, ArrayView1D<byte, Stride1D.Dense> V)> ShrinkAsync(
+        ArrayView1D<byte, Stride1D.Dense> yPlane, ArrayView1D<byte, Stride1D.Dense> uPlane, ArrayView1D<byte, Stride1D.Dense> vPlane)
+    {
+        await LoadScalerAsync();
+        int ssX = SsX, ssY = SsY, fromW = (_picture.Width + ssX) >> ssX, fromH = (_picture.Height + ssY) >> ssY, toW = (_width + ssX) >> ssX, toH = (_height + ssY) >> ssY;
+        // each plane where a view can begin on WebGPU
+        long luma = ((long)_width * _height + 255) & ~255L, chroma = ((long)toW * toH + 255) & ~255L;
+        _shrunk ??= _acc.Allocate1D<byte>((luma + 2 * chroma) << SampleShift);
+        ArrayView1D<byte, Stride1D.Dense> Plane(ArrayView1D<byte, Stride1D.Dense> from, int width, int height, long at, int w, int h)
+        {
+            var to = _shrunk.View.SubView(at << SampleShift, (long)w * h << SampleShift);
+            _scaler!.Plane(from, 0, width, width, height, to, 0, w, w, h, _bitDepth);
+            return to;
+        }
+        return (Plane(yPlane, _picture.Width, _picture.Height, 0, _width, _height), Plane(uPlane, fromW, fromH, luma, toW, toH), Plane(vPlane, fromW, fromH, luma + chroma, toW, toH));
+    }
+
+    private async Task LoadScalerAsync()
+    {
+        _scaler ??= new Vp9PlaneScalerGpu(_acc);
+        await _scaler.LoadAsync();
+        _scaler.Room(checked(_picture.Width * _picture.Height));
     }
 
     /// <summary>
@@ -987,6 +1040,7 @@ public sealed class Vp9EncoderGpu : IDisposable
     {
         if (_undo is not { } undo) throw new InvalidOperationException("No inter frame to undo (KeepUndo).");
         _undo = null;
+        _lastSize = _sizeBefore;
         (_refs, _sinceKey, _lastFrameType, _lastShown, _mapCur, _current, _heldDeltas, _heldSegments) = undo;   // the undone frame's segment map is in the other place
         _contexts.RestoreSaved();
     }
@@ -1050,7 +1104,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         a[Vp9RArg.Lossless] = lossless ? 1 : 0;
         long curBase = _frames.Offset(cur);
         int[] held = { _refs.Last, _refs.Golden, _refs.AltRef };   // frame buffers
-        var sf = Vp9InterPred.SetupScaleFactors(width, height, width, height);
+        var from = System.Array.ConvertAll(held, r => intra ? layout : _frames.Layout(r));   // a reference can have another size
         for (int p = 0; p < 3; p++)
         {
             a[Vp9RArg.Cur + p * 4] = checked((int)(curBase + layout.PlaneOffset(p)));
@@ -1061,14 +1115,16 @@ public sealed class Vp9EncoderGpu : IDisposable
             for (int r = 0; r < 3 && !intra; r++)   // LAST, GOLDEN, ALTREF; an intra frame reads none
             {
                 int at = Vp9RArg.Ref + (r * 3 + p) * 4;
-                a[at] = checked((int)(_frames.Offset(held[r]) + layout.PlaneOffset(p)));
-                a[at + 1] = layout.Stride(p);
-                a[at + 2] = layout.CropWidth(p);
-                a[at + 3] = layout.CropHeight(p);
+                a[at] = checked((int)(_frames.Offset(held[r]) + from[r].PlaneOffset(p)));
+                a[at + 1] = from[r].Stride(p);
+                a[at + 2] = from[r].CropWidth(p);
+                a[at + 3] = from[r].CropHeight(p);
             }
         }
         for (int r = 0; r < 3; r++)
         {
+            var sf = Vp9InterPred.SetupScaleFactors(from[r].Width, from[r].Height, width, height);
+            if (!Vp9InterPred.IsValidScale(sf.XScaleFp, sf.YScaleFp)) throw new InvalidOperationException("A frame can have half of the width and height of its references at least.");
             a[Vp9RArg.Scale + r * 4] = sf.XScaleFp;
             a[Vp9RArg.Scale + r * 4 + 1] = sf.YScaleFp;
             a[Vp9RArg.Scale + r * 4 + 2] = sf.XStepQ4;
@@ -1140,7 +1196,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         var info = FrameInfo(intra, filterSelect, lossless, options, eighths);
         // vp9_decode_frame: the previous frame's MVs are candidates when it was an inter frame of the same size, shown,
         // and this frame is not error resilient (a new size starts with a key frame)
-        bool usesPrevious = !intra && !info.ErrorResilient && _lastFrameType == 1 && _lastShown;
+        bool usesPrevious = !intra && !info.ErrorResilient && _lastFrameType == 1 && _lastShown && _lastSize == (width, height);
         // Two references for a block: one is the same for all such blocks (vp9_setup_compound_reference_mode), the one whose sign bias no other has. The pairs worth a try are
         // those of two different frames, each once
         var pairedWith = new List<int>();
@@ -1197,9 +1253,18 @@ public sealed class Vp9EncoderGpu : IDisposable
         {
             // the reference's pyramid (the source's is there), every leaf's full-pel vector
             int refAt = a[Vp9RArg.Ref + (reference - 1) * 12], shift = layout.SampleShift;
-            _downsample(hw * hh, pool, _half!.View, refAt, layout.YStride, width, height, hw * hh, hw);
+            var plane = pool;
+            if (from[reference - 1] is var other && (other.Width, other.Height) != (width, height))
+            {
+                // as large as this frame: vectors are counted in its pixels
+                await LoadScalerAsync();
+                _searchPlane ??= _acc.Allocate1D<byte>(layout.Bytes << shift);
+                _scaler!.Plane(pool, refAt, other.YStride, other.Width, other.Height, _searchPlane.View, 0, layout.YStride, width, height, _bitDepth);
+                (plane, refAt) = (_searchPlane.View, 0);
+            }
+            _downsample(hw * hh, plane, _half!.View, refAt, layout.YStride, width, height, hw * hh, hw);
             _downsample(qw * qh, _half.View, _quarter!.View, hw * hh, hw, hw, hh, qw * qh, qw);
-            _fullPel(leaves, _quarter.View, _half.View, src, pool.SubView((long)refAt << shift, layout.Bytes << shift), _args.View, vectors);
+            _fullPel(leaves, _quarter.View, _half.View, src, plane.SubView((long)refAt << shift, layout.Bytes << shift), _args.View, vectors);
             await passes.LaunchedAsync();
             SetupFrom(Vp9InterEncodeKernels.SetupWhole, reference, vectors);
             // half-pel, quarter-pel, then two passes of merging with the neighbours' MVs; the last pass leaves the
@@ -1338,7 +1403,7 @@ public sealed class Vp9EncoderGpu : IDisposable
                     costsKnown = true;
                 }
                 for (int phase = 0; phase < 2; phase++)
-                    _vectorFlags!(sbCols * sbRows, _args.View, _mi!.View, _maps!.View, usesPrevious ? _mapCur * _miCount * Vp9PLayout.MvStride : -1, phase);   // that frame's map: they change places below
+                    _vectorFlags!(sbCols * sbRows, _args.View, _mi!.View, _maps!.View, usesPrevious ? _mapCur * _mapInts : -1, phase);   // that frame's map: they change places below
                 // every position's neighbours in eighths, two passes of merging, then what costs less
                 void Refine(ArrayView<int> vectors, ArrayView<int> better, int mode) =>
                     _refine(leaves, pool, src, _leafPred!.View, _args.View, _mi!.View, vectors, better, _scratch!.View, mode, 0);
@@ -1465,8 +1530,8 @@ public sealed class Vp9EncoderGpu : IDisposable
         e[Vp9PArg.AllowHp] = eighths ? 1 : 0;
         e[Vp9PArg.UsePrevMvs] = usesPrevious ? 1 : 0;
         for (int r = 0; r < 4; r++) e[Vp9PArg.SignBias + r] = info.SignBias[r];
-        e[Vp9PArg.CurMvOffset] = _mapCur * _miCount * Vp9PLayout.MvStride;
-        e[Vp9PArg.PrevMvOffset] = (1 - _mapCur) * _miCount * Vp9PLayout.MvStride;
+        e[Vp9PArg.CurMvOffset] = _mapCur * _mapInts;
+        e[Vp9PArg.PrevMvOffset] = (1 - _mapCur) * _mapInts;
         e[Vp9EArg.TileLog2Cols] = grid.Log2Cols;
         e[Vp9EArg.TxModeSelect] = txSelect ? 1 : 0;
         e[Vp9EArg.Compound] = LastCompoundPositions > 0 ? 1 : 0;
@@ -1528,7 +1593,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         // frames are error resilient or keep their probabilities to themselves; a key frame's header then has refresh_frame_context = 0)
         if (info.RefreshFrameContext) _contexts.Adapt(info, _state.View.SubView(Vp9InterEntropy.Counts, Vp9Cnt.Size), 1);
         _contexts.EndFrame(info);
-        (_lastFrameType, _lastShown) = (info.FrameType, info.ShowFrame);
+        (_lastFrameType, _lastShown, _lastSize) = (info.FrameType, info.ShowFrame, (width, height));
         await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "adaptation + save");
         // After the blocks' modes are known: the filter's deltas ask whether a block is coded as one with the zero vector, and such a vector can also be NEARESTMV's.
         // Of the filter the frame's bytes have only what the header says
@@ -1536,7 +1601,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         var header = info with
         {
             Profile = ProfileOf(_chroma, _bitDepth), BitDepth = _bitDepth, ColorSpace = (int)ColorSpace, ColorRange = FullRange ? 1 : 0, SubsamplingX = layout.SsX, SubsamplingY = layout.SsY,
-            Width = width, Height = height, RenderWidth = RenderSize?.Width ?? width, RenderHeight = RenderSize?.Height ?? height, RefSizes = new[] { (width, height), (width, height), (width, height) },
+            Width = width, Height = height, RenderWidth = RenderSize?.Width ?? width, RenderHeight = RenderSize?.Height ?? height, RefSizes = System.Array.ConvertAll(from, l => (l.Width, l.Height)),
             RefreshFrameFlags = stored, LoopFilter = FilterInfo(LastFilterLevel), Segmentation = segmentation,
             BaseQIndex = baseQIndex, YDcDeltaQ = deltas.YDc, UvDcDeltaQ = deltas.UvDc, UvAcDeltaQ = deltas.UvAc,
             Log2TileCols = grid.Log2Cols, Log2TileRows = grid.Log2Rows,
@@ -1852,6 +1917,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         _pad.Dispose();
         _assemble.Dispose();
         _frames.Dispose();
+        _scaler?.Dispose(); _shrunk?.Dispose(); _searchPlane?.Dispose();
         _tables.Dispose(); _contexts.Dispose(); _args.Dispose(); _entropyArgs.Dispose(); _state.Dispose(); _segmentCounts.Dispose(); _maps?.Dispose();
         _compressedHeader.Dispose(); _headerSegments.Dispose(); _probNodes.Dispose(); _probChoices.Dispose(); _uncompressedHeader.Dispose();
         _compressedLen.Dispose(); _uncompressedLen.Dispose(); _tileLen.Dispose(); _frameLen.Dispose();

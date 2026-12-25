@@ -71,9 +71,10 @@
   `Av1DecoderGpu.OperatingPoint` chooses). `DisplaySize` is in AV1's frame headers too, as in VP9's, not in the container alone.
 - **NEW: AV1 films with super-resolution** (`VideoFileEncodeOptions.Av1SuperResolution`, 9 to 16; libaom's `superres-mode`): only 8 / this of the width is coded, and every decoder widens the pictures by
   the format's own filter, before loop restoration. For low bitrates: 3 to 21 % smaller files at the same SSIM (Docs/video.md).
-- **NEW: AV1 films whose frames have several sizes** (`VideoFileEncodeOptions.Av1Resize`; libaom's `resize-mode`): a function says for each picture how much of its width and height is coded.
+- **NEW: VP9 and AV1 films whose frames have several sizes** (`VideoFileEncodeOptions.Resize`; the `resize-mode` of libvpx and libaom): a function says for each picture how much of its width and height is coded.
 - **FIXED: films whose pictures change their size loaded as pictures of different sizes** (`VideoLoaderGpu`, `WebMVideoLoaderGpu`; VP9 and AV1 from streaming, VP8 at key frames): all are as large as the
   largest now, as a player shows them.
+- **The VP8 and VP9 decoders read MP4 files too** (`Vp8DecoderGpu.DecodeFileAsync`, `Vp9DecoderGpu.DecodeFileAsync`), as the AV1 one does; `VideoLoaderGpu` did already.
 - **AVIF animations are coded as films are** (`AvifEncoderGpu`): key frames with a finer quantizer than the frames predicted from them, and only the coefficients that are worth their bits.
 - **The MD5 of a FLAC file's samples is computed much faster** (`FlacEncoderGpu`, `FlacDecoderGpu`): the digest is one chain, so one thread computes it, and that thread also gathered every
   byte. Now many threads prepare the message and the one only computes. API: `FlacMd5Kernels` is gone.
