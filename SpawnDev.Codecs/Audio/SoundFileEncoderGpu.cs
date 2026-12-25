@@ -266,6 +266,9 @@ public sealed class SoundFileEncoderGpu
 
     private static bool IsNaN(float x) => (Interop.FloatAsInt(x) & 0x7FFFFFFFu) > 0x7F800000u;
 
+    /// <summary>x &lt; 0 by its bits, for all but no number: cards that take the smallest numbers for zero, as WebGPU allows, answer no for those.</summary>
+    private static bool IsBelowZero(float x) => Interop.FloatAsInt(x) - 0x80000001u < 0x7F800000u;
+
     /// <summary>The integer of <paramref name="bits"/> bits nearest to x at full scale 2^(bits - 1), ties to even; with noise the nearest to their sum. What is no number is 0.</summary>
     internal static int Integer(float x, int bits, float noise)
     {
@@ -337,7 +340,7 @@ public sealed class SoundFileEncoderGpu
         }
         // the first two segments have the same step
         int code = size >= 16 ? (segment + 1 << 4) + size - 16 : size;
-        return (x < 0f ? code : code | 0x80) ^ 0x55;
+        return (IsBelowZero(x) ? code : code | 0x80) ^ 0x55;
     }
 
     /// <summary>ITU-T G.711, mu-law: 14 bits with the sign, the decision levels of its table 2a.</summary>
@@ -348,6 +351,6 @@ public sealed class SoundFileEncoderGpu
         {
             if (size >= 64) { size >>= 1; segment++; }
         }
-        return ((7 - segment) << 4 | 15 - (size - 32 >> 1)) | (x < 0f ? 0 : 0x80);
+        return ((7 - segment) << 4 | 15 - (size - 32 >> 1)) | (IsBelowZero(x) ? 0 : 0x80);
     }
 }

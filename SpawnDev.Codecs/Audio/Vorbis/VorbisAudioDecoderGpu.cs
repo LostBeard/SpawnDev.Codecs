@@ -124,7 +124,7 @@ public sealed class VorbisAudioDecoderGpu : IDisposable
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<double>, ArrayView<int>, ArrayView<float>, ArrayView<int>,
         VorbisPacketDecodeScalars> _floor0Kernel = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<float>, ArrayView<float>, int, int, float> _floor0CurveKernel = null!;
-    private Action<Index1D, ArrayView<float>, ArrayView<float>> _inverseCouplingKernel = null!;
+    private Action<Index1D, ArrayView<float>, int, int> _inverseCouplingKernel = null!;
     private Action<Index1D, ArrayView<float>, ArrayView<float>, int> _imdctKernel = null!;
     private Action<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>,
         ArrayView<float>, ArrayView<float>, int, int, int, int> _overlapKernel = null!;
@@ -255,7 +255,7 @@ public sealed class VorbisAudioDecoderGpu : IDisposable
             async () => _multiplyKernel = await a.LoadAutoGroupedStreamKernelAsync<
                 Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>>(VorbisDecodeMultiplyKernel),
             async () => _inverseCouplingKernel = await a.LoadAutoGroupedStreamKernelAsync<
-                Index1D, ArrayView<float>, ArrayView<float>>(VorbisDecodeInverseCouplingKernel),
+                Index1D, ArrayView<float>, int, int>(VorbisDecodeInverseCouplingKernel),
             async () => _imdctKernel = await a.LoadAutoGroupedStreamKernelAsync<
                 Index1D, ArrayView<float>, ArrayView<float>, int>(VorbisDecodeImdctKernel),
             async () => _overlapKernel = await a.LoadAutoGroupedStreamKernelAsync<
@@ -454,9 +454,7 @@ public sealed class VorbisAudioDecoderGpu : IDisposable
         var couplingAng = mapping.CouplingAngleChannels;
         for (int step = couplingMag.Length - 1; step >= 0; step--)
         {
-            var magView = dResidueView.SubView((long)couplingMag[step] * residueStride, halfBlock);
-            var angView = dResidueView.SubView((long)couplingAng[step] * residueStride, halfBlock);
-            _inverseCouplingKernel(new Index1D(halfBlock), magView, angView);
+            _inverseCouplingKernel(new Index1D(halfBlock), dResidueView, couplingMag[step] * residueStride, couplingAng[step] * residueStride);
             await chainPacer.LaunchedAsync();
         }
 
@@ -558,12 +556,13 @@ public sealed class VorbisAudioDecoderGpu : IDisposable
 
     /// <summary>
     /// Per-coefficient inverse coupling kernel. One thread per coefficient
-    /// of the (magnitude, angle) channel pair.
+    /// of the (magnitude, angle) channel pair, whose rows start at <paramref name="magnitudeAt"/> and <paramref name="angleAt"/>: one view, because the rows of
+    /// blocks of 64 and 128 samples are shorter than the 256 bytes WebGPU aligns a binding to, so that two views of them would overlap.
     /// </summary>
     private static void VorbisDecodeInverseCouplingKernel(
-        Index1D index, ArrayView<float> magBuf, ArrayView<float> angBuf)
+        Index1D index, ArrayView<float> residue, int magnitudeAt, int angleAt)
     {
-        VorbisInverseCouplingGpu.ApplyAtCoefficient(magBuf, 0, angBuf, 0, index.X);
+        VorbisInverseCouplingGpu.ApplyAtCoefficient(residue, magnitudeAt, residue, angleAt, index.X);
     }
 
     /// <summary>
