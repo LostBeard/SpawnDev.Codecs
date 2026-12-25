@@ -89,7 +89,7 @@ public sealed class Mp3EncoderStream : IDisposable
     public byte[]? Opening { get; private set; }
 
     /// <summary>The next part of the sound: interleaved float samples (full scale +-1) on the accelerator, whole ones of every channel. Returns the frames that are finished (often none after a short part).</summary>
-    public async Task<byte[]> EncodeAsync(ArrayView<float> part) => await DeviceTransfer.DownloadAsync(_result.View, await EncodePartAsync(part, false));
+    public async Task<byte[]> EncodeAsync(ArrayView<float> part) => await ToBytesAsync(await EncodePartAsync(part, false));
 
     /// <summary>The next part of the sound from the host.</summary>
     public async Task<byte[]> EncodeAsync(ReadOnlyMemory<float> part)
@@ -104,11 +104,14 @@ public sealed class Mp3EncoderStream : IDisposable
     public async Task<Uint8Array> EncodeToUint8ArrayAsync(ArrayView<float> part) => await ToUint8ArrayAsync(await EncodePartAsync(part, false));
 
     /// <summary>The sound is over: returns the frames that are left. <see cref="Opening"/> is there from now on.</summary>
-    public async Task<byte[]> FinishAsync() => await DeviceTransfer.DownloadAsync(_result.View, await EncodePartAsync(default, true));
+    public async Task<byte[]> FinishAsync() => await ToBytesAsync(await EncodePartAsync(default, true));
 
     /// <summary>As <see cref="FinishAsync"/>, with the frames in a new JS array that never enters the .NET heap; the caller disposes it.</summary>
     [SupportedOSPlatform("browser")]
     public async Task<Uint8Array> FinishToUint8ArrayAsync() => await ToUint8ArrayAsync(await EncodePartAsync(default, true));
+
+    // (after the part is encoded: that may have replaced the result's buffer)
+    private Task<byte[]> ToBytesAsync(long bytes) => bytes == 0 ? Task.FromResult(System.Array.Empty<byte>()) : DeviceTransfer.DownloadAsync(_result.View, bytes);
 
     [SupportedOSPlatform("browser")]
     private async Task<Uint8Array> ToUint8ArrayAsync(long bytes) => bytes == 0 ? new Uint8Array(0) : await DeviceTransfer.DownloadUint8ArrayAsync(_result.View, bytes);
