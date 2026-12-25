@@ -135,6 +135,9 @@ public struct Av1FrameSeqEncodeParams
     /// <summary>1: the frame's blocks may have any transform type their size allows (reduced_tx_set 0; Av1InterFrameEncoderGpu's inter frames alone).</summary>
     public int AllTypes;
 
+    /// <summary>1: inter blocks may be 4 pixels wide or high (Av1NarrowBlockKernels): the passes behind that one look for blocks at every 4x4 unit, not at the 8x8 units alone.</summary>
+    public int Narrow;
+
     /// <summary>Bits a sample: 8, 10 or 12 (above 8 in Av1InterFrameEncoderGpu's streams alone).</summary>
     public int BitDepth;
 

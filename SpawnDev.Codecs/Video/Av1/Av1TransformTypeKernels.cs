@@ -32,7 +32,8 @@ internal static class Av1TransformTypeKernels
         if (!Av1DropKernels.Locate(mi, p, args.Start + i, out int miRow, out int miCol, out int w4, out int h4)) return;
         args = Av1QuantizerSteps.OfBlock(args, tab, mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.QIndex], false);
         p = args.P;
-        int log4 = w4 < h4 ? w4 >> 1 : h4 >> 1, planes = Av1InterEncodeKernels.Planes(p);   // the largest square in it
+        int log4 = w4 < h4 ? w4 >> 1 : h4 >> 1;   // the largest square in it
+        int planes = Av1InterEncodeKernels.HasChroma(p, Av1InterEncodeKernels.BlockOf(w4, h4), miRow, miCol) ? Av1InterEncodeKernels.Planes(p) : 1;
         var work = ints.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfIntLength, Av1FrameSequentialEncodeKernel.XfIntLength);
         var residual = shorts.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfShortLength, Av1FrameSequentialEncodeKernel.XfShortLength);
         var scratch = levels.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength);
@@ -46,7 +47,7 @@ internal static class Av1TransformTypeKernels
             {
                 if (cost <= least)   // chroma only where luma alone does not cost more already
                 {
-                    int w = w4 * 4 >> Av1InterEncodeKernels.SsX(p, plane), h = h4 * 4 >> Av1InterEncodeKernels.SsY(p, plane), n = w * h, any = 0;
+                    int w = Av1InterEncodeKernels.PlaneSize(w4, Av1InterEncodeKernels.SsX(p, plane)), h = Av1InterEncodeKernels.PlaneSize(h4, Av1InterEncodeKernels.SsY(p, plane)), n = w * h, any = 0;
                     Av1InterEncodeKernels.Residual(src, prediction, residual, miRow, miCol, plane, w, h, p, out _);
                     Av1ForwardTypedGpu.Forward2d(residual, work, 0, n, 2 * n, w, h, tab[Av1Tables.VtxTab + type], tab[Av1Tables.HtxTab + type]);
                     Av1InterEncodeKernels.ThroughMatrix(work, tab, Av1InterEncodeKernels.MatrixOf(p, tab, plane, w, h, type), w, h);

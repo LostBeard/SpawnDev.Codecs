@@ -19,19 +19,36 @@ namespace SpawnDev.Codecs.Video.Av1;
 internal static class Av1DropKernels
 {
     /// <summary>
-    /// Block number <paramref name="block"/> (four a 16x16 position, raster: the 8x8 unit it starts in) and its size in 4x4 units: false where no inter block starts. None is larger than 16x16 yet.
+    /// Block number <paramref name="block"/> (as many a 16x16 position as may start in it, Av1InterEncodeKernels.StartsLog2, row by row) and its size in 4x4 units: false where no inter block starts.
+    /// None is larger than 16x16 yet.
     /// </summary>
     internal static bool Locate(ArrayView<int> mi, Av1FrameSeqEncodeParams p, int block, out int miRow, out int miCol, out int w4, out int h4)
     {
-        int cols = Av1InterEncodeKernels.Cols16(p), position = block >> 2, k = block & 3;
+        int cols = Av1InterEncodeKernels.Cols16(p), log2 = Av1InterEncodeKernels.StartsLog2(p), position = block >> log2;
         int row16 = position / cols * 4, col16 = (position - position / cols * cols) * 4;
-        miRow = row16 + (k >> 1) * 2;
-        miCol = col16 + (k & 1) * 2;
+        Av1InterEncodeKernels.StartOf(p, block - (position << log2), out miRow, out miCol);
+        miRow += row16;
+        miCol += col16;
         w4 = h4 = 0;
         if (!((miRow < p.FrameMiRows) & (miCol < p.FrameMiCols))) return false;
         int cell = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
-        Av1InterEncodeKernels.SizeOf(mi[cell + Av1Mi.BSize] - 1, out w4, out h4);
+        Av1InterEncodeKernels.UnitsOf(mi[cell + Av1Mi.BSize] - 1, out w4, out h4);
         return mi[cell + Av1Mi.RefFrame] != 0 & mi[cell + Av1Mi.Origin] == ((miRow << 16) | miCol);
+    }
+
+    /// <summary>
+    /// A plane of a block that <see cref="Locate"/> found: false where the block has none (chroma that a later one codes for it). Its size, and the mode info cell it starts at: that of the first
+    /// block that shares it.
+    /// </summary>
+    private static bool Plane(Av1FrameSeqEncodeParams p, int plane, int w4, int h4, ref int miRow, ref int miCol, out int w, out int h)
+    {
+        int ssx = Av1InterEncodeKernels.SsX(p, plane), ssy = Av1InterEncodeKernels.SsY(p, plane);
+        bool has = plane == 0 | Av1InterEncodeKernels.HasChroma(p, Av1InterEncodeKernels.BlockOf(w4, h4), miRow, miCol);
+        w = Av1InterEncodeKernels.PlaneSize(w4, ssx);
+        h = Av1InterEncodeKernels.PlaneSize(h4, ssy);
+        miRow &= ~ssy;
+        miCol &= ~ssx;
+        return has;
     }
 
     /// <summary>Gains are kept in ints: those of 12-bit samples without their last bits.</summary>
@@ -43,8 +60,7 @@ internal static class Av1DropKernels
         Av1FrameSeqEncodeParams p)
     {
         int block = i / 3, plane = i - block * 3;
-        if (!Locate(mi, p, block, out int miRow, out int miCol, out int w4, out int h4)) return;
-        int w = w4 * 4 >> Av1InterEncodeKernels.SsX(p, plane), h = h4 * 4 >> Av1InterEncodeKernels.SsY(p, plane);
+        if (!Locate(mi, p, block, out int miRow, out int miCol, out int w4, out int h4) || !Plane(p, plane, w4, h4, ref miRow, ref miCol, out int w, out int h)) return;
         int at = Av1InterEncodeKernels.PlaneAt(p, plane, miRow, miCol, out int stride), x = miCol * 4 >> Av1InterEncodeKernels.SsX(p, plane), y = miRow * 4 >> Av1InterEncodeKernels.SsY(p, plane);
         int srcW = plane == 0 ? p.Width : p.ChromaWidth, srcH = plane == 0 ? p.Height : p.ChromaHeight;
         int srcAt = plane == 0 ? p.YPlaneOff : plane == 1 ? p.UPlaneOff : p.VPlaneOff;
@@ -94,16 +110,18 @@ internal static class Av1DropKernels
         int type = p.AllTypes != 0 ? mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.TxType] : 0;
         int kept = 0, planes = Av1InterEncodeKernels.Planes(p);
         long value = 0;   // against the skip flag
+        if (!Av1InterEncodeKernels.HasChroma(p, Av1InterEncodeKernels.BlockOf(w4, h4), miRow, miCol)) planes = 1;
         for (int plane = 0; plane < planes; plane++)
         {
-            int w = w4 * 4 >> Av1InterEncodeKernels.SsX(p, plane), h = h4 * 4 >> Av1InterEncodeKernels.SsY(p, plane);
-            int skipContext = Av1FrameSequentialEncodeKernel.GetTxbSkipContext(tileCoefs, tile, sbCols, plane, miRow, miCol, w4, h4);
-            int signContext = Av1FrameSequentialEncodeKernel.GetDcSignContext(tileCoefs, tile, sbCols, plane, miRow, miCol, w4, h4);
-            int price = 0;
-            if (splits & plane == 0)
-                Av1TransformSplitKernels.Luma<Av1SymbolPrice>(tab, mi, tileCoefs, Av1InterEncodeKernels.PlaneCoefs(p, slotBase - g * args.CoefStride, w4, h4, block & 3, 0), prices, 0, ref price,
+            int fromRow = miRow, fromCol = miCol, price = 0;
+            Plane(p, plane, w4, h4, ref fromRow, ref fromCol, out int w, out int h);
+            int across = (w << Av1InterEncodeKernels.SsX(p, plane)) >> 2, down = (h << Av1InterEncodeKernels.SsY(p, plane)) >> 2;
+            int skipContext = Av1FrameSequentialEncodeKernel.GetTxbSkipContext(tileCoefs, tile, sbCols, plane, fromRow, fromCol, across, down);
+            int signContext = Av1FrameSequentialEncodeKernel.GetDcSignContext(tileCoefs, tile, sbCols, plane, fromRow, fromCol, across, down);
+            if (splits & plane == 0 & w4 > 1 & h4 > 1)
+                Av1TransformSplitKernels.Luma<Av1SymbolPrice>(tab, mi, tileCoefs, Av1InterEncodeKernels.BlockCoefs(p, slotBase - g * args.CoefStride, w4, h4, miRow, miCol, 0, 0), prices, 0, ref price,
                     scratch, tile, sbCols, miRow, miCol, w4, h4, type);
-            else Av1LargeTransformKernels.Coefficients<Av1SymbolPrice>(tab, coefs, Av1InterEncodeKernels.PlaneCoefs(p, slotBase, w4, h4, block & 3, plane), true, prices, 0, ref price, 0,
+            else Av1LargeTransformKernels.Coefficients<Av1SymbolPrice>(tab, coefs, Av1InterEncodeKernels.BlockCoefs(p, slotBase, w4, h4, miRow, miCol, plane, 0), true, prices, 0, ref price, 0,
                 scratch, w, h, plane, skipContext, signContext,
                 type == 0 & p.AllTypes == 0 ? Av1LargeTransformKernels.InterType(plane, w < h ? w : h) : plane > 0 ? 0 : Av1LargeTransformKernels.TypeEntry(tab, true, true, w4 < h4 ? w4 >> 1 : h4 >> 1, type, 0), type);
             long with = Av1InterEncodeKernels.Weighed((long)gains[block * 3 + plane] << (6 + GainShift(p)), Av1InterEncodeKernels.WeightOf(p, plane))
@@ -132,8 +150,9 @@ internal static class Av1DropKernels
         int block = i / 3, plane = i - block * 3;
         if (!Locate(mi, p, block, out int miRow, out int miCol, out int w4, out int h4) || ((gains[block * 3] >> plane) & 1) != 0) return;
         Av1InterEncodeKernels.SlotOf(p, miRow, miCol, args.CoefStride, out _, out int slotBase);
-        int w = w4 * 4 >> Av1InterEncodeKernels.SsX(p, plane), h = h4 * 4 >> Av1InterEncodeKernels.SsY(p, plane), at = Av1InterEncodeKernels.PlaneAt(p, plane, miRow, miCol, out int stride);
-        int from = Av1InterEncodeKernels.PlaneCoefs(p, slotBase, w4, h4, block & 3, plane);
+        int from = Av1InterEncodeKernels.BlockCoefs(p, slotBase, w4, h4, miRow, miCol, plane, 0);
+        if (!Plane(p, plane, w4, h4, ref miRow, ref miCol, out int w, out int h)) return;
+        int at = Av1InterEncodeKernels.PlaneAt(p, plane, miRow, miCol, out int stride);
         for (int k = 0; k < w * h; k++)
         {
             int r = k / w, pixel = at + r * stride + (k - r * w);
