@@ -1075,6 +1075,25 @@ internal static class Av1InterEncodeKernels
         return last - IntraWaveFirstRow(wave, cols) + 1;
     }
 
+    /// <summary>The columns and rows of 16x16 positions of a frame's largest tile: the waves run in every tile at once, no block predicts from another tile.</summary>
+    internal static int IntraTile(Av1FrameSeqEncodeParams p, out int rows)
+    {
+        int cols = p.TileWidthSb * 4, all = (p.FrameMiRows + 3) >> 2;
+        rows = p.TileHeightSb * 4;
+        if (rows > all) rows = all;
+        return cols < Cols16(p) ? cols : Cols16(p);
+    }
+
+    /// <summary>The position of a thread of an intra wave, each tile's one after another; false: outside the frame, whose last tiles can be smaller.</summary>
+    internal static bool IntraPosition(Av1FrameSeqEncodeParams p, int wave, int thread, out int miRow, out int miCol)
+    {
+        int cols = IntraTile(p, out int rows), count = IntraWaveCount(wave, cols, rows), tile = thread / count, tileRow = tile / p.TileCols;
+        int row = IntraWaveFirstRow(wave, cols) + thread - tile * count;
+        miRow = (tileRow * p.TileHeightSb * 4 + row) * 4;
+        miCol = ((tile - tileRow * p.TileCols) * p.TileWidthSb * 4 + wave - 2 * row) * 4;
+        return (miRow < p.FrameMiRows) & (miCol < p.FrameMiCols);
+    }
+
     /// <summary>
     /// The entropy context an intra block's units have until it is coded, for the choices among the inter blocks next to it, which come before (Av1DropKernels, Av1LargeTransformKernels):
     /// it most likely has coefficients, and the sign of its DC is not known. Without it they would read what the last frame left there.
@@ -1153,7 +1172,7 @@ internal static class Av1InterEncodeKernels
     }
 
     /// <summary>
-    /// The intra blocks of one wave of 16x16 positions (<see cref="IntraWaveFirstRow"/>, args.Diagonal; thread = its position from the top), after the inter
+    /// The intra blocks of one wave of 16x16 positions (args.Diagonal; thread, after args.Start: <see cref="IntraPosition"/>), after the inter
     /// blocks and the waves before it: each block picks its luma mode (args.Modes 0: DC only) and writes it to <paramref name="mi"/>, predicts, and codes its
     /// residual as <see cref="ResidualKernel"/> does. A thread's prediction scratch is <paramref name="xfInt"/> at args.ScratchStart + thread *
     /// <see cref="IntraScratchInts"/>; <paramref name="tab"/>: the decoder's tables. With args.SplitBits a 16x16 position is coded as one block, then as
@@ -1168,9 +1187,7 @@ internal static class Av1InterEncodeKernels
         ArrayView<int> xfInt, ArrayView<short> xfShort, ArrayView<int> tab, ArrayView<int> mi, Av1ResidualArgs args)
     {
         var p = args.P;
-        int row16 = IntraWaveFirstRow(args.Diagonal, Cols16(p)) + i;
-        int miRow = row16 * 4, miCol = (args.Diagonal - 2 * row16) * 4;
-        if (!((miRow < p.FrameMiRows) & (miCol < p.FrameMiCols))) return;
+        if (!IntraPosition(p, args.Diagonal, args.Start + i, out int miRow, out int miCol)) return;
         args = Av1QuantizerSteps.OfBlock(args, tab, mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.QIndex], true);
         p = args.P;
         SlotOf(p, miRow, miCol, args.CoefStride, out var tile, out int slotBase);
