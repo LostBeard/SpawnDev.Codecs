@@ -40,6 +40,8 @@ with the output decoding to the encoder's own reconstruction byte for byte in OU
      frames, no trial inter frames at cuts. Simulated clips: no loss on steady ones, 0.4 to 4 dB on clips that change. Written 2026-12-23, tests not run yet.
    - [ ] R5 crf that gives libvpx's / libaom's quality. First the measurement: `Bench_VideoFileEncoder_Vp8 / Vp9 / Av1_QualityOfCrf` (which quantizer gives the PSNR of ffmpeg's crf N; key
      frames finer by `KeyStepRatio`, default 1, worth it?). Then `VideoFileEncodeOptions.Crf` from its numbers; `QIndex` stays one quantizer for every frame. Bench written 2026-12-23, not run yet.
+     2026-12-25, READ FROM LIBAOM'S HEADERS (foreman_cif, 17 frames, one pass, no frames ahead, crf 15 / 25 / 35 / 48): its key frame's step is 0.25 / 0.23 / 0.21 / 0.16 of the other frames' (quantizer index
+     10 / 19 / 39 / 80 against 60 / 100 / 140 / 192), and at crf 35 the key frame has half of all bytes. So `KeyStepRatio` belongs at 4 to 6, not at 1.25; the AV1 bench has AV1_BENCH_KEYSTEPS for it.
 5. **VP9 profiles 1..3 encoding** (4:4:4, 10 / 12-bit: the decoder's IVp9Bits split shows the way).
 
 Each step gets its own section with checkboxes when it starts.

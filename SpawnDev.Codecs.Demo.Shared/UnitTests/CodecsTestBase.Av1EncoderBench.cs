@@ -23,6 +23,9 @@
 // AV1_BENCH_INTRATYPES=1: what files have, with every transform type for intra blocks, and with every one for all blocks; AV1_BENCH_TRANSFORMED: what files have, chosen by transformed differences, with what a bit is worth times this (TransformedSteps, such as 1); AV1_BENCH_ORDERHINTS=0: without order hints; AV1_BENCH_SMOOTH: the farthest hidden picture averaged with so many on either side / SmoothingStrength (such as 3/1);
 // AV1_BENCH_WEIGHTS: the configurations of AV1_BENCH_AHEAD, also with references weighted by their distance, that have to be so many steps closer than the mean (such as 0.25,0.5);
 // AV1_BENCH_DUAL=1: what files have, with an interpolation filter for each direction; AV1_BENCH_LAG: how many frames libaom looks ahead.
+// AV1_BENCH_KEYSTEPS: every configuration once for each of these ratios of the key frame's quantizer step to the other frames' (1 where it is not given: one quantizer for all). libaom
+// takes 0.25, 0.23, 0.21 and 0.16 at its crf of 15, 25, 35 and 48 (foreman_cif, 17 frames, no frames ahead; read from its headers with ffmpeg's trace_headers, 2026-12-25), so with a
+// ratio of 1 its BD-rate counts what the frames after a finer key frame save, too.
 // A desktop test stops at 300 s: name fewer configurations for more frames.
 
 using System.Globalization;
@@ -227,6 +230,7 @@ public abstract partial class CodecsTestBase
 
                 List<(double Bytes, double Psnr)>? everything = null, everythingKey = null;   // or the first configuration, where that one is left out
                 string first = "";
+                foreach (double keyStep in (Environment.GetEnvironmentVariable("AV1_BENCH_KEYSTEPS") ?? "1").Split(',', StringSplitOptions.RemoveEmptyEntries).Select(s => double.Parse(s, CultureInfo.InvariantCulture)))
                 foreach (var (config, make) in configs)
                 {
                     if (config == "everything" ? !withEverything : only.Length > 0 && !only.Any(config.Contains)) continue;
@@ -246,7 +250,7 @@ public abstract partial class CodecsTestBase
                             clock.Start();
                             if (smooth) (y, u, v) = await enc.SmoothAsync(n => Vp8BenchPlanes(clip[n], w, h), f,
                                 Enumerable.Range(1, (int)smoothing[0]).SelectMany(d => new[] { f - d, f + d }).Where(n => n >= 0 && n < clip.Count).ToList(), w, h, at, tiles);
-                            var packet = f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, at, tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, at, tiles);
+                            var packet = f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, keyStep == 1 ? at : Av1FramesAhead.AtRatio(quantizerSteps, at, keyStep), tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, at, tiles);
                             clock.Stop();
                             if (f == 0) key = packet.Length;
                             bytes += packet.Length;
@@ -273,10 +277,11 @@ public abstract partial class CodecsTestBase
                         keyCurve.Add((key, LumaPsnr(clip.Take(1).ToList(), recon.Take(1).ToList(), w, h)));
                         detail += $"; q {q}: {bytes} B (key {key}), {curve[^1].Psnr:F3} dB, {clock.Elapsed.TotalMilliseconds / clip.Count:F0} ms a frame";
                     }
-                    if (everything == null) first = config == "everything" ? "every tool" : config;
+                    string shownAs = keyStep == 1 ? config : FormattableString.Invariant($"{config}, key frame's step {keyStep}");
+                    if (everything == null) first = shownAs == "everything" ? "every tool" : shownAs;
                     everything ??= curve;
                     everythingKey ??= keyCurve;
-                    Console.WriteLine($"[report] {acc.AcceleratorType}: {config}: BD-rate {BdRate(everything, curve):+0.0;-0.0;0.0} % against {first} (the key frame alone {BdRate(everythingKey, keyCurve):+0.0;-0.0;0.0} %), " +
+                    Console.WriteLine($"[report] {acc.AcceleratorType}: {shownAs}: BD-rate {BdRate(everything, curve):+0.0;-0.0;0.0} % against {first} (the key frame alone {BdRate(everythingKey, keyCurve):+0.0;-0.0;0.0} %), " +
                         $"{BdRate(reference, curve):+0.0;-0.0;0.0} % against libaom{detail}");
                 }
             }

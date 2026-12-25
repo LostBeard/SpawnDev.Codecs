@@ -9,7 +9,7 @@
 // against ffmpeg's encoder: the average difference in bytes at the same luma PSNR.
 //
 // The clips are those of the VP8 bench without their colour, so that both sides get exactly the same pictures. VIDEO_BENCH_CLIP: a video of one's own;
-// VIDEO_BENCH_FRAMES: its first frames (default 30, one key frame); VIDEO_BENCH_KEYRATIOS (default 1,1.25,1.6); VIDEO_BENCH_ONLY: a part of the clips' names.
+// VIDEO_BENCH_FRAMES: its first frames (default 30, one key frame); VIDEO_BENCH_KEYRATIOS (default 1,2,4,5); VIDEO_BENCH_ONLY: a part of the clips' names.
 // A desktop test stops at 300 s: one clip and fewer ratios a run on a slow accelerator.
 
 using System.Globalization;
@@ -43,7 +43,7 @@ public abstract partial class CodecsTestBase
         try
         {
             int count = int.Parse(Environment.GetEnvironmentVariable("VIDEO_BENCH_FRAMES") ?? "30", CultureInfo.InvariantCulture);
-            var ratios = (Environment.GetEnvironmentVariable("VIDEO_BENCH_KEYRATIOS") ?? "1,1.25,1.6").Split(',', StringSplitOptions.RemoveEmptyEntries)
+            var ratios = (Environment.GetEnvironmentVariable("VIDEO_BENCH_KEYRATIOS") ?? "1,2,4,5").Split(',', StringSplitOptions.RemoveEmptyEntries)
                 .Select(s => double.Parse(s, CultureInfo.InvariantCulture)).ToList();
             string only = Environment.GetEnvironmentVariable("VIDEO_BENCH_ONLY") ?? "";
             int[] crfs = { 15, 24, 32, 41, 50 };
