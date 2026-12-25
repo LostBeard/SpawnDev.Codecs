@@ -19,6 +19,7 @@
 // AV1_BENCH_CDEFSETS: what files have, with up to so many CDEF strength sets a frame (2, 4, 8).
 // AV1_BENCH_AHEAD: what files have, with hidden frames: pictures a group / how many wait at once / the quantizer steps of each of these against the frames without any, and those of the
 // frames between them (such as 8/3/0.7/0.85/1/1.1); AV1_BENCH_AHEADTOOLS=1: these with every tool that came after files' (the four above),
+// AV1_BENCH_AHEADSET: the configurations of AV1_BENCH_AHEAD also with other values of the encoder's own options, as AV1_BENCH_SET has them; AV1_BENCH_QUANTIZERS: others than 60,100,140,192 (two at least).
 // AV1_BENCH_EACH=1: a line for every quantizer with each frame's bytes and luma PSNR, in the order they are shown: key, a (coded ahead; its number is how many waited before it), b (between those), p.
 // AV1_BENCH_AHEADTOOLS=2: also with more transform types for intra blocks and a filter for each direction; AV1_BENCH_NEWER=1: all of those without hidden frames,
 // AV1_BENCH_INTRATYPES=1: what files have, with every transform type for intra blocks, and with every one for all blocks; AV1_BENCH_TRANSFORMED: what files have, chosen by transformed differences, with what a bit is worth times this (TransformedSteps, such as 1); AV1_BENCH_ORDERHINTS=0: without order hints; AV1_BENCH_SMOOTH: the farthest hidden picture averaged with so many on either side / SmoothingStrength (such as 3/1);
@@ -54,6 +55,7 @@ public abstract partial class CodecsTestBase
         {
             RequireFeatures(acc, SerialStreamKernels);
             int count = int.Parse(Environment.GetEnvironmentVariable("AV1_BENCH_FRAMES") ?? "12", CultureInfo.InvariantCulture);
+            int[] quantizers = (Environment.GetEnvironmentVariable("AV1_BENCH_QUANTIZERS") ?? "60,100,140,192").Split(',').Select(s => int.Parse(s, CultureInfo.InvariantCulture)).ToArray();
             var only = (Environment.GetEnvironmentVariable("AV1_BENCH_CONFIGS") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries);
             bool withEverything = Environment.GetEnvironmentVariable("AV1_BENCH_EVERYTHING") != "0";
             // the tools: probabilities, restoration, filter intra, edge filter, CDEF
@@ -151,13 +153,14 @@ public abstract partial class CodecsTestBase
             var plans = new Dictionary<string, (int Group, double[] Steps, double Between)>();   // of the configurations with hidden frames
             foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_AHEAD") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
             foreach (string weights in new[] { "" }.Concat((Environment.GetEnvironmentVariable("AV1_BENCH_WEIGHTS") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries)))
+            foreach (string set in new[] { "" }.Concat((Environment.GetEnvironmentVariable("AV1_BENCH_AHEADSET") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries)))
             {
                 double[] z = part.Split('/').Select(s => double.Parse(s, CultureInfo.InvariantCulture)).ToArray();
                 int levels = (int)z[1];
                 if (z.Length != levels + 3) throw new FormatException($"AV1_BENCH_AHEAD: {part} has {z.Length} numbers, {levels} levels need {levels + 3}.");
                 string which = Environment.GetEnvironmentVariable("AV1_BENCH_AHEADTOOLS") ?? "0";
                 bool tools = which is "1" or "2", all = which == "2";
-                string name = $"files, hidden frames {part}{(all ? ", all newer tools" : tools ? ", every newer tool" : "")}{(weights == "" ? "" : $", weighted by distance from {weights}")}";
+                string name = $"files, hidden frames {part}{(all ? ", all newer tools" : tools ? ", every newer tool" : "")}{(weights == "" ? "" : $", weighted by distance from {weights}")}{(set == "" ? "" : $", {set}")}";
                 plans[name] = ((int)z[0], z[2..^1], z[^1]);
                 configs.Add((name, () =>
                 {
@@ -170,7 +173,7 @@ public abstract partial class CodecsTestBase
                     e.SmoothingStrength = smoothing[1];
                     e.DistanceWeights = weights != "";
                     if (weights != "") e.WeightSteps = double.Parse(weights, CultureInfo.InvariantCulture);
-                    foreach (string option in (Environment.GetEnvironmentVariable("AV1_BENCH_AHEADSET") ?? "").Split('+', StringSplitOptions.RemoveEmptyEntries)) SetAv1Option(e, option);
+                    foreach (string option in set.Split('+', StringSplitOptions.RemoveEmptyEntries)) SetAv1Option(e, option);
                     return e;
                 }));
             }
@@ -233,7 +236,7 @@ public abstract partial class CodecsTestBase
 
                 // the yardstick: libaom, one pass, no frames ahead (unless AV1_BENCH_LAG says so), one quantizer for every block; its 0 .. 63 scale is a quarter of the quantizer index
                 var reference = new List<(double Bytes, double Psnr)>();
-                foreach (int q in new[] { 60, 100, 140, 192 })
+                foreach (int q in quantizers)
                 {
                     var obu = FfmpegOracle.EncodeVideoI420(clip, w, h, ".obu", new[] { "-c:v", "libaom-av1", "-crf", $"{q / 4}", "-b:v", "0", "-usage", "good", "-cpu-used", "4",
                         "-lag-in-frames", lag, "-aq-mode", "0", "-aom-params", "deltaq-mode=0", "-g", "9999" }
@@ -253,7 +256,7 @@ public abstract partial class CodecsTestBase
                     var curve = new List<(double Bytes, double Psnr)>();
                     var keyCurve = new List<(double Bytes, double Psnr)>();   // the key frame by itself: what it saves the frames after it may pay for
                     string detail = "";
-                    foreach (int q in new[] { 60, 100, 140, 192 })
+                    foreach (int q in quantizers)
                     {
                         using var enc = make();
                         await enc.WarmUpAsync();
