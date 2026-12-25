@@ -2,7 +2,7 @@
 
 ## 1.1.21 (2026-12-24)
 
-Fixes only; nothing else changes. If your program opens files from others, please update.
+Fixes only, no new features. If your program opens files from others, please update.
 
 - **Fixed: damaged picture, video and sound files could end the program, hang it or take all of its memory** (EXIF data in WebP
   files since 1.0.0 and in PNG files since 1.1.4; MP4, WebM and Matroska files; AV1 streams; GDeflate streams). The readers now
@@ -14,7 +14,8 @@ Fixes only; nothing else changes. If your program opens files from others, pleas
 - **Fixed: MP3 files with a variable bit rate could lose a frame, or their encoding could fail** (since 1.1.0), where a short noise
   and a loud, clean tone meet within a few milliseconds. A short noise over a steady low tone at a high quality was enough.
 - **Fixed: Opus sound in some WebM files lost a little at its end** (`VideoLoaderGpu`, `WebMVideoLoaderGpu`; since 1.1.0).
-- **Fixed: VP8 key frames were garbage on a Radeon RX 590 with OpenCL** (since 1.0.0).
+- **Fixed: VP8 key frames were garbage on a Radeon RX 590 with OpenCL** (since 1.0.0). `Vp8KeyframeEncoderGpu` is used as before; only
+  code that calls `Vp8FrameEntropyKernel` itself has to change: it takes all levels in one buffer now, laid out by `Vp8LevelLayout`.
 - Requires SpawnDev.EBML 3.1.2, and SpawnDev.ILGPU 5.4.80 as before.
 
 ## 1.1.20 (2026-12-16)
