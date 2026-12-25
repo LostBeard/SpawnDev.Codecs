@@ -16,8 +16,11 @@ internal static class Av1TransformSplitKernels
     /// <summary>args.Modes of <see cref="ChooseKernel"/>: the levels are those that are worth their bits (<see cref="Av1InterEncodeKernels.Trim"/>).</summary>
     internal const int WithTrim = 1;
 
-    /// <summary>What <see cref="SkipKernel"/> counts: 8x8 units of larger blocks with a transform of their own, and units with four.</summary>
-    internal const int Counts = 2;
+    /// <summary>
+    /// What <see cref="SkipKernel"/> counts: of inter blocks the 8x8 units of larger ones with a transform of their own, and units with four; intra blocks with transforms of half and of a quarter
+    /// of their size.
+    /// </summary>
+    internal const int Counts = 4;
 
     /// <summary>In a thread's transform ints: the coefficients before the quantizer, then the entropy contexts of the block's sixteen 4x4 units.</summary>
     private const int KeptAt = 2 * 256, CellsAt = KeptAt + 256;
@@ -149,7 +152,7 @@ internal static class Av1TransformSplitKernels
     }
 
     /// <summary>The same for the transform of <paramref name="across"/> x <paramref name="down"/> 4x4 units at (<paramref name="miRow"/>, <paramref name="miCol"/>) of the tile.</summary>
-    private static int SkipContext(ArrayView<int> coefs, Av1FrameSeqEncodeParams tile, int sbCols, int miRow, int miCol, int across, int down)
+    internal static int SkipContext(ArrayView<int> coefs, Av1FrameSeqEncodeParams tile, int sbCols, int miRow, int miCol, int across, int down)
     {
         int above = 0, left = 0;
         if (miRow > tile.TileMiRowStart)
@@ -161,22 +164,36 @@ internal static class Av1TransformSplitKernels
 
     /// <summary>
     /// An inter block's luma symbols, transform by transform (decode_reconstruct_tx), or their price. <paramref name="coefs"/>: the tile's, the block's levels from <paramref name="at"/> on;
-    /// <paramref name="type"/>: the transform type of its first cell.
+    /// <paramref name="type"/>: the transform type of its first cell. Or an intra block's (<paramref name="intra"/>), whose transforms all have one size and each a type of its own; they come row by row
+    /// of the block.
     /// </summary>
     internal static void Luma<TSink>(ArrayView<int> tab, ArrayView<int> mi, ArrayView<int> coefs, int at, ArrayView<int> to, long toAt, ref int n, ArrayView<byte> levels,
-        Av1FrameSeqEncodeParams tile, int sbCols, int miRow, int miCol, int w4, int h4, int type) where TSink : struct, IAv1CoefficientSink
+        Av1FrameSeqEncodeParams tile, int sbCols, int miRow, int miCol, int w4, int h4, int type, bool intra = false) where TSink : struct, IAv1CoefficientSink
     {
+        int first = (miRow * tile.FrameMiCols + miCol) * Av1Mi.Stride, side4 = 1 << mi[first + Av1Mi.InterTxSize], filter = mi[first + Av1Mi.FilterIntra];   // (an intra block's parts are squares)
+        int mode = !intra ? 0 : (filter & 1) != 0 ? tab[Av1Tables.FimodeToIntradir + (filter >> 1)] : mi[first + Av1Mi.YMode];
         for (int part = 0; part < w4 * h4; part++)
         {
             Part(part, w4, out int r4, out int c4);
-            int w = w4 * 4, h = h4 * 4, row = miRow + r4, col = miCol + c4;
-            if (Starts(mi[(row * tile.FrameMiCols + col) * Av1Mi.Stride + Av1Mi.InterTxSize], r4, c4, ref w, ref h))
+            int w = w4 * 4, h = h4 * 4;
+            bool starts;
+            if (intra)
             {
-                int across = w >> 2, down = h >> 2;
-                Av1LargeTransformKernels.Coefficients<TSink>(tab, coefs, at + part * 16, true, to, toAt, ref n, 0, levels, w, h, 0,
+                int across4 = w4 / side4;
+                r4 = part / across4 * side4;
+                c4 = part % across4 * side4;
+                w = h = side4 * 4;
+                starts = part * side4 * side4 < w4 * h4;
+            }
+            else starts = Starts(mi[first + (r4 * tile.FrameMiCols + c4) * Av1Mi.Stride + Av1Mi.InterTxSize], r4, c4, ref w, ref h);
+            if (starts)
+            {
+                int across = w >> 2, down = h >> 2, row = miRow + r4, col = miCol + c4;
+                if (intra) type = mi[first + (r4 * tile.FrameMiCols + c4) * Av1Mi.Stride + Av1Mi.TxType];
+                Av1LargeTransformKernels.Coefficients<TSink>(tab, coefs, at + part * (intra ? w * h : 16), true, to, toAt, ref n, 0, levels, w, h, 0,
                     across == w4 & down == h4 ? 0 : SkipContext(coefs, tile, sbCols, row, col, across, down),
                     Av1FrameSequentialEncodeKernel.GetDcSignContext(coefs, tile, sbCols, 0, row, col, across, down),
-                    Av1LargeTransformKernels.TypeEntry(tab, tile.AllTypes != 0, true, (w < h ? w : h) >> 3, type, 0), type);
+                    Av1LargeTransformKernels.TypeEntry(tab, tile.AllTypes != 0, !intra, (w < h ? w : h) >> 3, type, mode), type);
             }
         }
     }
@@ -264,13 +281,18 @@ internal static class Av1TransformSplitKernels
         int row = i / p.FrameMiCols, col = i - row * p.FrameMiCols, m = i * Av1Mi.Stride, bsize = mi[m + Av1Mi.BSize] - 1;
         Av1InterEncodeKernels.SlotOf(p, row, col, coefStride, out _, out int slotBase);
         bool coded = Av1InterEncodeKernels.Coded(p, coefs, slotBase, row, col, bsize == Av1InterEncodeKernels.Block4x4);
-        if (mi[m + Av1Mi.RefFrame] > 0 & bsize <= Av1InterEncodeKernels.Block16x16)   // a larger block's units all have its context
+        if (bsize >= Av1InterEncodeKernels.Block8x8 & bsize <= Av1InterEncodeKernels.Block16x16)   // a larger block's units all have its context
         {
             Av1InterEncodeKernels.SizeOf(bsize, out int w4, out int h4);
             int origin = mi[m + Av1Mi.Origin], fromRow = origin >> 16, fromCol = origin & 0xFFFF, largest = Av1LargeTransformKernels.TxOf(w4 * 4, h4 * 4), tx = mi[m + Av1Mi.InterTxSize];
             for (int k = 0; k < w4 * h4; k++)
                 coded |= coefs[Av1FrameSequentialEncodeKernel.ContextAt(p, slotBase, 0, fromRow + k / w4, fromCol + k % w4)] != 0;
-            if (!coded)
+            if (mi[m + Av1Mi.RefFrame] == 0)
+            {
+                // (it says the size whether it has levels or not)
+                if (tx != largest & origin == ((row << 16) | col)) Atomic.Add(ref count[tx == 0 & bsize > Av1InterEncodeKernels.Block8x8 ? 3 : 2], 1);
+            }
+            else if (!coded)
             {
                 mi[m + Av1Mi.TxSize] = largest;
                 mi[m + Av1Mi.InterTxSize] = largest;
@@ -291,16 +313,8 @@ internal static class Av1TransformSplitKernels
         {
             if (bsize > Av1InterEncodeKernels.Block4x4)
             {
-                // get_tx_size_context: which of the two neighbours has a transform, or is an inter block, at least as wide or as high
-                int context = 0;
-                for (int side = 0; side < 2; side++)
-                    if (side == 0 ? miRow > tile.TileMiRowStart : miCol > tile.TileMiColStart)
-                    {
-                        int cell = first - (side == 0 ? tile.FrameMiCols : 1) * Av1Mi.Stride;
-                        if (Side(tab, mi, cell, side, mi[cell + Av1Mi.RefFrame] > 0) >= (side == 0 ? w4 : h4) * 4) context++;
-                    }
-                default(Av1EverySymbol).Put(sym, slotBase, ref n, 0, Av1SymbolStreamGpu.NamedEntry(0,
-                    Av1ContextLayout.TxSizeCdf + (Av1ParseKernels.TxSizeCat(bsize) * 3 + context) * 4, bsize <= Av1InterEncodeKernels.Block8x8 ? 2 : 3));
+                int tx = mi[first + Av1Mi.InterTxSize], depth = tx == tab[Av1Tables.MaxTxsizeRectLookup + bsize] ? 0 : tx == 0 & bsize > Av1InterEncodeKernels.Block8x8 ? 2 : 1;
+                default(Av1EverySymbol).Put(sym, slotBase, ref n, 0, DepthEntry(tab, mi, tile, miRow, miCol, bsize, w4, h4, depth));
             }
         }
         else if (mi[first + Av1Mi.Skip] == 0)
@@ -317,6 +331,20 @@ internal static class Av1TransformSplitKernels
                     Av1ContextLayout.TxfmPartitionCdf + Av1ParseKernels.TxfmPartitionCtx(tab, above, left, bsize, k == 0 ? largest : Tx8x8) * 3, 2));
             }
         }
+    }
+
+    /// <summary>What says that an intra block's luma transforms are <paramref name="depth"/> times half its size (tx_depth).</summary>
+    internal static int DepthEntry(ArrayView<int> tab, ArrayView<int> mi, Av1FrameSeqEncodeParams tile, int miRow, int miCol, int bsize, int w4, int h4, int depth)
+    {
+        // get_tx_size_context: which of the two neighbours has a transform, or is an inter block, at least as wide or as high
+        int first = (miRow * tile.FrameMiCols + miCol) * Av1Mi.Stride, context = 0;
+        for (int side = 0; side < 2; side++)
+            if (side == 0 ? miRow > tile.TileMiRowStart : miCol > tile.TileMiColStart)
+            {
+                int cell = first - (side == 0 ? tile.FrameMiCols : 1) * Av1Mi.Stride;
+                if (Side(tab, mi, cell, side, mi[cell + Av1Mi.RefFrame] > 0) >= (side == 0 ? w4 : h4) * 4) context++;
+            }
+        return Av1SymbolStreamGpu.NamedEntry(depth, Av1ContextLayout.TxSizeCdf + (Av1ParseKernels.TxSizeCat(bsize) * 3 + context) * 4, bsize <= Av1InterEncodeKernels.Block8x8 ? 2 : 3);
     }
 
     /// <summary>What the decoder's transform context has of a cell: its transform's width (<paramref name="side"/> 0) or height, or the block's own where an inter block is skipped (set_txfm_ctxs).</summary>

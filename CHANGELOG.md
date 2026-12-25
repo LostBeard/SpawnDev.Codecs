@@ -48,7 +48,8 @@
   frames after them are predicted from them. A file of one `QIndex` therefore has another size and quality than before.
 - **VP9 films are 8 to 9 % smaller at the same quality, VP8 films 8 to 18 %** (two clips of 30 frames, four quantizers, by the brightness' PSNR; without a `VideoBitrate`): their key frames get a finer
   quantizer than `QIndex` too. With fewer than 17 frames from one key frame to the next the difference is smaller.
-- **AVIF stills are 5 to 7 % smaller at the same quality** (`AvifEncoderGpu`; four pictures, by the brightness' PSNR). At one `Quality` a file is smaller and its PSNR a little lower than before.
+- **AVIF stills are 9 to 16 % smaller at the same quality** (`AvifEncoderGpu`; four pictures, by the brightness' PSNR), and so are the key frames of AV1 films: modes and coefficients by what they
+  really cost in bits, blocks of 32x32, blocks of 16x8 and 8x16, and transforms smaller than their block. At one `Quality` a file is smaller and its PSNR a little lower than before.
 - **NEW: noise taken out of AV1 films and AVIF pictures and put back as film grain** (`VideoFileEncodeOptions.Av1DenoiseLevel`, `AvifEncodeOptions.DenoiseLevel`; aomenc's
   `--denoise-noise-level`): noise takes most of a noisy film's bytes. The denoiser and the model of the noise are libaom's; the denoised pictures differ from its by at most 1, the grain
   found is the same. A film's grain is described anew only where its noise becomes another or is known much better.

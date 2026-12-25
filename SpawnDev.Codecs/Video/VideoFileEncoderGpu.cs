@@ -688,13 +688,15 @@ public sealed class VideoFileEncoderGpu : IDisposable
     /// chosen by their real prices (ToolPrices) and key frames at half the step, foreman, news, mobile and Big Buck Bunny are 20.3, 5.1, 9.5 and 12.1 % larger than libaom's (17 frames, no frames ahead;
     /// 67.6, 38.0, 48.1 and 30.5 % in 1.1.21): 28.2, 23.8, 26.1 and 14.1 % fewer bytes at the same quality.
     /// Vectors chosen once more behind those tools (VectorsAgain): 18.8, 5.2, 9.6 and 11.5 % larger than libaom's. With frames ahead both vectors of a block of two references by their price (PairVectors).
+    /// Key frames by themselves, at the quantizers they have in films: modes and levels by the real price of every symbol, blocks of 32x32 (LargeIntraBlocks) and transforms smaller than their intra
+    /// block (IntraDepths) are 4.7, 5.8, 1.5 and about 3.7 % more than libaom's for foreman, news, mobile and Big Buck Bunny (14.8, 10.1 and 10.0 % before for foreman, news and Big Buck Bunny).
     /// </summary>
     internal static Av1InterFrameEncoderGpu NewAv1Encoder(Accelerator accelerator) => new(accelerator)
     {
         Cdef = true, FilterIntra = true, IntraEdgeFilter = true, Restoration = true, AdaptProbabilities = true, Palette = true, IntraPrices = true,
         SmallBlocks = true, LargeBlocks = true, LargeTransforms = true, Intra4x4 = true, RectangularBlocks = true, ShapePrices = true, VectorPrices = true, InterTrim = true,
         SplitTransforms = true, OlderReference = true, TransformTypes = true, EarlierVectors = true, IntraTypes = true, IntraRectangles = true, DualFilters = true, ToolPrices = true,
-        VectorsAgain = true, PairVectors = true,
+        VectorsAgain = true, PairVectors = true, LargeIntraBlocks = true, IntraDepths = true,
         InterDeadZone = Av1ForwardQuantizerGpu.DeadZone(80, 48), DropLambdaDivisor = 10, IntraTrim = true, IntraLambdaDivisor = Av1IntraLambdaDivisor, HighPrecisionVectors = true, InterpolationFilters = true,
     };
 

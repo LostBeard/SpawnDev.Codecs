@@ -158,14 +158,14 @@ internal static class Av1KeyframeFraming
         Av1FilterLevels filter = default, Av1CdefChoice? cdef = null, Av1SequenceTools tools = Av1SequenceTools.None,
         Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed, Av1StreamFormat format = default, bool allTypes = false,
         Av1FilmGrainParams? grain = null, Av1PlaneQuantizers quantizers = default, (int Width, int Height)? renderSize = null, bool ownProbabilities = false,
-        (int Width, int Height)? largest = null)
+        (int Width, int Height)? largest = null, bool selectTransforms = false)
     {
         if (width <= 0) throw new ArgumentOutOfRangeException(nameof(width));
         if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height));
         var (mostWidth, mostHeight) = largest ?? (width, height);   // of all frames of the stream
         var candidates = BuildLevelCandidates(mostWidth, mostHeight, tiles, frameRateNum, frameRateDen, cdef != null, tools, format);
         var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(mostWidth, mostHeight, candidates[0].Signal, cdef != null, tools, format));
-        var (uncompressedHeader, tileFieldsAt) = WriteUncompressedHeader(sh, width, height, baseQIndex, tiles, TileSizeBytes, filter, cdef, restoration, probabilities, allTypes, grain, quantizers, renderSize, ownProbabilities, format.SuperResolution);
+        var (uncompressedHeader, tileFieldsAt) = WriteUncompressedHeader(sh, width, height, baseQIndex, tiles, TileSizeBytes, filter, cdef, restoration, probabilities, allTypes, grain, quantizers, renderSize, ownProbabilities, format.SuperResolution, selectTransforms);
 
         int tableLen = LevelTableHeaderBytes + candidates.Count * LevelTableEntryBytes;
         bOffset = tableLen + candidates.Sum(c => c.Prefix.Length);
@@ -420,7 +420,8 @@ internal static class Av1KeyframeFraming
     private static (byte[] Bytes, int TileFieldsAt) WriteUncompressedHeader(
         Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles, int tileSizeBytes, Av1FilterLevels filter = default,
         Av1CdefChoice? cdef = null, Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed, bool allTypes = false,
-        Av1FilmGrainParams? grain = null, Av1PlaneQuantizers quantizers = default, (int Width, int Height)? renderSize = null, bool ownProbabilities = false, int superResolution = 0)
+        Av1FilmGrainParams? grain = null, Av1PlaneQuantizers quantizers = default, (int Width, int Height)? renderSize = null, bool ownProbabilities = false, int superResolution = 0,
+        bool selectTransforms = false)
     {
         var bw = new Av1BitWriter();
 
@@ -457,7 +458,7 @@ internal static class Av1KeyframeFraming
         if (probabilities != Av1Probabilities.Fixed) bw.WriteFlag(ownProbabilities);   // disable_frame_end_update_cdf: 0, the frame's references keep its CDFs
 
         int tileFieldsAt = EmitTileInfoThroughTxMode(bw, tiles, tileSizeBytes, baseQIndex, filter, cdef, sh.EnableRestoration ? restoration : null, sh.Monochrome, sh.SubsamplingY == 0,
-            quantizers: quantizers, separateChroma: sh.SeparateUvDeltas);
+            selectTransforms: selectTransforms, quantizers: quantizers, separateChroma: sh.SeparateUvDeltas);
 
         // ---- reference_mode skipped: intra-only frame ----
 
