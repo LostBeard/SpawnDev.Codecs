@@ -52,6 +52,8 @@ public struct Av1LargeTransformArgs
     /// after the others.
     /// </summary>
     public int Halves;
+    /// <summary>With <see cref="Halves"/>: how much less an area must cost in halves, in 1/512 bit.</summary>
+    public int Margin;
 }
 
 internal static class Av1LargeTransformKernels
@@ -518,7 +520,7 @@ internal static class Av1LargeTransformKernels
         if (alike == 0) return;
         a = Av1QuantizerSteps.OfBlock(a, tab, quantizer);
         int kind = Av1LargePartitionKernels.Cheapest(tab, prices, mi, a.P, miRow, miCol, a.Log2, alike, blocks[first + BetterAt], blocks[first + BlockInts + BetterAt], blocks[first + 2 * BlockInts + BetterAt],
-            blocks[first + 3 * BlockInts + BetterAt], a.Lambda, intra: false);   // (an intra block may be divided yet)
+            blocks[first + 3 * BlockInts + BetterAt], a.Lambda, intra: false, a.Margin);   // (an intra block may be divided yet)
         for (int k = 0; k < RecordsAnArea; k++) blocks[first + k * BlockInts] = ((Av1LargePartitionKernels.Halves(kind) >> k) & 1) != 0 ? Chosen : 0;
     }
 

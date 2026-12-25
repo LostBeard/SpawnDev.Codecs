@@ -4,6 +4,7 @@
 
 using ILGPU;
 using ILGPU.Runtime;
+using SpawnDev.Codecs.Images.Avif;
 using SpawnDev.Codecs.Video;
 using SpawnDev.Codecs.Video.Av1;
 using SpawnDev.Codecs.Video.Av1.Decoder;
@@ -649,6 +650,70 @@ public abstract partial class CodecsTestBase
                 if (await CaughtAsync<ArgumentException>(() => encoder.EncodeAsync(clip, w, h, 24, 1, null, With(segments: wrong))) == null) failures.Add("wrong segments are not refused");
             foreach (var wrong in new Av1SuperblockOptions[] { new() { QuantizerStep = 3 }, new() { FilterStep = 16 }, new() { FilterLevelsApart = true }, new() { Quantizer = quantizers.View.SubView(0, 5) }, new() { Quantizer = quantizers.View, FilterLevel = levels.View.SubView(0, superblocks) } })
                 if (await CaughtAsync<ArgumentException>(() => encoder.EncodeAsync(clip, w, h, 24, 1, null, With(superblocks: wrong))) == null) failures.Add("wrong superblock values are not refused");
+            NoFailures(failures);
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
+    /// Films and AVIF pictures with tiles of 1, 2, 4 (the default) and 64 superblocks: the headers have those tiles, ffmpeg decodes what we do, and larger tiles make smaller files.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task VideoFileEncoder_Av1TileSize_LargerTilesSmallerFiles()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            const int w = 400, h = 272, frames = 3;   // 7 x 5 superblocks
+            var clip = Enumerable.Range(0, frames).Select(n =>
+            {
+                byte[] patches = Vp9AppearingPatchesFrame(w, h, n).Y;
+                return Enumerable.Range(0, w * h * 3).Select(i => patches[i / 3] / 255f).ToArray();
+            }).ToList();
+            using var encoder = new VideoFileEncoderGpu(acc);
+            using var stills = new AvifEncoderGpu(acc);
+            byte[] still = Enumerable.Range(0, w * h * 4).Select(i => i % 4 == 3 ? (byte)255 : (byte)(clip[0][i / 4 * 3] * 255)).ToArray();
+            var failures = new List<string>();
+            var films = new List<int>();
+            var pictures = new List<int>();
+            foreach (var (size, tiles) in new (int?, int)[] { (1, 7 * 5), (2, 4 * 3), (null, 2 * 2), (4, 2 * 2), (64, 1) })
+            {
+                byte[] file = await encoder.EncodeAsync(clip, w, h, 24, 1, null, new() { Codec = VideoCodec.Av1, Container = VideoContainer.WebM, QIndex = 100, FrameChannels = 3, Av1TileSize = size });
+                films.Add(file.Length);
+                var ours = new List<byte[]>();
+                using (var dec = new Av1DecoderGpu(acc))
+                    await foreach (var f in dec.DecodeFileAsync(file)) ours.Add(f.Planes);
+                Equal(frames, ours.Count, $"tiles of {size}: frames");
+                var parser = new SpawnDev.Codecs.Video.Av1.Decoder.Av1ObuParser();
+                foreach (byte[] packet in new SpawnDev.Codecs.Container.Matroska.MatroskaContainer(new MemoryStream(file)).Frames.Select(p => p.Data.ToArray()).ToList())
+                    foreach (var frame in parser.ParseTemporalUnit(packet))
+                        if (frame.Header.TileCols * frame.Header.TileRows != tiles) failures.Add($"tiles of {size}: {frame.Header.TileCols} x {frame.Header.TileRows} of them, not {tiles}");
+                if (FfmpegOracle.IsAvailable())
+                {
+                    var theirs = FfmpegOracle.DecodeVideoI420(file, ".webm", w, h);
+                    if (theirs.Count != frames) failures.Add($"tiles of {size}: ffmpeg decoded {theirs.Count} pictures");
+                    for (int f = 0; f < Math.Min(theirs.Count, frames); f++)
+                        if (!theirs[f].AsSpan().SequenceEqual(ours[f])) failures.Add($"tiles of {size}, frame {f}: ffmpeg's picture differs from ours");
+                }
+                byte[] avif = await stills.EncodeAsync(still, w, h, new AvifEncodeOptions { Quality = 60, TileSize = size });
+                pictures.Add(avif.Length);
+                using var reader = new AvifDecoderGpu(acc);
+                var shown = await reader.DecodeAsync(avif);
+                double off = shown.Pixels.Zip(still, (x, y) => Math.Abs(x - y)).Average();
+                if (off > 6) failures.Add($"an AVIF with tiles of {size} is {off:F2} off");
+            }
+            Console.WriteLine($"[report] {acc.AcceleratorType}: tiles of 1, 2, 4 and 64 superblocks: films of {films[0]}, {films[1]}, {films[2]} and {films[4]} B, AVIF of {pictures[0]}, {pictures[1]}, {pictures[2]} and {pictures[4]} B");
+            foreach (var bytes in new[] { films, pictures })
+            {
+                Equal(bytes[2], bytes[3], "4 is the default");
+                True(bytes[0] > bytes[1] && bytes[1] > bytes[2] && bytes[2] > bytes[4], "larger tiles do not make smaller files");
+            }
+            foreach (int wrong in new[] { 0, 65 })
+            {
+                await ThrowsAsync<ArgumentException>(() => encoder.EncodeAsync(clip, w, h, 24, 1, null, new() { Codec = VideoCodec.Av1, FrameChannels = 3, Av1TileSize = wrong }), $"tiles of {wrong}");
+                await ThrowsAsync<ArgumentException>(() => stills.EncodeAsync(still, w, h, new AvifEncodeOptions { TileSize = wrong }), $"an AVIF with tiles of {wrong}");
+            }
             NoFailures(failures);
         }
         finally { ReleaseAccelerator(ctx, acc); }

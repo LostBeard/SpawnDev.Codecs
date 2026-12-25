@@ -398,6 +398,12 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// </summary>
     internal bool LargeRectangles { get; set; }
 
+    /// <summary><see cref="LargeRectangles"/>: how many bits less an area must cost with them, without coefficients and with them.</summary>
+    internal int RectangleMergeMargin { get; set; }
+
+    /// <inheritdoc cref="RectangleMergeMargin"/>
+    internal int RectangleMargin { get; set; }
+
     /// <summary>
     /// Inter frames, with <see cref="LargeBlocks"/>: blocks of 32x32 and 64x64 with coefficients too, of transforms as large, where that is worth more for its
     /// bits than the four quarters' own (Av1LargeTransformKernels). 0.7 and 0.8 % fewer bytes.
@@ -1409,7 +1415,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             }
         }
         _p.GlobalModels = models.Mask;
-        SetSyntax(LastSyntax with { Models = models, ModelsBefore = Continues(keyFrame: false) ? _keptModels[_references.Context] : null });
+        SetSyntax(LastSyntax with { Models = models.Mask == 0 ? null : models, ModelsBefore = Continues(keyFrame: false) ? _keptModels[_references.Context] : null });
     }
 
     /// <summary>The vectors and filters of the blocks that move as the picture does, after blocks were merged or filters chosen.</summary>
@@ -3034,7 +3040,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         if (positions > 0) _merge(new Index1D(positions), _mi!.View, _p, log2, _scaled ? 1 : 0);
     }
 
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>? _proposeRectangles;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>? _proposeRectangles;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>? _applyRectangles;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>? _divide;
 
@@ -3043,7 +3049,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         var a = _acc;
         return _applyRectangles != null ? Task.CompletedTask : KernelLoadBatch.TogetherAsync(a,
             async () => _divide = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>(Av1LargeTransformKernels.DivideKernel),
-            async () => _proposeRectangles = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1LargePartitionKernels.ProposeKernel),
+            async () => _proposeRectangles = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>(Av1LargePartitionKernels.ProposeKernel),
             async () => _applyRectangles = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1LargePartitionKernels.ApplyKernel));
     }
 
@@ -3055,7 +3061,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         {
             int areas = _p.FrameMiCols / (2 << log2) * (_p.FrameMiRows / (2 << log2));
             if (areas == 0) continue;
-            _proposeRectangles!(new Index1D(areas), _tables.View, _prices!.View, _mi!.View, _modes!.View, _p, log2);
+            _proposeRectangles!(new Index1D(areas), _tables.View, _prices!.View, _mi!.View, _modes!.View, _p, log2, RectangleMergeMargin * 512);
             _applyRectangles!(new Index1D(areas), _mi.View, _modes.View, _p, log2);
         }
     }
@@ -3091,7 +3097,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                 var a = new Av1LargeTransformArgs
                 {
                     P = _p, Log2 = log2, CoefStride = _coefStride, LevelsAt = _levelsAt, Half = half, QDc = qDc, QAc = qAc, DeadZone = InterDeadZone,
-                    Lambda = DropLambda(qAc), Scaled = _scaled ? 1 : 0, Halves = halves,
+                    Lambda = DropLambda(qAc), Scaled = _scaled ? 1 : 0, Halves = halves, Margin = RectangleMargin * 512,
                 };
                 var samples = new Index1D(Av1LargeTransformKernels.Samples(a));
                 await WeighLargeAsync(pacer, a);

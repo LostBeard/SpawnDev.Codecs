@@ -338,6 +338,7 @@ byte[] moving = await encoder.EncodeAnimationAsync(frames, width, height, frameC
   libaom's grain table files (`Parse`) or holds parameters of one's own. Not with `Lossless`.
 - `DenoiseLevel` (1 to 50) takes the picture's own noise out before it is coded, a deviation of a fifth of the level in 8-bit samples, and has readers add film grain that looks the same: a
   noisy photograph becomes much smaller. Not with `Lossless` or the two options above.
+- `TileSize` (1 to 64 superblocks of 64x64, 4 by default): larger tiles make smaller files that take longer to encode and to decode.
 - `LayerQualities`, up to three numbers such as `[20, 50]`, puts rougher pictures in front of the whole one, each coded as what it adds to the one before. All first ones come first in the
   file (alpha, then colours), so that a reader that shows them has a picture early on a slow line. The file is somewhat larger than without.
 - `Chroma` `Yuv422` halves the colours' resolution across alone. None of AVIF's own profiles has it (it is of AV1's Professional profile), so not every reader shows such a file.

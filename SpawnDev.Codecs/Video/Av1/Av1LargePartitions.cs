@@ -73,10 +73,10 @@ internal static class Av1LargePartitionKernels
     /// <summary>
     /// What costs least against four squares in the area of 8 &lt;&lt; <paramref name="log2"/> pixels (2 or 3) at a mode info position, all of it inside the picture: a partition, or 0.
     /// <paramref name="alike"/>: the halves that may be one block (1 the upper, 2 the lower, 4 the left, 8 the right one), and what each gains besides the partitions, in squared error, a bit's
-    /// worth of which is <paramref name="lambda"/>. <paramref name="intra"/>: the other two may be intra blocks.
+    /// worth of which is <paramref name="lambda"/>, and all of it <paramref name="margin"/> (1/512 bit) at least. <paramref name="intra"/>: the other two may be intra blocks.
     /// </summary>
     internal static int Cheapest(ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> mi, Av1FrameSeqEncodeParams p, int miRow, int miCol, int log2, int alike, int upper, int lower, int left, int right,
-        int lambda, bool intra)
+        int lambda, bool intra, int margin)
     {
         int half = 1 << log2, square = Av1InterEncodeKernels.SquareBlock(log2 - 1), divided = 0;
         Av1InterEncodeKernels.SlotOf(p, miRow, miCol, 0, out var tile, out _);
@@ -94,7 +94,7 @@ internal static class Av1LargePartitionKernels
         if (whole)
         {
             divided += Av1LargeTransformKernels.PartitionPrice(tab, prices, mi, tile, miRow, miCol, log2, Split);
-            long best = 0;
+            long best = Av1LargeTransformKernels.Worth(lambda, margin);
             for (int kind = Horizontal; kind <= VerticalB; kind++)
             {
                 int halves = Halves(kind);
@@ -118,7 +118,7 @@ internal static class Av1LargePartitionKernels
     /// Thread = an area of 8 &lt;&lt; <paramref name="log2"/> pixels inside the picture (raster): its partition (<see cref="Cheapest"/>), to the place of its first cell in <paramref name="choice"/>,
     /// where two squares that are alike (<see cref="Av1InterEncodeKernels.Alike"/>) become one.
     /// </summary>
-    public static void ProposeKernel(Index1D i, ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> mi, ArrayView<int> choice, Av1FrameSeqEncodeParams p, int log2)
+    public static void ProposeKernel(Index1D i, ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> mi, ArrayView<int> choice, Av1FrameSeqEncodeParams p, int log2, int margin)
     {
         int size4 = 2 << log2, half = size4 >> 1, cols = p.FrameMiCols / size4, miRow = i / cols * size4, miCol = (i - i / cols * cols) * size4, square = Av1InterEncodeKernels.SquareBlock(log2 - 1);
         Av1InterEncodeKernels.SlotOf(p, miRow, miCol, 0, out var tile, out _);
@@ -141,7 +141,7 @@ internal static class Av1LargePartitionKernels
                 if (k == 3) right = spared;
             }
         }
-        if (alike != 0) chosen = Cheapest(tab, prices, mi, p, miRow, miCol, log2, alike, upper, lower, left, right, 512, intra: true);   // (a unit of the prices each)
+        if (alike != 0) chosen = Cheapest(tab, prices, mi, p, miRow, miCol, log2, alike, upper, lower, left, right, 512, intra: true, margin);   // (a unit of the prices each)
         choice[miRow * p.FrameMiCols + miCol] = chosen;
     }
 

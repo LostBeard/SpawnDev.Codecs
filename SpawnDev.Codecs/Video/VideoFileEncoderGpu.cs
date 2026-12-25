@@ -128,10 +128,16 @@ public sealed record VideoFileEncodeOptions
     /// <summary>
     /// AV1: keeps the tile grid inside an AV1 level (a seq_level_idx such as <see cref="Av1.Av1Level.Level5_1"/>;
     /// <see cref="Av1.Av1KeyframeEncoderGpu.LevelLimit"/>): slower to encode, and a file every decoder of that level
-    /// must decode. Null: no limit, the fastest grid (one superblock per tile). Either way the file signals the level
+    /// must decode. Null: no limit (<see cref="Av1TileSize"/> alone says how large the tiles are). Either way the file signals the level
     /// it really conforms to, which without a limit is a high one, or "maximum parameters", for most picture sizes.
     /// </summary>
     public int? Av1LevelLimit { get; init; }
+    /// <summary>
+    /// AV1: the most superblocks of 64x64 that a tile is wide and high, 1 .. 64 (aomenc's <c>--tile-columns</c> and <c>--tile-rows</c>). Every tile is coded by one thread and starts over with what
+    /// it knows of its neighbours and of how often each symbol comes: larger tiles make smaller files that take longer to encode and to decode. The picture's size, the 256 tiles that players' chips
+    /// decode at most and <see cref="Av1LevelLimit"/> may ask for larger ones. Null: 4.
+    /// </summary>
+    public int? Av1TileSize { get; init; }
     /// <summary>
     /// AV1: the bits of a sample, 8, 10 or 12. 10 keep smooth gradients free of bands, also at small sizes, and the frames' floats are then not cut to 8 bits first; every AV1
     /// decoder shows them (the Main profile). 12 are of the Professional profile, which hardware decoders do not have.
@@ -593,6 +599,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
             options.Av1QuantizerDeltas.Check();
             options.Av1QuantizerMatrices?.Check();
             options.Av1Segments?.Check();
+            if (options.Av1TileSize is < 1 or > 64) throw new ArgumentOutOfRangeException(nameof(options), "Av1TileSize is 1 .. 64 superblocks.");
             if (options.Av1SuperResolution is not 0 and (<= Av1SuperResolutionGpu.Eighths or > Av1SuperResolutionGpu.Most)) throw new ArgumentOutOfRangeException(nameof(options), "Av1SuperResolution is 0 (the whole width) or 9 to 16.");
             int codedWidth = Av1SuperResolutionGpu.CodedWidth(width, options.Av1SuperResolution);
             if (options.Av1SuperResolution != 0 & codedWidth < 16) throw new ArgumentOutOfRangeException(nameof(options), "Av1SuperResolution leaves 16 pixels of the width at least.");
@@ -877,7 +884,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         int codedWidth = av1 ? Av1SuperResolutionGpu.CodedWidth(width, vp8Options.Av1SuperResolution) : width;
         var resize = vp8Options.Resize;
         Av1TileLayout TilesOf(int codedWidth, int codedHeight)
-            => Av1Level.TileLayout(codedWidth, codedHeight, Av1TileSuperblocks, Av1TileLayout.HardwareDecoderMaxTiles, fpsNum, fpsDen, av1LevelLimit);
+            => Av1Level.TileLayout(codedWidth, codedHeight, vp8Options.Av1TileSize ?? Av1TileSuperblocks, Av1TileLayout.HardwareDecoderMaxTiles, fpsNum, fpsDen, av1LevelLimit);
         var grain = av1 ? GrainOf(vp8Options, width, height, lossless: false) : null;
         // AV1: takes the noise out of the pictures and finds the grain that looks like it
         using var denoiser = av1 && vp8Options.Av1DenoiseLevel != null ? new Av1GrainEstimatorGpu(_acc, width, height, format.Chroma, format.BitDepth, vp8Options.Av1Monochrome, format.FullRange) : null;
