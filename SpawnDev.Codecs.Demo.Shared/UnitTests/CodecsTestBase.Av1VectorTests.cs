@@ -106,7 +106,7 @@ public abstract partial class CodecsTestBase
                     error += LumaMae(recons[f], y, w, h) / (frames - 1);
                     int[] n = await enc.CountFiltersAsync();
                     if (n[filter] == 0 || n[..4].Sum() != n[filter] || n[5] != 0) failures.Add($"filter {filter}, frame {f}: {string.Join(", ", n.Select((c, i) => $"{Av1FilterKinds[i]} {c}"))}");
-                    if (enc.LastSyntax != new Av1InterSyntax(false, filter)) failures.Add($"filter {filter}, frame {f}: the header has {enc.LastSyntax}");
+                    if (enc.LastSyntax != new Av1InterSyntax(false, filter, new Av1FrameSlots(Kept: true))) failures.Add($"filter {filter}, frame {f}: the header has {enc.LastSyntax}");
                 }
                 int bytes = units.Skip(1).Sum(x => x.Length);
                 sizes.Add(bytes);
