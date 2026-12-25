@@ -146,11 +146,11 @@ internal static class Av1LargeTransformKernels
     /// <summary>log2 of a transform's width or height, less 2: the index of the square size.</summary>
     internal static int Log4(int n) => n == 64 ? 4 : n == 32 ? 3 : n == 16 ? 2 : n == 8 ? 1 : 0;
 
-    /// <summary>The decoder's transform size (TX_SIZE) of <paramref name="w"/> x <paramref name="h"/>: a square, or one side twice the other.</summary>
+    /// <summary>The decoder's transform size (TX_SIZE) of <paramref name="w"/> x <paramref name="h"/>: a square, or one side twice or four times the other.</summary>
     internal static int TxOf(int w, int h)
     {
         int smaller = Log4(w < h ? w : h);
-        return w == h ? smaller : 5 + 2 * smaller + (w > h ? 1 : 0);
+        return w == h ? smaller : (w == 4 * h | h == 4 * w ? 13 : 5) + 2 * smaller + (w > h ? 1 : 0);
     }
 
     /// <summary>The size context of a transform's coefficients (get_txsize_entropy_ctx): between its smaller and its larger side.</summary>
@@ -612,7 +612,7 @@ internal static class Av1LargeTransformKernels
         : area == 3 ? Av1ContextLayout.EobFlagCdf128 : area == 4 ? Av1ContextLayout.EobFlagCdf256 : area == 5 ? Av1ContextLayout.EobFlagCdf512 : Av1ContextLayout.EobFlagCdf1024;
 
     /// <summary>
-    /// One transform block's symbols, the decoder's ReadCoeffsTxbAfterSkip inverted: a block of <paramref name="w"/> x <paramref name="h"/>, 4 to 64 each and equal or one twice
+    /// One transform block's symbols, the decoder's ReadCoeffsTxbAfterSkip inverted: a block of <paramref name="w"/> x <paramref name="h"/>, 4 to 64 each and equal or one two or four times
     /// the other, of transform type <paramref name="txType"/>, with its levels at <paramref name="at"/>, column by column, or row by row as the slots have them. <typeparamref name="TSink"/> writes them
     /// or adds up their prices. <paramref name="typeEntry"/>: the entry that says the transform type (<see cref="TypeEntry"/>), 0: none.
     /// A type with a transform one way only (V_DCT and so on) has a scan of its own, line after line, and contexts by the line.

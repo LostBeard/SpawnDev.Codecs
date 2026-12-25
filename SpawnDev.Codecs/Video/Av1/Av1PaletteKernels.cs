@@ -271,7 +271,8 @@ internal static class Av1PaletteKernels
     public static int FlagEntry(ArrayView<int> mi, int above, int left, int plane, int sizes, int bsize, int value)
     {
         int neighbours = (above >= 0 && (mi[above + Av1Mi.PaletteSize] & 255) != 0 ? 1 : 0) + (left >= 0 && (mi[left + Av1Mi.PaletteSize] & 255) != 0 ? 1 : 0);
-        int above8 = bsize - Av1InterEncodeKernels.Block8x8, size = above8 / 3 * 2 + (above8 % 3 != 0 ? 1 : 0);   // how often the block is twice an 8x8: 8x16 1, 16x16 2, 32x32 4
+        int above8 = bsize - Av1InterEncodeKernels.Block8x8, strip = bsize - Av1InterEncodeKernels.Block4x16;
+        int size = strip >= 0 ? strip & ~1 : above8 / 3 * 2 + (above8 % 3 != 0 ? 1 : 0);   // how often the block is twice an 8x8: 8x16 1, 16x16 2, 32x32 4; 16x4 0
         int cdf = plane == 0 ? Av1ContextLayout.PaletteYModeCdf + (size * 3 + neighbours) * 3
             : Av1ContextLayout.PaletteUvModeCdf + ((sizes & 255) != 0 ? 3 : 0);
         return Av1SymbolStreamGpu.NamedEntry(value, cdf, 2);

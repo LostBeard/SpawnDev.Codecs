@@ -170,7 +170,8 @@ internal static class Av1TransformSplitKernels
     internal static void Luma<TSink>(ArrayView<int> tab, ArrayView<int> mi, ArrayView<int> coefs, int at, ArrayView<int> to, long toAt, ref int n, ArrayView<byte> levels,
         Av1FrameSeqEncodeParams tile, int sbCols, int miRow, int miCol, int w4, int h4, int type, bool intra = false) where TSink : struct, IAv1CoefficientSink
     {
-        int first = (miRow * tile.FrameMiCols + miCol) * Av1Mi.Stride, side4 = 1 << mi[first + Av1Mi.InterTxSize], filter = mi[first + Av1Mi.FilterIntra];   // (an intra block's parts are squares)
+        int first = (miRow * tile.FrameMiCols + miCol) * Av1Mi.Stride, tx = mi[first + Av1Mi.InterTxSize], filter = mi[first + Av1Mi.FilterIntra];
+        int partW = tab[Av1Tables.TxSizeWide + tx], partH = tab[Av1Tables.TxSizeHigh + tx];   // an intra block's
         int mode = !intra ? 0 : (filter & 1) != 0 ? tab[Av1Tables.FimodeToIntradir + (filter >> 1)] : mi[first + Av1Mi.YMode];
         for (int part = 0; part < w4 * h4; part++)
         {
@@ -179,11 +180,12 @@ internal static class Av1TransformSplitKernels
             bool starts;
             if (intra)
             {
-                int across4 = w4 / side4;
-                r4 = part / across4 * side4;
-                c4 = part % across4 * side4;
-                w = h = side4 * 4;
-                starts = part * side4 * side4 < w4 * h4;
+                int parts = w / partW;
+                r4 = part / parts * (partH >> 2);
+                c4 = part % parts * (partW >> 2);
+                starts = part * partW * partH < w * h;
+                w = partW;
+                h = partH;
             }
             else starts = Starts(mi[first + (r4 * tile.FrameMiCols + c4) * Av1Mi.Stride + Av1Mi.InterTxSize], r4, c4, ref w, ref h);
             if (starts)
@@ -280,10 +282,10 @@ internal static class Av1TransformSplitKernels
     {
         int row = i / p.FrameMiCols, col = i - row * p.FrameMiCols, m = i * Av1Mi.Stride, bsize = mi[m + Av1Mi.BSize] - 1;
         Av1InterEncodeKernels.SlotOf(p, row, col, coefStride, out _, out int slotBase);
-        bool coded = Av1InterEncodeKernels.Coded(p, coefs, slotBase, row, col, bsize == Av1InterEncodeKernels.Block4x4);
-        if (bsize >= Av1InterEncodeKernels.Block8x8 & bsize <= Av1InterEncodeKernels.Block16x16)   // a larger block's units all have its context
+        bool coded = Av1InterEncodeKernels.Coded(p, coefs, slotBase, row, col, bsize);
+        if (bsize <= Av1InterEncodeKernels.Block16x16 | bsize >= Av1InterEncodeKernels.Block4x16)   // a larger block's units all have its context
         {
-            Av1InterEncodeKernels.SizeOf(bsize, out int w4, out int h4);
+            Av1InterEncodeKernels.UnitsOf(bsize, out int w4, out int h4);
             int origin = mi[m + Av1Mi.Origin], fromRow = origin >> 16, fromCol = origin & 0xFFFF, largest = Av1LargeTransformKernels.TxOf(w4 * 4, h4 * 4), tx = mi[m + Av1Mi.InterTxSize];
             for (int k = 0; k < w4 * h4; k++)
                 coded |= coefs[Av1FrameSequentialEncodeKernel.ContextAt(p, slotBase, 0, fromRow + k / w4, fromCol + k % w4)] != 0;
