@@ -85,6 +85,8 @@ internal static class Av1DropKernels
         var p = args.P;
         int block = args.Start + i;
         if (!Locate(mi, p, block, out int miRow, out int miCol, out int w4, out int h4)) return;
+        args = Av1SegmentKernels.OfSegment(args, tab, mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.Segment], false);
+        p = args.P;
         int g = Av1InterEncodeKernels.SlotOf(p, miRow, miCol, args.CoefStride, out var tile, out int slotBase), sbCols = Av1InterEncodeKernels.SbCols(tile);
         var tileCoefs = coefs.SubView((long)g * args.CoefStride, args.CoefStride);
         var scratch = levels.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength);

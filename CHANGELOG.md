@@ -46,8 +46,8 @@
 - **AV1 films are 14 to 28 % smaller at the same quality** (`VideoFileEncoderGpu`; four clips of 17 frames, four quantizers, by the brightness' PSNR): blocks of 16x8 and 8x16, smaller transforms and
   every transform type, a second reference picture, all chosen by what they really cost in bits, and only the coefficients that are worth theirs. Key frames get a finer quantizer than `QIndex`, as the
   frames after them are predicted from them. A file of one `QIndex` therefore has another size and quality than before.
-- **VP9 films are 8 to 9 % smaller at the same quality** (two clips of 30 frames, four quantizers, by the brightness' PSNR; without a `VideoBitrate`): their key frames get a finer quantizer than `QIndex`
-  too. With fewer than 17 frames from one key frame to the next the difference is smaller.
+- **VP9 films are 8 to 9 % smaller at the same quality, VP8 films 8 to 18 %** (two clips of 30 frames, four quantizers, by the brightness' PSNR; without a `VideoBitrate`): their key frames get a finer
+  quantizer than `QIndex` too. With fewer than 17 frames from one key frame to the next the difference is smaller.
 - **AVIF stills are 5 to 7 % smaller at the same quality** (`AvifEncoderGpu`; four pictures, by the brightness' PSNR). At one `Quality` a file is smaller and its PSNR a little lower than before.
 - **NEW: noise taken out of AV1 films and AVIF pictures and put back as film grain** (`VideoFileEncodeOptions.Av1DenoiseLevel`, `AvifEncodeOptions.DenoiseLevel`; aomenc's
   `--denoise-noise-level`): noise takes most of a noisy film's bytes. The denoiser and the model of the noise are libaom's; the denoised pictures differ from its by at most 1, the grain
@@ -61,6 +61,8 @@
 - **NEW: the AV1 loop filter's settings and quantizers for each plane** (`VideoFileEncodeOptions.Av1Filter`: sharpness, level deltas by reference and mode; `Av1QuantizerDeltas`: what luma DC, chroma DC
   and chroma AC, also U and V apart, add to `QIndex`), as VP8 and VP9 have them. A finer chroma quantizer also makes chroma's errors count for more wherever the encoder chooses.
 - **NEW: AV1 films with quantizer matrices** (`VideoFileEncodeOptions.Av1QuantizerMatrices`; libaom's `enable-qm`, `qm-min`, `qm-max`): coarser steps for the fine detail whose errors are seen less.
+- **NEW: AV1 films with segments** (`VideoFileEncodeOptions.Av1Segments`): up to eight kinds of 16x16 positions, by a map on the accelerator (one for the film or one for each frame) or by how busy the
+  picture is (`Av1Segments.AdaptiveQuantization()`), each with a quantizer and loop filter levels of its own, as VP8 and VP9 have them.
 - **AVIF animations are coded as films are** (`AvifEncoderGpu`): key frames with a finer quantizer than the frames predicted from them, and only the coefficients that are worth their bits.
 - **The MD5 of a FLAC file's samples is computed much faster** (`FlacEncoderGpu`, `FlacDecoderGpu`): the digest is one chain, so one thread computes it, and that thread also gathered every
   byte. Now many threads prepare the message and the one only computes. API: `FlacMd5Kernels` is gone.

@@ -2,6 +2,8 @@
 //
 // What an AV1 frame header can say besides the picture's quantizer, as options of the encoder: every frame must decode to the encoder's reconstruction, in our decoder and in ffmpeg's.
 
+using ILGPU;
+using ILGPU.Runtime;
 using SpawnDev.Codecs.Video;
 using SpawnDev.Codecs.Video.Av1;
 using SpawnDev.Codecs.Video.Av1.Decoder;
@@ -30,12 +32,12 @@ public abstract partial class CodecsTestBase
     public Task Av1InterFrameEncoder_FourFilterLevels_DecodeToTheReconstruction()
     {
         var levels = new Av1FilterLevels[] { new(12, 30, 5, 40), new(0, 24, 9, 0), new(63, 0, 0, 14), new(33, 7, 63, 1) };
-        int frame = 0;
-        return Av1ChoiceAsync("levels of their own", Av1AreasSample, (enc, on) =>
+        int frame = 0;   // counted when one is done: a frame that is taken back has the same levels when it is coded again
+        return Av1ChoiceAsync("levels of their own", Av1AreasSample, (enc, on) => enc.LoopFilterLevels = on ? _ => levels[frame % levels.Length] : null, enc =>
         {
-            frame = 0;
-            enc.LoopFilterLevels = on ? _ => levels[frame++ % levels.Length] : null;
-        }, enc => Task.FromResult(new[] { 1 }), 2);
+            frame++;
+            return Task.FromResult(new[] { 1 });
+        }, 2);
     }
 
     /// <summary>Levels chosen for each direction and each chroma plane: never farther from the source than one level for luma and one for chroma.</summary>
@@ -62,6 +64,88 @@ public abstract partial class CodecsTestBase
                 enc.Matrices = on ? matrices : null;
                 enc.QuantizerDeltas = on && matrices.Most > 0 ? new(0, -20, -20, 40, 40) : default;
             }, enc => Task.FromResult(new[] { enc.Matrices != null ? 1 : 0 }), 2);
+    }
+
+    /// <summary>
+    /// Segments, in turn from frame to frame: quantizers by a map with single positions and large areas (skipped blocks have the segment a decoder predicts); with loop filter levels too (every block
+    /// says its segment, before the skip flag); all eight in use with filter levels (skipped blocks are filtered as the segment next to them); by activity, where larger blocks have one of their own, also with filter levels.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task Av1InterFrameEncoder_Segments_DecodeToTheReconstruction()
+    {
+        MemoryBuffer1D<byte, Stride1D.Dense>? few = null, all = null;
+        Av1Segments[] kinds = System.Array.Empty<Av1Segments>();
+        int turn = 0;
+        try
+        {
+            await Av1ChoiceAsync("segments", Av1AreasSample, (enc, on) =>
+            {
+                if (few == null)
+                {
+                    // for every size of picture: the harness's have 13 to 22 positions a row
+                    few = enc.Device.Allocate1D(Enumerable.Range(0, 1024).Select(i => (byte)(i % 7 == 3 ? 4 : i / 45 % 3)).ToArray());
+                    all = enc.Device.Allocate1D(Enumerable.Range(0, 1024).Select(i => (byte)(i / 3 % 8)).ToArray());
+                    kinds = new Av1Segments[]
+                    {
+                        new() { Quantizer = new[] { 0, -30, 25, 0, -255 }, Map = few.View },
+                        new() { Quantizer = new[] { 10, 0, -10 }, FilterLevel = new[] { 0, -63, 12 }, ChromaFilterLevel = new[] { 3, 0, -9, 0, 20 }, Map = few.View },
+                        new() { Quantizer = new[] { 0, 5, -5, 40, 0, -40, 255, 1 }, FilterLevel = new[] { 0, 0, 20, -20, 6, 0, -63, 63 }, Map = all!.View },
+                        Av1Segments.AdaptiveQuantization(0.4),
+                        new() { Quantizer = new[] { -40, -30, -20, -10, 0, 10, 20, 30 }, FilterLevel = new[] { 9, 8, 7, 0, 0, -7, -8, -9 } },
+                    };
+                }
+                enc.Segments = on ? kinds[turn % kinds.Length] : null;
+            }, async enc =>
+            {
+                int[] mi = await enc.ReadModeInfoAsync();
+                int coded = 0, skipped = 0;
+                for (int m = 0; m < mi.Length; m += Av1Mi.Stride)
+                    if (mi[m + Av1Mi.Segment] != 0 && mi[m + Av1Mi.Skip] == 0) coded++; else if (mi[m + Av1Mi.Segment] != 0) skipped++;
+                bool has = enc.LastSegments != null;
+                enc.Segments = kinds[++turn % kinds.Length];
+                return new[] { has ? 1 : 0, coded, skipped };
+            }, double.PositiveInfinity);   // (quantizers scattered over the picture without a reason: what they cost says nothing)
+        }
+        finally { few?.Dispose(); all?.Dispose(); }
+    }
+
+    /// <summary>A region of interest: with a map its part of the picture is closer to the source than without, the rest farther from it.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task Av1InterFrameEncoder_SegmentMap_MakesItsRegionBetter()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            const int w = 208, h = 144, q = 90, frames = 3;
+            using var layouts = new Av1KeyframeEncoderGpu(acc) { TileSizeSuperblocks = VideoFileEncoderGpu.Av1TileSuperblocks };
+            var tiles = layouts.GetTileLayout(w, h);
+            using var map = acc.Allocate1D(Enumerable.Range(0, 13 * 9).Select(i => (byte)(i % 13 < 6 ? 1 : 0)).ToArray());   // the left 96 pixels
+            var found = new List<(int Bytes, double Region, double Elsewhere)>();
+            foreach (var segments in new Av1Segments?[] { null, new() { Quantizer = new[] { 30, -50 }, Map = map.View } })
+            {
+                using var enc = VideoFileEncoderGpu.NewAv1Encoder(acc);
+                enc.Segments = segments;
+                int bytes = 0;
+                double region = 0, rest = 0;
+                for (int f = 0; f < frames; f++)
+                {
+                    var (y, u, v) = Av1ReferencePicture(Av1NoisySample, w, h, f, default);
+                    bytes += (f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, q, tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles)).Length;
+                    byte[] shown = await enc.ReadReconAsync();
+                    for (int i = 0; i < w * h; i++)
+                    {
+                        double d = shown[i] - y[i];
+                        if (i % w < 96) region += d * d / (96 * h * frames); else rest += d * d / ((w - 96) * h * frames);
+                    }
+                }
+                found.Add((bytes, region, rest));
+            }
+            Console.WriteLine($"[report] {acc.AcceleratorType}: without and with a finer left part: {string.Join("; ", found.Select(x => $"{x.Bytes} B, mean squared error there {x.Region:F2}, elsewhere {x.Elsewhere:F2}"))}");
+            True(found[1].Region < 0.7 * found[0].Region, "the region is not better");
+            True(found[1].Elsewhere > found[0].Elsewhere, "the rest has not paid for it");
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
     }
 
     /// <summary>A finer chroma quantizer gives better chroma for more bytes, a coarser one the contrary, and luma stays as it is.</summary>
@@ -138,8 +222,11 @@ public abstract partial class CodecsTestBase
                 Console.WriteLine($"[report] {acc.AcceleratorType}: {name}: {file.Length} B");
                 return pictures;
             }
-            VideoFileEncodeOptions With(Av1FilterOptions? filter = null, Av1QuantizerDeltas quantizer = default, Av1QuantizerMatrices? matrices = null)
-                => new() { Codec = VideoCodec.Av1, Container = VideoContainer.WebM, QIndex = 120, FrameChannels = 3, Av1Filter = filter, Av1QuantizerDeltas = quantizer, Av1QuantizerMatrices = matrices };
+            // one map for the clip, and one for each picture
+            const int positions = 9 * 6;
+            using var maps = acc.Allocate1D(Enumerable.Range(0, positions * frames).Select(i => (byte)(i % 9 < 3 + i / positions ? 2 : 0)).ToArray());
+            VideoFileEncodeOptions With(Av1FilterOptions? filter = null, Av1QuantizerDeltas quantizer = default, Av1QuantizerMatrices? matrices = null, Av1Segments? segments = null)
+                => new() { Codec = VideoCodec.Av1, Container = VideoContainer.WebM, QIndex = 120, FrameChannels = 3, Av1Filter = filter, Av1QuantizerDeltas = quantizer, Av1QuantizerMatrices = matrices, Av1Segments = segments };
             var plain = await PicturesAsync("default", With());
             foreach (var (name, options) in new[]
             {
@@ -148,6 +235,10 @@ public abstract partial class CodecsTestBase
                 ("V apart from U", With(quantizer: new(0, -20, -20, 30, 30))),
                 ("quantizer matrices", With(matrices: new())),
                 ("steep quantizer matrices", With(quantizer: new(0, 0, 0, -20, -20), matrices: new(0, 1))),
+                ("a region by a map", With(segments: new() { Quantizer = new[] { 20, 0, -40 }, Map = maps.View.SubView(0, positions) })),
+                ("a region by a map for each picture", With(segments: new() { Quantizer = new[] { 20, 0, -40 }, FilterLevel = new[] { 10 }, Map = maps.View })),
+                ("adaptive quantization", With(segments: Av1Segments.AdaptiveQuantization())),
+                ("a region by a map for each picture, with hidden frames", With(segments: new() { Quantizer = new[] { 20, 0, -40 }, Map = maps.View }) with { AltRefInterval = 3, AltRefLevels = 2 }),
                 ("filter deltas", With(new() { ReferenceDeltas = new[] { 12, -10, 0, 0, -10, 0, 0, -10 }, ModeDeltas = new[] { -12, 12 } })),
             })
                 if (plain.Zip(await PicturesAsync(name, options)).All(p => p.First.AsSpan().SequenceEqual(p.Second))) failures.Add($"{name}: the option changes nothing");
@@ -156,6 +247,8 @@ public abstract partial class CodecsTestBase
                 if (await CaughtAsync<ArgumentException>(() => encoder.EncodeAsync(clip, w, h, 24, 1, null, With(wrong))) == null) failures.Add("a wrong filter option is not refused");
             if (await CaughtAsync<ArgumentException>(() => encoder.EncodeAsync(clip, w, h, 24, 1, null, With(matrices: new(9, 5)))) == null) failures.Add("wrong matrix levels are not refused");
             if (await CaughtAsync<ArgumentException>(() => encoder.EncodeAsync(clip, w, h, 24, 1, null, With(quantizer: new(UAc: 64)))) == null) failures.Add("a wrong quantizer delta is not refused");
+            foreach (var wrong in new Av1Segments[] { new() { Quantizer = new int[9] }, new() { Quantizer = new[] { 256 } }, new() { FilterLevel = new[] { -64 } }, new() { Map = maps.View.SubView(0, 50) } })
+                if (await CaughtAsync<ArgumentException>(() => encoder.EncodeAsync(clip, w, h, 24, 1, null, With(segments: wrong))) == null) failures.Add("wrong segments are not refused");
             NoFailures(failures);
         }
         finally { ReleaseAccelerator(ctx, acc); }

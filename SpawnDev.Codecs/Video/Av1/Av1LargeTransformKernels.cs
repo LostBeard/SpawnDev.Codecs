@@ -60,7 +60,7 @@ internal static class Av1LargeTransformKernels
 
     /// <summary>Ints of a block's record: its <see cref="Candidate"/> / <see cref="Chosen"/> state, then the entropy context of each plane (0: no coefficient), then
     /// the prices (<see cref="PriceKernel"/>). Four records a 64x64 unit; a 64x64 block has the first.</summary>
-    public const int BlockInts = 4 + PricedPlanes + 3 + 2 + 2 + 4;
+    public const int BlockInts = 4 + PricedPlanes + 3 + 2 + 2 + 4 + 1;
 
     /// <summary>
     /// Planes with a price in a block's record: the block's three, then those of its quarters (a quarter's first with what else the quarter costs); after them
@@ -68,7 +68,7 @@ internal static class Av1LargeTransformKernels
     /// the block's coefficients take off, and the quarters', and what the quarters cost besides their coefficients (<see cref="Choice"/>).
     /// </summary>
     public const int PricedPlanes = 5 * 3;
-    private const int WithoutAt = 4 + PricedPlanes, CodedAt = WithoutAt + 3, SkippedAt = CodedAt + 1, GainAt = SkippedAt + 1, SidesAt = GainAt + 2;
+    private const int WithoutAt = 4 + PricedPlanes, CodedAt = WithoutAt + 3, SkippedAt = CodedAt + 1, GainAt = SkippedAt + 1, SidesAt = GainAt + 2, SegmentAt = SidesAt + 4;
 
     /// <summary>Ints of the prices' buffer: the CDFs (Av1ContextLayout), then what a symbol of probability i / 512 costs, 512 a bit.</summary>
     public const int PricesLength = Av1ContextLayout.Size + 513;
@@ -152,26 +152,30 @@ internal static class Av1LargeTransformKernels
 
     /// <summary>Candidates: thread = block.</summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
-    public static void CandidatesKernel(Index1D i, ArrayView<int> mi, ArrayView<int> blocks, Av1LargeTransformArgs a)
+    public static void CandidatesKernel(Index1D i, ArrayView<int> mi, ArrayView<int> constants, ArrayView<int> blocks, Av1LargeTransformArgs a)
     {
         var p = a.P;
         int block = BlockOf(i, a, out int miRow, out int miCol), size4 = 2 << a.Log2, half = size4 >> 1;
-        int state = 0;
+        int state = 0, segment = 0;
         if ((miRow + size4 <= p.FrameMiRows) & (miCol + size4 <= p.FrameMiCols))
         {
             int first = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride, vector = mi[first + Av1Mi.Mv0], filter = mi[first + Av1Mi.InterpFilter], reference = mi[first + Av1Mi.RefFrame], second = mi[first + Av1Mi.RefFrame1], vector1 = mi[first + Av1Mi.Mv1];
             bool same = !Av1WarpKernels.Beside(mi, p, miRow, miCol, size4), coded = false;
+            segment = mi[first + Av1Mi.Segment];
             for (int k = 0; k < 4; k++)
             {
                 int m = ((miRow + (k >> 1) * half) * p.FrameMiCols + miCol + (k & 1) * half) * Av1Mi.Stride;
-                same &= mi[m + Av1Mi.BSize] - 1 == Av1InterEncodeKernels.SquareBlock(a.Log2 - 1) & reference > 0 & mi[m + Av1Mi.RefFrame] == reference
+                same &= (p.SegmentsApart != 1 | mi[m + Av1Mi.Segment] == segment) & mi[m + Av1Mi.BSize] - 1 == Av1InterEncodeKernels.SquareBlock(a.Log2 - 1) & reference > 0 & mi[m + Av1Mi.RefFrame] == reference
                     & mi[m + Av1Mi.RefFrame1] == second & mi[m + Av1Mi.Mv1] == vector1 & mi[m + Av1Mi.CompIdx] == mi[first + Av1Mi.CompIdx] & mi[m + Av1Mi.CompIdx] != Av1MaskKernels.Masked
                     & mi[m + Av1Mi.Mv0] == vector & mi[m + Av1Mi.InterpFilter] == filter & mi[m + Av1Mi.MotionMode] == 0;
                 coded |= mi[m + Av1Mi.Skip] == 0;
             }
             if (same & coded) state = Candidate;
+            // the area's own segment
+            if (p.SegmentMapAt != 0) segment = (constants[p.SegmentMapAt + (miRow >> 2) * Av1InterEncodeKernels.Cols16(p) + (miCol >> 2)] >> (3 * (a.Log2 - 1))) & 7;
         }
         blocks[block * BlockInts] = state;
+        blocks[block * BlockInts + SegmentAt] = segment;
     }
 
     /// <summary>Residual: thread = sample; past the picture the difference at its last row and column goes on (Av1InterEncodeKernels.Residual).</summary>
@@ -239,6 +243,7 @@ internal static class Av1LargeTransformKernels
     {
         int block = Locate(i, a, out int plane, out int w, out int h, out int start, out int col, out int row);
         if (blocks[block * BlockInts] == 0) return;
+        a = Av1SegmentKernels.OfSegment(a, tab, blocks[block * BlockInts + SegmentAt]);
         int dc = plane == 0 ? a.QDc : plane == 1 ? a.P.UDc : a.P.VDc, ac = plane == 0 ? a.QAc : plane == 1 ? a.P.UAc : a.P.VAc;
         int c = work[i], q = i == start ? dc : ac, scale = Scale(w * h), high = h < 32 ? h : 32;   // (of 64 points the lower 32 frequencies are coded, with the matrix of 32)
         int matrixAt = (col < 32) & (row < 32) ? Av1InterEncodeKernels.MatrixOf(a.P, tab, plane, w, h, 0) : -1, step = Av1InterEncodeKernels.StepOf(tab, matrixAt, col * high + row, q);
@@ -371,12 +376,13 @@ internal static class Av1LargeTransformKernels
     /// cost a block of few coefficients a good part of what its transform promises.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
-    public static void ChooseKernel(Index1D i, ArrayView<int> src, ArrayView<int> prediction, ArrayView<int> frame, ArrayView<int> coefs, ArrayView<int> blocks,
+    public static void ChooseKernel(Index1D i, ArrayView<int> tab, ArrayView<int> src, ArrayView<int> prediction, ArrayView<int> frame, ArrayView<int> coefs, ArrayView<int> blocks,
         ArrayView<int> work, Av1LargeTransformArgs a)
     {
-        var p = a.P;
         int block = BlockOf(i, a, out int miRow, out int miCol), record = block * BlockInts;
         if (blocks[record] == 0) return;
+        a = Av1SegmentKernels.OfSegment(a, tab, blocks[record + SegmentAt]);
+        var p = a.P;
         int samples = BlockAt(p, block, a.Log2);
         long whole = 0;
         long taken = 0, off = 0;   // the quarters' and the block's, 64 a squared sample
@@ -505,6 +511,7 @@ internal static class Av1LargeTransformKernels
         mi[m + Av1Mi.TxSize] = a.Log2 + 1;
         mi[m + Av1Mi.InterTxSize] = a.Log2 + 1;
         mi[m + Av1Mi.Origin] = ((row & mask) << 16) | (col & mask);
+        mi[m + Av1Mi.Segment] = blocks[record + SegmentAt];
         mi[m + Av1Mi.Skip] = (y | u | v) == 0 ? 1 : 0;
         Av1InterEncodeKernels.SlotOf(p, row, col, a.CoefStride, out _, out int slotBase);
         coefs[Av1FrameSequentialEncodeKernel.ContextAt(p, slotBase, 0, row, col)] = y;

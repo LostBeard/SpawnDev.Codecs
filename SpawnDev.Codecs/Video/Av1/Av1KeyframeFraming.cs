@@ -322,7 +322,7 @@ internal static class Av1KeyframeFraming
             TransferCharacteristics = format.Color?.Transfer ?? 2,
             MatrixCoefficients = format.Color?.Matrix ?? 2,
             ChromaSamplePosition = 0,
-            SeparateUvDeltas = tools.HasFlag(Av1SequenceTools.SeparateChroma),
+            SeparateUvDeltas = !format.Monochrome && tools.HasFlag(Av1SequenceTools.SeparateChroma),   // a grey stream's header has no room for it, so its frames say nothing of V
             FilmGrainParamsPresent = format.FilmGrain,
         };
     }
@@ -459,7 +459,7 @@ internal static class Av1KeyframeFraming
 
     /// <summary>
     /// tile_info() through read_tx_mode(), the same for key and inter frames of this encoder (<paramref name="baseQIndex"/> 0: lossless): what the planes'
-    /// quantizers have besides (<paramref name="quantizers"/>), no segments, TX_MODE_LARGEST or TX_MODE_SELECT (<paramref name="selectTransforms"/>); the loop filter's levels, sharpness and deltas
+    /// quantizers have besides (<paramref name="quantizers"/>) and the segments (<paramref name="continued"/>: the frame goes on from its first reference), TX_MODE_LARGEST or TX_MODE_SELECT (<paramref name="selectTransforms"/>); the loop filter's levels, sharpness and deltas
     /// (<paramref name="filter"/>; no luma level: no filtering at all); CDEF's parameters when the sequence header enables it
     /// (<paramref name="cdef"/> not null): its damping and its strength sets (with one the blocks code no cdef_idx);
     /// loop restoration's when the sequence header enables that (<paramref name="restoration"/> not null). A <paramref name="monochrome"/> stream has none of it for
@@ -467,7 +467,7 @@ internal static class Av1KeyframeFraming
     /// </summary>
     private static int EmitTileInfoThroughTxMode(Av1BitWriter bw, Av1TileLayout tiles, int tileSizeBytes, int baseQIndex, Av1FilterLevels filter = default,
         Av1CdefChoice? cdef = null, Av1RestorationChoice? restoration = null, bool monochrome = false, bool chromaAsHigh = false, bool selectTransforms = false,
-        Av1PlaneQuantizers quantizers = default, bool separateChroma = false)
+        Av1PlaneQuantizers quantizers = default, bool separateChroma = false, bool continued = false)
     {
         // ---- Tile info (Av1CompleteFrameHeaderParser.ReadTileInfo) ----
         int tileFieldsAt = EmitTileInfo(bw, tiles, tileSizeBytes);
@@ -502,7 +502,27 @@ internal static class Av1KeyframeFraming
         }
 
         // ---- Segmentation ----
-        bw.WriteFlag(false); // seg.enabled
+        var segments = baseQIndex == 0 ? null : quantizers.Segments;
+        bw.WriteFlag(segments != null); // seg.enabled
+        if (segments != null)
+        {
+            // without a frame to go on from all of it is said
+            bool says = !continued || !quantizers.SegmentsHeld;
+            if (continued)
+            {
+                bw.WriteFlag(true);   // segmentation_update_map
+                bw.WriteFlag(false);  // segmentation_temporal_update
+                bw.WriteFlag(says);   // segmentation_update_data: not where the frame's first reference has the same features
+            }
+            for (int s = 0; says && s < Av1Segments.Count; s++)
+                for (int feature = 0; feature < Decoder.Av1FrameHeader.SegLvlMax; feature++)
+                {
+                    bool has = (segments.Mask[s] >> feature & 1) != 0;
+                    bw.WriteFlag(has);   // feature_enabled, then its value: the quantizer's and the filter levels' with a sign, a reference in three bits, the others have none
+                    int bits = feature == 0 ? 9 : feature < 5 ? 7 : feature == 5 ? 3 : 0;
+                    if (has && bits > 0) bw.WriteBits(segments.Data[s * Decoder.Av1FrameHeader.SegLvlMax + feature] & ((1 << bits) - 1), bits);
+                }
+        }
 
         // a lossless frame codes nothing of what follows: no delta_q, no filter (its reconstruction is the source), and its transforms are 4x4
         if (baseQIndex == 0) return tileFieldsAt;
@@ -612,7 +632,7 @@ internal static class Av1KeyframeFraming
         if (!isFixed) bw.WriteFlag(false);              // disable_frame_end_update_cdf
 
         int tileFieldsAt = EmitTileInfoThroughTxMode(bw, tiles, TileSizeBytes, baseQIndex, filter, cdef, sh.EnableRestoration ? restoration : null, sh.Monochrome, sh.SubsamplingY == 0,
-            syntax.SelectTransforms, quantizers, sh.SeparateUvDeltas);
+            syntax.SelectTransforms, quantizers, sh.SeparateUvDeltas, probabilities == Av1Probabilities.Continued);
 
         bw.WriteFlag(syntax.Pairs);                     // reference_select (frame_reference_mode)
         // skip_mode_present: allowed with order hints and two references that differ, as those of pairs always do (SkipModeFrame: LAST_FRAME, the nearest before, and the nearest ahead or,

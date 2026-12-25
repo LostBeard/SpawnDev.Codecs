@@ -67,7 +67,7 @@ public sealed record VideoFileEncodeOptions
     /// <summary>
     /// Base quantizer index (VP9 and AV1 0..255, VP8 0..127; lower is better quality, bigger file). Null: 30 for VP8 and VP9, 32 for AV1. VP9's and AV1's 0 is lossless: the decoded
     /// YUV pictures are those the RGB frames were converted to, every sample; with <see cref="Vp9ColorSpace"/> Srgb, or <see cref="Av1Colors"/> <see cref="VideoColors.Srgb"/>, those are
-    /// the RGB pictures themselves. It has no <see cref="VideoBitrate"/>. An AV1 key frame gets a finer one than the frames predicted from it, which makes the file smaller at the same quality.
+    /// the RGB pictures themselves. It has no <see cref="VideoBitrate"/>. A key frame gets a finer one than the frames predicted from it, which makes the file smaller at the same quality.
     /// </summary>
     public int? QIndex { get; init; }
     /// <summary>
@@ -172,6 +172,12 @@ public sealed record VideoFileEncodeOptions
     public Av1QuantizerDeltas Av1QuantizerDeltas { get; init; }
     /// <summary>AV1: coarser steps for the frequencies whose errors are seen less, as libaom's enable-qm: <c>new()</c> for its levels 5 to 9. Null: every frequency has the plane's step.</summary>
     public Av1QuantizerMatrices? Av1QuantizerMatrices { get; init; }
+    /// <summary>
+    /// AV1: up to eight segments of a picture's 16x16 positions, each with its own quantizer and loop filter levels: a region of interest
+    /// (<see cref="Av1.Av1Segments.Map"/>: one map for the clip or one for each frame, on the encoder's accelerator), or
+    /// <see cref="Av1.Av1Segments.AdaptiveQuantization"/>. Null: every block takes <see cref="QIndex"/>.
+    /// </summary>
+    public Av1Segments? Av1Segments { get; init; }
     /// <summary>
     /// VP8: the token partitions of a frame, 1, 2, 4 or 8: a decoder can read each with its own thread; every one past the first costs a frame
     /// about seven bytes. The pictures are the same. Null: 1, from 640x480 on 4, from 1280x720 on 8.
@@ -547,6 +553,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
             options.Av1Filter?.Check();
             options.Av1QuantizerDeltas.Check();
             options.Av1QuantizerMatrices?.Check();
+            options.Av1Segments?.Check();
+            CheckSegmentMap(options.Av1Segments?.Map, width, height, frameCount);
             Av1GrainEstimatorGpu.Check(options.Av1DenoiseLevel, nameof(VideoFileEncodeOptions.Av1DenoiseLevel), options.Av1FilmGrainIso != null || options.Av1FilmGrain != null, lossless: q == 0);
         }
         if (codec == VideoCodec.Vp8) CheckVp8Options(options, width, height, frameCount);
@@ -650,18 +658,18 @@ public sealed class VideoFileEncoderGpu : IDisposable
     internal double? KeyStepRatio;
 
     /// <summary>
-    /// How many times finer the step of a key frame is by itself: for VP8 and VP9 with a bitrate <see cref="VideoRateControl.UsualKeyFiner"/>, for VP8 without one 1. What a key frame shows
+    /// How many times finer the step of a key frame is by itself: for VP8 and VP9 with a bitrate <see cref="VideoRateControl.UsualKeyFiner"/>. What a key frame shows
     /// better, every frame predicted from it shows better too, and skips more of its blocks. AV1: half the step took 2.9 and 6.0 % off foreman's and news' bytes at the same quality (17 frames,
-    /// 2026-12-25), a third of it is 3.5 and 4.1 % worse than half (30 frames: 2.1 and 2.9 %). VP9: half the step 7.6 and 8.6 % (30 frames), with golden frames of a finer step too no more. With
-    /// few frames between the key frames there is less to win.
+    /// 2026-12-25), a third of it is 3.5 and 4.1 % worse than half (30 frames: 2.1 and 2.9 %). VP9: half the step 7.6 and 8.6 % (30 frames), with golden frames of a finer step too no more. VP8: half the step
+    /// 8.4 and 18.5 % (30 frames), with finer golden frames less. With few frames between the key frames there is less to win.
     /// </summary>
     private static double KeyFiner(VideoCodec codec, int keyInterval, bool bitrate)
-        => codec != VideoCodec.Av1 && bitrate ? VideoRateControl.UsualKeyFiner : codec == VideoCodec.Vp8 ? 1 : 1 + (FilmKeyFiner - 1) * Math.Min(1, (keyInterval - 1) / 16.0);
+        => codec != VideoCodec.Av1 && bitrate ? VideoRateControl.UsualKeyFiner : 1 + (FilmKeyFiner - 1) * Math.Min(1, (keyInterval - 1) / 16.0);
 
     /// <summary>AV1: <see cref="Av1InterFrameEncoderGpu.IntraLambdaDivisor"/> where the intra blocks' levels are trimmed by their price.</summary>
     internal const int Av1IntraLambdaDivisor = 16;
 
-    /// <summary>AV1 and VP9: how many times finer a key frame's step is than that of the 16 frames or more that follow it.</summary>
+    /// <summary>How many times finer a key frame's step is than that of the 16 frames or more that follow it.</summary>
     private const double FilmKeyFiner = 2;
 
     /// <summary>AV1: the quantizer index of the first of <paramref name="frames"/> frames, where the others have <paramref name="index"/>.</summary>
@@ -808,6 +816,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
             _av1Inter.Filter = vp8Options.Av1Filter;
             _av1Inter.QuantizerDeltas = vp8Options.Av1QuantizerDeltas;
             _av1Inter.Matrices = vp8Options.Av1QuantizerMatrices;
+            _av1Inter.Segments = vp8Options.Av1Segments;
+            _av1Inter.SegmentMapStart = 0;
             _av1Inter.FramesAhead = vp8Options.AltRefInterval == null ? 0 : vp8Options.AltRefLevels;
             _av1Inter.CompoundPrediction = vp8Options.AltRefInterval != null;
             _av1Inter.OrderHints = !(vp8Options.AltRefInterval >= Av1OrderHints.Reach);   // they cannot count farther
@@ -862,7 +872,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         // AV1: frames since the last key frame, that key frame's bytes, the longest inter frame
         int sinceKey = 0, keyBytes = 0, longestInter = 0;
         // from one frame's segment map to the next (0: one map for all, or none)
-        int mbs = Vp8Macroblocks(width, height), mapStep = !av1 && (vp8 ? vp8Options.Vp8Segments?.Map : vp8Options.Vp9Segments?.Map) is { } map && map.Length > mbs ? mbs : 0;
+        int mbs = Vp8Macroblocks(width, height), mapStep = (av1 ? vp8Options.Av1Segments?.Map : vp8 ? vp8Options.Vp8Segments?.Map : vp8Options.Vp9Segments?.Map) is { } map && map.Length > mbs ? mbs : 0;
         // with hidden frames: the picture alt-ref holds ahead of time (none: -1), inter frames since golden was refreshed
         int altInterval = vp8Options.AltRefInterval ?? 0, altAt = -1, sinceGolden = 0;
         // no hidden frame is tried up to this picture: there is a scene cut before it
@@ -901,8 +911,15 @@ public sealed class VideoFileEncoderGpu : IDisposable
             }
             else _toPlanes.Convert(source, channels, width, height, format.Chroma, format.BitDepth, format.PlaneMatrix, y.View, u.View, v.View);
             if (denoiser != null) await denoiser.CleanAsync(k, y.View, u.View, v.View, vp8Options.Av1DenoiseLevel!.Value);
+            MapOf(k);
+        }
+
+        // source picture k's segments, where each has its own
+        void MapOf(int k)
+        {
             if (mapStep == 0) return;
-            if (vp8) _vp8!.SegmentMapStart = checked(k * mapStep);
+            if (av1) _av1Inter!.SegmentMapStart = checked(k * mapStep);
+            else if (vp8) _vp8!.SegmentMapStart = checked(k * mapStep);
             else _vp9!.SegmentMapStart = checked(k * mapStep);
         }
         for (int k = 0; k < frameCount; k++)
@@ -987,6 +1004,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
                     {
                         (double strength, _av1Inter.SmoothingStrength) = (_av1Inter.SmoothingStrength, Av1KeySmoothingStrength);
                         await _av1Inter.SmoothAsync(y.View, u.View, v.View, width, height, Av1FramesAhead.AtRatio(steps, InterQuantizer(), 1 / keyFiner), av1Tiles, Enumerable.Range(k + 1, last - k - 1).ToList(), LoadAsync);
+                        MapOf(k);
                         _av1Inter.SmoothingStrength = strength;
                     }
                     // its reconstruction becomes the next inter frame's reference
@@ -1077,6 +1095,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 {
                     var around = Enumerable.Range(1, Av1SmoothingReach).SelectMany(d => new[] { next - d, next + d }).Where(n => n >= 0 && n < frameCount).ToList();
                     await _av1Inter!.SmoothAsync(y.View, u.View, v.View, width, height, at, av1Tiles, around, LoadAsync);
+                    MapOf(next);
                 }
                 Task<int> HiddenFrameAsync(int index) => _av1Inter!.EncodeFrameAsync(y.View, u.View, v.View, width, height, index, av1Tiles, output.View, maxIntraPercent: planned == null ? 50 : 100);
                 _av1Inter!.CodeAhead = next - k;

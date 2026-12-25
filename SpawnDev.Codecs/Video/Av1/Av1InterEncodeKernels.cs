@@ -187,7 +187,7 @@ internal static class Av1InterEncodeKernels
     public static int[] BuildConstants(Av1FrameSeqEncodeParams p)
     {
         var tables = Av1TableData.Data;
-        var c = new int[TabAt + tables.Length];
+        var c = new int[TabAt + tables.Length + Av1SegmentKernels.Length];   // the segments' steps behind the tables
         c[MetaAt + Av1FrameMeta.MiCols] = p.FrameMiCols;
         c[MetaAt + Av1FrameMeta.MiRows] = p.FrameMiRows;
         c[MetaAt + Av1FrameMeta.MiStride] = p.FrameMiCols;
@@ -1110,6 +1110,7 @@ internal static class Av1InterEncodeKernels
         int cols = Cols16(p), pos = args.Start + i;
         int miRow = pos / cols * 4, miCol = (pos - pos / cols * cols) * 4;
         if (!((miRow < p.FrameMiRows) & (miCol < p.FrameMiCols))) return;
+        if (typed) args = Av1SegmentKernels.OfSegment(args, tab, mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.Segment], false);
         SlotOf(p, miRow, miCol, args.CoefStride, out var tile, out int slotBase);
         var ints = xfInt.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfIntLength, Av1FrameSequentialEncodeKernel.XfIntLength);
         var shorts = xfShort.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfShortLength, Av1FrameSequentialEncodeKernel.XfShortLength);
@@ -1170,6 +1171,8 @@ internal static class Av1InterEncodeKernels
         int row16 = IntraWaveFirstRow(args.Diagonal, Cols16(p)) + i;
         int miRow = row16 * 4, miCol = (args.Diagonal - 2 * row16) * 4;
         if (!((miRow < p.FrameMiRows) & (miCol < p.FrameMiCols))) return;
+        args = Av1SegmentKernels.OfSegment(args, tab, mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.Segment], true);
+        p = args.P;
         SlotOf(p, miRow, miCol, args.CoefStride, out var tile, out int slotBase);
         var ints = xfInt.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfIntLength, Av1FrameSequentialEncodeKernel.XfIntLength);
         var shorts = xfShort.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfShortLength, Av1FrameSequentialEncodeKernel.XfShortLength);
@@ -1981,7 +1984,7 @@ internal static class Av1InterEncodeKernels
         for (int k = 0; k < 4; k++)
         {
             int m = ((miRow + (k >> 1) * half) * p.FrameMiCols + miCol + (k & 1) * half) * Av1Mi.Stride;
-            same &= mi[m + Av1Mi.BSize] - 1 == SquareBlock(log2 - 1) & mi[m + Av1Mi.RefFrame] > 0 & mi[m + Av1Mi.Skip] != 0 & mi[m + Av1Mi.Mv0] == mi[first + Av1Mi.Mv0]
+            same &= (p.SegmentsApart == 0 | mi[m + Av1Mi.Segment] == mi[first + Av1Mi.Segment]) & mi[m + Av1Mi.BSize] - 1 == SquareBlock(log2 - 1) & mi[m + Av1Mi.RefFrame] > 0 & mi[m + Av1Mi.Skip] != 0 & mi[m + Av1Mi.Mv0] == mi[first + Av1Mi.Mv0]
                 & mi[m + Av1Mi.RefFrame] == mi[first + Av1Mi.RefFrame] & mi[m + Av1Mi.RefFrame1] == mi[first + Av1Mi.RefFrame1] & mi[m + Av1Mi.Mv1] == mi[first + Av1Mi.Mv1]
                 & mi[m + Av1Mi.InterpFilter] == mi[first + Av1Mi.InterpFilter] & mi[m + Av1Mi.MotionMode] == 0 & mi[m + Av1Mi.CompIdx] == mi[first + Av1Mi.CompIdx] & mi[m + Av1Mi.CompIdx] != Av1MaskKernels.Masked;
         }
@@ -2438,6 +2441,14 @@ internal static class Av1InterEncodeKernels
         }
     }
 
+    /// <summary>segment_id: by how far the block's segment is from the one its neighbours let expect.</summary>
+    private static void SegmentOf(ArrayView<int> sym, long slotBase, ref int n, ArrayView<int> constants, ArrayView<int> mi, Av1FrameSeqEncodeParams p, int own, bool up, bool left)
+    {
+        int predicted = Av1SegmentKernels.Predicted(mi, p, own, up, left, out int context);
+        Symbol(sym, slotBase, ref n, Av1ContextLayout.SegSpatialPredSegCdf + context * 9,
+            Av1SegmentKernels.Coded(mi[own + Av1Mi.Segment], predicted, constants[MetaAt + Av1FrameMeta.LastActiveSegId] + 1), 8);
+    }
+
     /// <summary>
     /// inter_frame_mode_info. An intra block: skip, is_inter, y_mode and uv_mode with their angles or CFL's alphas, its palettes and the filter intra mode where they are enabled. A
     /// block on LAST_FRAME, GOLDEN_FRAME or ALTREF_FRAME, or on the first and one of the others: skip, is_inter, where a frame has both comp_inter, single_ref_p1 / p3 / p4 or p5 or comp_ref_type and uni_comp_ref / p1 / p2, new_mv, then drl_mode and the vector
@@ -2454,6 +2465,8 @@ internal static class Av1InterEncodeKernels
         int l = left ? (miRow * p.FrameMiCols + miCol - 1) * Av1Mi.Stride : -1;
 
         int own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
+        bool segments = constants[MetaAt + Av1FrameMeta.SegEnabled] != 0, first = constants[MetaAt + Av1FrameMeta.SegIdPreSkip] != 0;
+        if (segments & first) SegmentOf(sym, slotBase, ref n, constants, mi, p, own, up, left);
         if (constants[MetaAt + Av1FrameMeta.SkipModeFlag] != 0 & keyFrame == 0 & bsize != Block4x4)
         {
             // skip_mode: both references, both nearest vectors, the regular filter and no coefficients, all in this one flag
@@ -2462,6 +2475,7 @@ internal static class Av1InterEncodeKernels
         }
         int skipCtx = (a >= 0 ? mi[a + Av1Mi.Skip] : 0) + (l >= 0 ? mi[l + Av1Mi.Skip] : 0);
         Bool(sym, slotBase, ref n, Av1ContextLayout.SkipTxfmCdfs + skipCtx * 3, mi[own + Av1Mi.Skip]);
+        if (segments & !first & mi[own + Av1Mi.Skip] == 0) SegmentOf(sym, slotBase, ref n, constants, mi, p, own, up, left);   // of a skipped block a decoder takes the one it predicts
         int cdefBits = constants[MetaAt + Av1FrameMeta.CdefBits], cdefCode = mi[own + Av1Mi.CdefCode];
         if (cdefBits != 0 & cdefCode != 0)
         {

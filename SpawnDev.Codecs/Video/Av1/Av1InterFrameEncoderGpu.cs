@@ -19,6 +19,8 @@ namespace SpawnDev.Codecs.Video.Av1;
 internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
 {
     private readonly Accelerator _acc;
+    /// <summary>The accelerator it was made for.</summary>
+    internal Accelerator Device => _acc;
     private Av1ObuAssembleKernel _obu = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _modeInfo = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int> _downsample = null!;
@@ -59,6 +61,27 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<byte>, Av1ResidualArgs>? _chooseVectors;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>? _applyVectors;
     private Action<Index1D, ArrayView<int>, ArrayView<int>>? _countSkipModes;
+    // segments
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, int, int>? _placeSegments;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>? _segmentActivity, _segmentCells;
+    private Action<Index1D, ArrayView<int>, int>? _meanActivity;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, int, int, int>? _segmentsByActivity;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, int>? _countSegments;
+    private Action<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams>? _settleSegments;
+    private MemoryBuffer1D<int, Stride1D.Dense>? _activity, _segmentCounts;
+    private int _segmentMapAt;   // in _constants
+    private int[] _segmentSteps = System.Array.Empty<int>();   // what the tables' copies have
+    /// <summary>Where the prices are in <c>_intraTables</c>: behind the tables and the segments' steps.</summary>
+    private const int IntraPricesAt = Av1SegmentKernels.StepsAt + Av1SegmentKernels.Length;
+
+    /// <summary>The segments of the last frame, or of the one that is being coded; null: it has none.</summary>
+    internal Av1FrameSegments? LastSegments { get; private set; }
+
+    /// <summary>Segments of the picture with quantizers and loop filter levels of their own. Null: none. May change between frames.</summary>
+    internal Av1Segments? Segments;
+
+    /// <summary>Where the next frame's part of <see cref="Av1Segments.Map"/> starts.</summary>
+    internal int SegmentMapStart;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _filterErrors = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int> _chooseFilter = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _applyFilter = null!;
@@ -359,7 +382,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     internal Av1QuantizerMatrices? Matrices;
 
     /// <summary>The inter blocks' residual comes from the pass that knows transform types, which alone knows matrices.</summary>
-    private bool TypedResiduals => TransformTypes | Matrices != null;
+    private bool TypedResiduals => TransformTypes | Matrices != null | Segments != null;
 
     /// <summary>The loop filter gets levels of its own for each direction of edges, for U and for V: how many times it looks closer (<see cref="Av1LoopFilterGpu.Rounds"/>).</summary>
     internal int FilterLevelRounds;
@@ -488,10 +511,10 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private References? _undo;
     private int _symbolizeGroup, _symbolizeLosslessGroup, _symbolizeRectanglesGroup, _symbolizeSplitGroup, _rangeCodeGroup;
     // LargeTransforms (Av1LargeTransformKernels)
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs> _candidates = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs> _candidates = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs> _largeResidual = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs, int> _transform = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs> _choose = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs> _choose = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1LargeTransformArgs, int> _price = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs> _place = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs> _candidateLevels = null!;
@@ -552,16 +575,19 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>
     /// Which slot is which reference: the last frame's, the older one's (the last frame's where there is none), those of the frames ahead, the nearest first; how many frames the older one
     /// is behind the last; where the last frame's probabilities are kept (-1: nowhere); whether the temporal unit has no shown frame yet; when each slot's frame is shown, counted from the
-    /// key frame, and the next one; the film grain each slot's frame has; when the references of each slot's frame were shown, by name (null: a key frame).
+    /// key frame, and the next one; the film grain each slot's frame has; when the references of each slot's frame were shown, by name (null: a key frame);
+    /// the segments' features of each slot's frame.
     /// </summary>
-    private readonly record struct References(int Last, int Older, int[] Ahead, int SinceOlder, int Context, bool Open, int[] Hints, int Next, Av1FilmGrainParams?[] Grains, int[]?[] Before)
+    private readonly record struct References(int Last, int Older, int[] Ahead, int SinceOlder, int Context, bool Open, int[] Hints, int Next, Av1FilmGrainParams?[] Grains, int[]?[] Before,
+        Av1FrameSegments?[] Segments)
     {
         /// <summary>One frame is every reference.</summary>
-        public static References One(int context, Av1FilmGrainParams? grain = null) => new(0, 0, System.Array.Empty<int>(), 0, context, false, new int[8], 1, Enumerable.Repeat(grain, 8).ToArray(), new int[]?[8]);
+        public static References One(int context, Av1FilmGrainParams? grain = null, Av1FrameSegments? segments = null)
+            => new(0, 0, System.Array.Empty<int>(), 0, context, false, new int[8], 1, Enumerable.Repeat(grain, 8).ToArray(), new int[]?[8], Enumerable.Repeat(segments, 8).ToArray());
         /// <summary>The slot of a reference by its name (1: LAST_FRAME to 7: ALTREF_FRAME), as the frames' headers have it.</summary>
         public int Named(int name) => name == Av1InterEncodeKernels.OlderFrame ? Older : name == Av1InterEncodeKernels.AheadFrame & Ahead.Length > 0 ? Ahead[0] : Last;
-        /// <summary>The inter frame in <paramref name="slot"/>, which these were the references of, is shown at <paramref name="hint"/> with <paramref name="grain"/>.</summary>
-        public References WithFrame(int slot, int hint, Av1FilmGrainParams? grain)
+        /// <summary>The inter frame in <paramref name="slot"/>, which these were the references of, is shown at <paramref name="hint"/> with <paramref name="grain"/> and <paramref name="segments"/>.</summary>
+        public References WithFrame(int slot, int hint, Av1FilmGrainParams? grain, Av1FrameSegments? segments)
         {
             var before = (int[]?[])Before.Clone();
             before[slot] = new int[8];
@@ -570,7 +596,9 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             hints[slot] = hint;
             var grains = (Av1FilmGrainParams?[])Grains.Clone();
             grains[slot] = grain;
-            return this with { Hints = hints, Grains = grains, Before = before };
+            var features = (Av1FrameSegments?[])Segments.Clone();
+            features[slot] = segments;
+            return this with { Hints = hints, Grains = grains, Before = before, Segments = features };
         }
     }
     private References _references = References.One(-1);
@@ -641,8 +669,10 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _vectorCount = accelerator.Allocate1D<int>(1);
         _shapeCount = accelerator.Allocate1D<int>(Av1BlockShapeKernels.Shapes);
         _splitCount = accelerator.Allocate1D<int>(Av1TransformSplitKernels.Counts);
-        _tables = accelerator.Allocate1D(Av1TableData.Data);
-        var intraTables = new int[Av1TableData.Data.Length + Av1LargeTransformKernels.PricesLength];
+        var tables = new int[Av1TableData.Data.Length + Av1SegmentKernels.Length];   // the segments' steps behind them
+        Av1TableData.Data.CopyTo(tables, 0);
+        _tables = accelerator.Allocate1D(tables);
+        var intraTables = new int[IntraPricesAt + Av1LargeTransformKernels.PricesLength];
         Av1TableData.Data.CopyTo(intraTables, 0);
         _intraTables = accelerator.Allocate1D(intraTables);
     }
@@ -1129,12 +1159,12 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         var a = _acc;
         _cosines ??= a.Allocate1D(Av1LargeTransformKernels.Cosines());
         return KernelLoadBatch.TogetherAsync(a,
-            async () => _candidates = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>(Av1LargeTransformKernels.CandidatesKernel),
+            async () => _candidates = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>(Av1LargeTransformKernels.CandidatesKernel),
             async () => _largeResidual = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 Av1LargeTransformArgs>(Av1LargeTransformKernels.ResidualKernel),
             async () => _transform = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs, int>(Av1LargeTransformKernels.TransformKernel),
             async () => _candidateLevels = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>(Av1LargeTransformKernels.LevelsKernel),
-            async () => _choose = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+            async () => _choose = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 Av1LargeTransformArgs>(Av1LargeTransformKernels.ChooseKernel),
             async () => _keep = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>(Av1LargeTransformKernels.KeepKernel),
             async () => _place = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>(Av1LargeTransformKernels.PlaceKernel),
@@ -1215,6 +1245,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         SetSyntax(new(HighPrecisionVectors & SubPixelMotion & baseQIndex < HighPrecisionLimit, FrameFilter ?? (InterpolationFilters ? Av1InterEncodeKernels.SwitchableFilter : 0),
             SlotsOf(known, target, hidden), pairs, TransformTypes & baseQIndex > 0,
             (OverlappedBlocks | UsesWarpedMotion) & baseQIndex > 0, SkipModes: pairs & _hints, SelectTransforms: SplitTransforms & baseQIndex > 0, Warps: UsesWarpedMotion & baseQIndex > 0, EarlierVectors: ProjectVectors(known)));
+        await PlaceSegmentsAsync(Segments);
         int choiceStep = await ChoiceStepAsync(baseQIndex), newMvCost = choiceStep * 3 / 2;   // as the VP9 encoder's cost of a coded vector
         int second = ahead ? Av1InterEncodeKernels.AheadFrame : Av1InterEncodeKernels.OlderFrame;   // LAST_FRAME's partner in a block of two references
         if (older | ahead)
@@ -1313,7 +1344,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             var pacer = new LaunchPacer(_acc);
             if (LastSyntax.AllTypes) await ChooseTypesAsync(pacer, qDc, qAc);
             if (LastSyntax.SelectTransforms) await ChooseSplitsAsync(pacer, qDc, qAc);
-            var residual = LastSyntax.SelectTransforms ? _splitResidual : LastSyntax.AllTypes | Matrices != null ? _typedResidual : _residual;
+            var residual = LastSyntax.SelectTransforms ? _splitResidual : LastSyntax.AllTypes | TypedResiduals ? _typedResidual : _residual;
             for (int at = 0; at < positions; at += wave)
             {
                 residual(new Index1D(Math.Min(wave, positions - at)), _source.View, _frame!.View, _coefs!.View,
@@ -1328,6 +1359,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             if (LastSyntax.SelectTransforms) splitCount = _splitCount.CopyToHostAsync();
         }
         await DecideModesAsync();   // before the filter, which knows the blocks' sizes
+        SettleSegments();
         if (LumaSteps != null) await KeepLumaAsync("before the filters");
         await FilterAsync();
         int warps = warpCount != null ? (await warpCount)[0] : 0, newPairs = maskCount != null ? (await maskCount)[1] : 0, overlaps = overlapCount != null ? (await overlapCount)[0] : 0;
@@ -1363,7 +1395,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         if (_slotCount == 1) (_reference, _frame) = (_frame, _reference);
         else Slot(target).CopyFrom(Frame);
         _lastSlot = target;
-        var after = known.WithFrame(target, _hint, FilmGrain);
+        var after = known.WithFrame(target, _hint, FilmGrain, LastSegments);
         if (hidden) _references = after with { Ahead = known.Ahead.Prepend(target).ToArray(), Open = true };
         else TakeLast(after with { Next = _hint + 1 }, target, AdaptProbabilities ? ContextPlace(target) : -1);
         return length;
@@ -1499,9 +1531,9 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         int modes = Av1InterEncodeKernels.Lossless | (ChromaFromLuma ? Av1InterEncodeKernels.WithCfl : 0) | (FilterIntra ? Av1InterEncodeKernels.WithFilterIntra : 0)
             | (IntraEdgeFilter ? Av1InterEncodeKernels.WithEdgeFilter : 0) | (palettes ? Av1InterEncodeKernels.WithPalette : 0) | (keyFrame ? Av1InterEncodeKernels.KeyFrame : 0)
             | (Intra4x4 ? Av1InterEncodeKernels.WithIntra4x4 : 0);
-        Av1ResidualArgs Arguments(int at) => new(_p, at, _coefStride, -1, 0, modes, 0, 0, 0, 0, pricesAt: Av1TableData.Data.Length);
+        Av1ResidualArgs Arguments(int at) => new(_p, at, _coefStride, -1, 0, modes, 0, 0, 0, 0, pricesAt: IntraPricesAt);
         var pacer = new LaunchPacer(_acc);
-        _intraTables.View.SubView(Av1TableData.Data.Length, _prices!.Length).CopyFrom(_prices.View);
+        _intraTables.View.SubView(IntraPricesAt, _prices!.Length).CopyFrom(_prices.View);
         if (palettes) await ChoosePalettesAsync(pacer, 0, 0, splitBits: 1);
         _losslessScratch ??= _acc.Allocate1D<int>((long)wave * Av1LosslessKernels.ScratchInts);
         for (int at = 0; at < positions; at += wave)
@@ -1618,7 +1650,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     {
         int cols16 = Av1InterEncodeKernels.Cols16(_p), rows16 = checked((int)_mvs!.Length) / cols16;
         bool palettes = Palette & IntraModes, prices = PricesIntra;
-        if (prices) _intraTables.View.SubView(Av1TableData.Data.Length, _prices!.Length).CopyFrom(_prices.View);
+        if (prices) _intraTables.View.SubView(IntraPricesAt, _prices!.Length).CopyFrom(_prices.View);
         if (palettes) await ChoosePalettesAsync(pacer, qDc, qAc, SmallBlocks ? IntraSplitBits : 0);   // before the waves
         bool below8 = Intra4x4 & IntraModes, halves = IntraRectangles & IntraModes & SmallBlocks;
         // the inter blocks' skip flags, which the prices of the intra blocks next to them ask for
@@ -1640,7 +1672,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                         | (palettes ? Av1InterEncodeKernels.WithPalette : 0) | (prices ? Av1InterEncodeKernels.WithPrices : 0) | (keyFrame ? Av1InterEncodeKernels.KeyFrame : 0)
                         | (below8 ? Av1InterEncodeKernels.WithIntra4x4 : 0) | (IntraTypes ? Av1InterEncodeKernels.WithTypes : 0)
                         | (BelowLeft ? Av1InterEncodeKernels.WithBelowLeft : 0) | (prices & IntraTrim ? Av1InterEncodeKernels.WithTrim : 0) | (halves ? Av1InterEncodeKernels.WithIntraHalves : 0),
-                    qDc, qAc, IntraLambda(qAc), IntraDeadZone, SmallBlocks ? IntraSplitBits : 0, Av1TableData.Data.Length, step, end));
+                    qDc, qAc, IntraLambda(qAc), IntraDeadZone, SmallBlocks ? IntraSplitBits : 0, IntraPricesAt, step, end));
             await pacer.LaunchedAsync();
         }
     }
@@ -1689,6 +1721,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _p.AllTypes = IntraTypes & TransformTypes & _p.BaseQIndex > 0 ? 1 : 0;   // a key frame's header says the reduced sets, unless its blocks choose from all
         _fill(new Index1D(checked((int)_mvs!.Length)), _mvs.View, Av1InterEncodeKernels.IntraBlock);
         LastIntraPositions = checked((int)_mvs.Length);
+        await PlaceSegmentsAsync(Segments);
         PlaceBlocks();   // every block intra (DC so far) and skipped so far
         bool lossless = _p.BaseQIndex == 0;
         if (PricesIntra | lossless) StartPrices(keyFrame: true);
@@ -1697,13 +1730,14 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         {
             await ReconstructIntraAsync(new LaunchPacer(_acc), DcStep(_p.BaseQIndex), AcStep(_p.BaseQIndex), keyFrame: true);
             FindSkipped(keyFrame: true);
+            SettleSegments();
         }
         await FilterAsync(keyFrame: true);
         int length = await EncodeSymbolsAsync(_p.Width, _p.Height, tiles, output, target: 0, keyFrame: true);
         if (_slotCount == 1) (_reference, _frame) = (_frame, _reference);
         else Slot(0).CopyFrom(Frame);
         _hasReference = true;
-        _references = References.One(AdaptProbabilities ? ContextPlace(0) : -1, FilmGrain);   // a key frame takes every slot
+        _references = References.One(AdaptProbabilities ? ContextPlace(0) : -1, FilmGrain, LastSegments);   // a key frame takes every slot
         _lastSlot = 0;
         return length;
     }
@@ -1757,10 +1791,10 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         int bOffset, bLen;
         byte[] framing = keyFrame
             ? Av1KeyframeFraming.BuildFramingBlob(_p.Width, _p.Height, _p.BaseQIndex, _tiles, _frameRate.Num, _frameRate.Den, out bOffset, out bLen,
-                LastFilterLevels, LastCdef, Tools, LastRestoration, LastProbabilities, Format, _p.AllTypes != 0, FilmGrain, new(QuantizerDeltas, Matrices))
+                LastFilterLevels, LastCdef, Tools, LastRestoration, LastProbabilities, Format, _p.AllTypes != 0, FilmGrain, new(QuantizerDeltas, Matrices, LastSegments))
             : Av1KeyframeFraming.BuildInterFramingBlob(_p.Width, _p.Height, _p.BaseQIndex, _tiles, out bOffset, out bLen,
                 LastFilterLevels, LastCdef, Tools, LastRestoration, LastProbabilities, Format, LastSyntax,
-                new(_hint, _references.Hints), FilmGrain, GrainFrom(), new(QuantizerDeltas, Matrices));
+                new(_hint, _references.Hints), FilmGrain, GrainFrom(), new(QuantizerDeltas, Matrices, LastSegments, LastSegments != null && LastSegments.Same(_references.Segments[LastSyntax.Slots.Last])));
         if (_blob == null || _blob.Length < framing.Length)
         {
             _blob?.Dispose();
@@ -2169,6 +2203,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _references = InReach(_references, _hint);
         SetSyntax(new(Slots: SlotsOf(_references, _references.Last, hidden: false)));
         PlaceReferences(_references);
+        await PlaceSegmentsAsync(null);
         PlaceBlocks();   // every block skipped
         StartPrices();
         await DecideModesAsync();
@@ -2178,14 +2213,110 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         if (Restoration) _restoration!.Clear(_constants!.View);
         KeepVectors(_references.Last);
         int length = await EncodeSymbolsAsync(width, height, tiles, _out!.View, _references.Last);
-        _references = _references.WithFrame(_references.Last, _hint, FilmGrain) with { Context = AdaptProbabilities ? ContextPlace(_references.Last) : -1, Open = false, Next = _hint + 1 };
+        _references = _references.WithFrame(_references.Last, _hint, FilmGrain, null) with { Context = AdaptProbabilities ? ContextPlace(_references.Last) : -1, Open = false, Next = _hint + 1 };
         _lastSlot = _references.Last;
         _undo = null;
         return await _out.View.SubView(0, length).CopyToHostAsync();
     }
 
     /// <summary>The mode-info grid of the vectors in <c>_mvs</c>, every block skipped so far.</summary>
-    private void PlaceBlocks() => _modeInfo(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi!.View, _mvs!.View, _mvs8!.View, _p);
+    private void PlaceBlocks()
+    {
+        var cells = new Index1D(_p.FrameMiCols * _p.FrameMiRows);
+        _modeInfo(cells, _mi!.View, _mvs!.View, _mvs8!.View, _p);
+        if (_p.SegmentMapAt != 0) _segmentCells!(cells, _constants!.View, _mi.View, _p);
+    }
+
+    /// <summary>
+    /// The frame's segments: which 16x16 position is of which, to <c>_constants</c>, and what each has, to wherever kernels look for it. None of it (null, a lossless frame, or a map whose
+    /// segments are all as the frame): the frame's header says so.
+    /// </summary>
+    private async Task PlaceSegmentsAsync(Av1Segments? segments)
+    {
+        Av1FrameSegments? now = null;
+        if (segments != null & _p.BaseQIndex > 0)
+        {
+            await LoadSegmentsAsync();
+            int positions = checked((int)_mvs!.Length), columns = Av1InterEncodeKernels.Cols16(_p);
+            if (segments!.Map is { } map)
+            {
+                if (SegmentMapStart < 0 || map.Length - SegmentMapStart < positions) throw new ArgumentException($"Av1Segments.Map is shorter than the picture's {positions} positions of 16x16.");
+                _placeSegments!(new Index1D(positions), map, _constants!.View, SegmentMapStart, _segmentMapAt);
+            }
+            else
+            {
+                if (_activity == null || _activity.Length < positions + 1)
+                {
+                    _activity?.Dispose();
+                    _activity = _acc.Allocate1D<int>(positions + 1);
+                }
+                _segmentActivity!(new Index1D(positions), _source!.View, _activity.View, _p);
+                _meanActivity!(new Index1D(1), _activity.View, positions);
+                _segmentsByActivity!(new Index1D(positions), _activity.View, _constants!.View, positions, columns, _segmentMapAt);
+            }
+            _segmentCounts!.View.MemSetToZero();
+            _countSegments!(new Index1D(positions), _constants.View, _segmentCounts.View, _segmentMapAt);
+            now = segments.Of(_p.BaseQIndex, Format.BitDepth, Format.Monochrome, await _segmentCounts.CopyToHostAsync());   // (nothing is on its way that reads what the next lines write)
+        }
+        _p.SegmentMapAt = now == null ? 0 : _segmentMapAt;
+        _p.SegmentsApart = now == null ? 0 : segments!.Map != null ? 1 : now.BeforeSkip ? 2 : 0;
+        if (now != null)
+        {
+            var of = _p;
+            var steps = new int[Av1SegmentKernels.Length];
+            for (int s = 0; s < Av1Segments.Count; s++)
+            {
+                int index = now.QuantizerIndex(s, _p.BaseQIndex), ac = AcStep(index);
+                ChromaSteps(ref of, index);
+                new[] { DcStep(index), ac, of.UDc, of.UAc, of.VDc, of.VAc, of.UWorth, of.VWorth, DropLambda(ac), IntraLambda(ac) }.CopyTo(steps, s * Av1SegmentKernels.StepInts);
+            }
+            if (!steps.AsSpan().SequenceEqual(_segmentSteps))
+            {
+                foreach (var (buffer, tables) in new[] { (_tables, 0), (_intraTables, 0), (_constants!, Av1InterEncodeKernels.TabAt) })
+                    buffer.View.SubView(tables + Av1SegmentKernels.StepsAt, steps.Length).CopyFromCPU(steps);
+                _segmentSteps = steps;
+            }
+            if (!now.Same(LastSegments))
+            {
+                var meta = new int[Av1FrameMeta.SegFeatureData + now.Data.Length - Av1FrameMeta.SegEnabled];
+                meta[0] = 1;
+                meta[Av1FrameMeta.SegUpdateMap - Av1FrameMeta.SegEnabled] = 1;
+                meta[Av1FrameMeta.SegIdPreSkip - Av1FrameMeta.SegEnabled] = now.BeforeSkip ? 1 : 0;
+                meta[Av1FrameMeta.LastActiveSegId - Av1FrameMeta.SegEnabled] = now.Last;
+                now.Mask.CopyTo(meta, Av1FrameMeta.SegFeatureMask - Av1FrameMeta.SegEnabled);
+                now.Data.CopyTo(meta, Av1FrameMeta.SegFeatureData - Av1FrameMeta.SegEnabled);
+                _constants!.View.SubView(Av1InterEncodeKernels.MetaAt + Av1FrameMeta.SegEnabled, meta.Length).CopyFromCPU(meta);
+                _meta!.View.SubView(Av1FrameMeta.SegEnabled, meta.Length).CopyFromCPU(meta);
+            }
+        }
+        else if (LastSegments != null)
+        {
+            _fill(new Index1D(1), _constants!.View.SubView(Av1InterEncodeKernels.MetaAt + Av1FrameMeta.SegEnabled, 1), 0);
+            _fill(new Index1D(1), _meta!.View.SubView(Av1FrameMeta.SegEnabled, 1), 0);
+        }
+        LastSegments = now;
+    }
+
+    /// <summary>The skipped blocks' segments, where they do not say them: those a decoder predicts. Once all blocks have their sizes and skip flags, before the loop filter.</summary>
+    private void SettleSegments()
+    {
+        if (LastSegments is { BeforeSkip: false }) _settleSegments!(new Index1D(_tiles.TileCount), _mi!.View, _p);
+    }
+
+    private async Task LoadSegmentsAsync()
+    {
+        if (_settleSegments != null) return;
+        _segmentCounts ??= _acc.Allocate1D<int>(Av1Segments.Count);
+        var a = _acc;
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _placeSegments = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, int, int>(Vp9.Vp9SegmentKernels.PlaceKernel),
+            async () => _segmentActivity = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1SegmentKernels.ActivityKernel),
+            async () => _meanActivity = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int>(Vp8.Vp8InterEncodeKernels.MeanActivityKernel),
+            async () => _segmentsByActivity = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int, int>(Vp9.Vp9SegmentKernels.ByActivityKernel),
+            async () => _countSegments = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(Av1SegmentKernels.CountKernel),
+            async () => _segmentCells = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1SegmentKernels.CellsKernel),
+            async () => _settleSegments = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1SegmentKernels.SettleKernel));
+    }
 
     /// <summary>Four blocks of one vector without coefficients become one of 8 &lt;&lt; <paramref name="log2"/> pixels.</summary>
     private void Merge(int log2)
@@ -2211,7 +2342,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                 P = _p, Log2 = log2, CoefStride = _coefStride, LevelsAt = _levelsAt, Half = half, QDc = qDc, QAc = qAc, DeadZone = InterDeadZone,
                 Lambda = DropLambda(qAc),
             };
-            _candidates(new Index1D(blocks), _mi!.View, _largeBlocks!.View, a);
+            _candidates(new Index1D(blocks), _mi!.View, _constants!.View, _largeBlocks!.View, a);
             _largeResidual(samples, _source!.View, _prediction!.View, _largeBlocks.View, _largeWork!.View, a);
             for (int pass = 0; pass < 2; pass++)
             {
@@ -2229,7 +2360,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             _records(new Index1D(records), _largeBlocks.View, _largeRecords!.View, a);
             _inverse(new Index1D(Math.Min(records, Av1ReconKernels.ItxThreads)), _largeRecords.View, _largeWork.View, _tables.View, _inverseScratch!.View, records, _p.BitDepth);
             await pacer.LaunchedAsync();
-            _choose(new Index1D(blocks), _source.View, _prediction.View, _frame!.View, _coefs.View, _largeBlocks.View, _largeWork.View, a);
+            _choose(new Index1D(blocks), _tables.View, _source.View, _prediction.View, _frame!.View, _coefs.View, _largeBlocks.View, _largeWork.View, a);
             await pacer.LaunchedAsync();
             if (LargeChoices != null)
             {
@@ -2570,6 +2701,10 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.OrderHintBits] = Av1OrderHints.Bits;
         }
         if (Restoration) constants = Av1RestorationEncodeKernels.AddUnits(constants, _p, Av1RestorationEncodeKernels.UnitSize(_p, RestorationUnitSize));
+        _segmentMapAt = constants.Length;   // the segments of the 16x16 positions
+        System.Array.Resize(ref constants, constants.Length + Av1InterEncodeKernels.Cols16(_p) * ((_p.FrameMiRows + 3) >> 2));
+        LastSegments = null;
+        _segmentSteps = System.Array.Empty<int>();
         _fieldAt = constants.Length;   // the motion field, then the numbers of its projections
         _passesAt = _fieldAt + Av1MotionField.FieldInts(_p.FrameMiRows, _p.FrameMiCols);
         _passes = System.Array.Empty<int>();
@@ -2670,15 +2805,21 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>The steps of U and V at the frame's quantizer index, and what a bit is worth there: the squared error it may cost goes with the square of the step.</summary>
     private void SetChromaSteps()
     {
-        int index = _p.BaseQIndex, bits = Format.BitDepth;
-        var d = index == 0 ? default : QuantizerDeltas;
-        _p.UDc = Av1DequantTables.DcQuantQtx(index, d.UDc, bits); _p.UAc = Av1DequantTables.AcQuantQtx(index, d.UAc, bits);
-        _p.VDc = Av1DequantTables.DcQuantQtx(index, d.VDc ?? d.UDc, bits); _p.VAc = Av1DequantTables.AcQuantQtx(index, d.VAc ?? d.UAc, bits);
-        long luma = (long)AcStep(index) * AcStep(index);
-        _p.Matrices = new Av1PlaneQuantizers(QuantizerDeltas, Matrices).LevelsAt(index) is { } m ? (15 - m.Y) | (15 - m.U) << 4 | (15 - m.V) << 8 : 0;
-        _p.UWorth = (int)Math.Max(1, (256L * _p.UAc * _p.UAc + luma / 2) / luma);
-        _p.VWorth = (int)Math.Max(1, (256L * _p.VAc * _p.VAc + luma / 2) / luma);
+        ChromaSteps(ref _p, _p.BaseQIndex);
+        _p.Matrices = new Av1PlaneQuantizers(QuantizerDeltas, Matrices).LevelsAt(_p.BaseQIndex) is { } m ? (15 - m.Y) | (15 - m.U) << 4 | (15 - m.V) << 8 : 0;
     }
+
+    private void ChromaSteps(ref Av1FrameSeqEncodeParams p, int index)
+    {
+        int bits = Format.BitDepth;
+        var d = index == 0 ? default : QuantizerDeltas;
+        p.UDc = Av1DequantTables.DcQuantQtx(index, d.UDc, bits); p.UAc = Av1DequantTables.AcQuantQtx(index, d.UAc, bits);
+        p.VDc = Av1DequantTables.DcQuantQtx(index, d.VDc ?? d.UDc, bits); p.VAc = Av1DequantTables.AcQuantQtx(index, d.VAc ?? d.UAc, bits);
+        long luma = (long)AcStep(index) * AcStep(index);
+        p.UWorth = (int)Math.Max(1, (256L * p.UAc * p.UAc + luma / 2) / luma);
+        p.VWorth = (int)Math.Max(1, (256L * p.VAc * p.VAc + luma / 2) / luma);
+    }
+
     private int AcStep(int baseQIndex) => Av1DequantTables.AcQuantQtx(baseQIndex, 0, Format.BitDepth);
 
     /// <summary>
@@ -2747,6 +2888,6 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     {
         DisposeFrameBuffers();
         _sym?.Dispose(); _levels?.Dispose();
-        _shapeCount.Dispose(); _splitCount.Dispose(); _warpCount.Dispose(); _maskCount.Dispose(); _alternativeCount.Dispose(); _hostPlanes.Dispose(); _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _blob?.Dispose(); _cosines?.Dispose(); _prices?.Dispose(); _intraTables.Dispose(); _keptContexts.Dispose(); _intraCount.Dispose(); _filterCount.Dispose(); _pairCount.Dispose(); _overlapCount.Dispose(); _skipModeCount.Dispose(); _vectorCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
+        _activity?.Dispose(); _segmentCounts?.Dispose(); _shapeCount.Dispose(); _splitCount.Dispose(); _warpCount.Dispose(); _maskCount.Dispose(); _alternativeCount.Dispose(); _hostPlanes.Dispose(); _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _blob?.Dispose(); _cosines?.Dispose(); _prices?.Dispose(); _intraTables.Dispose(); _keptContexts.Dispose(); _intraCount.Dispose(); _filterCount.Dispose(); _pairCount.Dispose(); _overlapCount.Dispose(); _skipModeCount.Dispose(); _vectorCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
     }
 }

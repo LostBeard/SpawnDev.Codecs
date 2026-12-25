@@ -70,8 +70,8 @@ public readonly record struct Av1QuantizerMatrices(int Least = 5, int Most = 9)
     }
 }
 
-/// <summary>What a frame's quantizers have besides its quantizer index.</summary>
-internal readonly record struct Av1PlaneQuantizers(Av1QuantizerDeltas Deltas, Av1QuantizerMatrices? Matrices = null)
+/// <summary>What a frame's quantizers have besides its quantizer index: offsets by plane, matrices, segments. <paramref name="SegmentsHeld"/>: the frame's first reference has the same features.</summary>
+internal readonly record struct Av1PlaneQuantizers(Av1QuantizerDeltas Deltas, Av1QuantizerMatrices? Matrices = null, Av1FrameSegments? Segments = null, bool SegmentsHeld = false)
 {
     /// <summary>The levels of the frame's matrices for Y, U and V; null: it has none.</summary>
     public (int Y, int U, int V)? LevelsAt(int qIndex)
