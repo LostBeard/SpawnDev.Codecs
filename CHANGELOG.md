@@ -65,6 +65,8 @@
   are among the tests now, against libdav1d.
 - **NEW: the AV1 loop filter's settings and quantizers for each plane** (`VideoFileEncodeOptions.Av1Filter`: sharpness, level deltas by reference and mode; `Av1QuantizerDeltas`: what luma DC, chroma DC
   and chroma AC, also U and V apart, add to `QIndex`), as VP8 and VP9 have them. A finer chroma quantizer also makes chroma's errors count for more wherever the encoder chooses.
+- **NEW: the size of AV1 tiles** (`VideoFileEncodeOptions.Av1TileSize`, `AvifEncodeOptions.TileSize`: 1 to 64 superblocks, 4 by default): larger tiles make smaller files that take longer to encode and
+  to decode. A film of 400x272 is 3.5 % smaller with one tile than with four.
 - **NEW: AV1 films with quantizer matrices** (`VideoFileEncodeOptions.Av1QuantizerMatrices`; libaom's `enable-qm`, `qm-min`, `qm-max`): coarser steps for the fine detail whose errors are seen less.
 - **NEW: AV1 films with segments** (`VideoFileEncodeOptions.Av1Segments`): up to eight kinds of 16x16 positions, by a map on the accelerator (one for the film or one for each frame) or by how busy the
   picture is (`Av1Segments.AdaptiveQuantization()`), each with a quantizer and loop filter levels of its own, as VP8 and VP9 have them; with a reference of its own (`Reference`), or standing
