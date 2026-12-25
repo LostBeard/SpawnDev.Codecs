@@ -124,6 +124,8 @@
 		<EmbeddedResource Include="TestData\Av1Conformance\*" Exclude="TestData\Av1Conformance\SOURCES.md" />
 		<!-- AV1 decoder: inter blocks with transforms of several sizes (TestData/Av1Uneven/SOURCES.md) -->
 		<EmbeddedResource Include="TestData\Av1Uneven\*" Exclude="TestData\Av1Uneven\SOURCES.md" />
+		<!-- AV1 film grain estimated from noisy films: libaom's tables and denoised pictures (TestData/Av1Grain/SOURCES.md) -->
+		<EmbeddedResource Include="TestData\Av1Grain\*" Exclude="TestData\Av1Grain\SOURCES.md" WithCulture="false" />
 		<!-- SVT-AV1 MP4 clips as ComfyUI's SaveVideo writes AV1 (svt/README.md) + aomdec's per-picture MD5s -->
 		<EmbeddedResource Include="TestData\Av1Conformance\svt\*.mp4;TestData\Av1Conformance\svt\*.md5" />
 		<EmbeddedResource Include="TestData\Vp9ComfyUI\*" />

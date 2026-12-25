@@ -52,7 +52,7 @@ public sealed class Av1FilmGrainTable
     }
 
     /// <summary>libaom's seeds: 3381 more for every picture, and 7391 instead of 0.</summary>
-    private static int Seed(int first, long picture)
+    internal static int Seed(int first, long picture)
     {
         int seed = (int)((first + 3381 * picture) & 0xFFFF);
         return seed != 0 ? seed : 7391;

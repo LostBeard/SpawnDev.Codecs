@@ -336,6 +336,8 @@ byte[] moving = await encoder.EncodeAnimationAsync(frames, width, height, frameC
   libavif writes them). Readers that do not know that show the 12 bits.
 - `FilmGrainIso` lets readers add the noise a camera at that ISO sensitivity has, for a few bytes: it hides what coding smooths out. `FilmGrain` takes an `Av1FilmGrainTable` instead, which reads
   libaom's grain table files (`Parse`) or holds parameters of one's own. Not with `Lossless`.
+- `DenoiseLevel` (1 to 50) takes the picture's own noise out before it is coded, a deviation of a fifth of the level in 8-bit samples, and has readers add film grain that looks the same: a
+  noisy photograph becomes much smaller. Not with `Lossless` or the two options above.
 - `LayerQualities`, up to three numbers such as `[20, 50]`, puts rougher pictures in front of the whole one, each coded as what it adds to the one before. All first ones come first in the
   file (alpha, then colours), so that a reader that shows them has a picture early on a slow line. The file is somewhat larger than without.
 - `Chroma` `Yuv422` halves the colours' resolution across alone. None of AVIF's own profiles has it (it is of AV1's Professional profile), so not every reader shows such a file.

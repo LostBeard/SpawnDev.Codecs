@@ -45,6 +45,9 @@
 - **NEW: film grain in AV1 films and AVIF pictures** (`VideoFileEncodeOptions.Av1FilmGrainIso` and `Av1FilmGrain`, `AvifEncodeOptions.FilmGrainIso` and `FilmGrain`): players add the noise a
   camera at that ISO sensitivity has, or that of a table (`Av1FilmGrainTable`: libaom's grain table files read and written, its photon noise model). It hides what coding smooths out for three
   bytes a picture. `Av1DecoderGpu.ApplyFilmGrain = false` gives the pictures without it.
+- **NEW: noise taken out of AV1 films and AVIF pictures and put back as film grain** (`VideoFileEncodeOptions.Av1DenoiseLevel`, `AvifEncodeOptions.DenoiseLevel`; aomenc's
+  `--denoise-noise-level`): noise takes most of a noisy film's bytes. The denoiser and the model of the noise are libaom's; the denoised pictures differ from its by at most 1, the grain
+  found is the same. A film's grain is described anew only where its noise becomes another or is known much better.
 - **FIXED: the AV1 decoder filtered some edges within inter blocks by the wrong size** (`Av1DecoderGpu`, `VideoLoaderGpu`, AVIF animations): in blocks whose transforms have more than one size,
   which slow encoder settings write now and then, the loop filter took the size of the last one for all. Such a picture came out slightly wrong, and those after it that refer to it. None
   of libaom's test vectors has such a block; two files that do are among the tests now.

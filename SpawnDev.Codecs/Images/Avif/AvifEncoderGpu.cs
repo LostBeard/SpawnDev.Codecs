@@ -171,6 +171,7 @@ public sealed class AvifEncoderGpu : IDisposable
         if (matrix == 16 && o.BitDepth == 8) throw new ArgumentException("MatrixCoefficients 16 (YCgCo-Re) needs two bits more than the colours have: a BitDepth of 10 or 12.", nameof(o));
         if (o.Lossless && matrix is not (0 or 16)) throw new ArgumentException($"Lossless needs MatrixCoefficients 0 (R, G and B themselves) or 16 (YCgCo-Re), not {matrix}.", nameof(o));
         GrainOf(o, width, height, matrix, chroma, monochrome: false);   // (throws where the options do not go together)
+        Av1GrainEstimatorGpu.Check(o.DenoiseLevel, nameof(AvifEncodeOptions.DenoiseLevel), o.FilmGrainIso != null || o.FilmGrain != null, o.Lossless || o.Quality == 100);
         if (o.LayerQualities is { Count: > 0 } layers)
         {
             if (layers.Count > 3 || layers.Any(q => q is < 0 or > 100)) throw new ArgumentOutOfRangeException(nameof(o), "LayerQualities has up to three qualities of 0..100.");
@@ -297,16 +298,19 @@ public sealed class AvifEncoderGpu : IDisposable
             ArrayView1D<byte, Stride1D.Dense> y = planes.SubView(0, pixels), u = planes.SubView(arg.UAt, chroma), v = planes.SubView(arg.VAt, chroma), a = planes.SubView(arg.AlphaAt, pixels);
             bool manyFrames = animated || rougher.Length > 0;
             var grain = GrainOf(o, width, height, format.Matrix, format.Chroma, grey);
+            using var denoiser = o.DenoiseLevel == null ? null
+                : new Av1GrainEstimatorGpu(_accelerator, cellWidth, cellHeight, grey ? ChromaSampling.Yuv420 : format.Chroma, format.BitDepth, grey, fullRange: true);
             long shownAt = 0;
             var colourCoder = Coder(ref _colour, manyFrames, new Av1StreamFormat(grey, StillPicture: !manyFrames, FullRange: true, (o.ColorPrimaries, o.TransferCharacteristics, format.Matrix),
-                format.BitDepth - 8, Chroma: grey ? ChromaSampling.Yuv420 : format.Chroma, SpatialLayers: 1 + rougher.Length, FilmGrain: grain != null));
+                format.BitDepth - 8, Chroma: grey ? ChromaSampling.Yuv420 : format.Chroma, SpatialLayers: 1 + rougher.Length, FilmGrain: grain != null || denoiser != null));
             var alphaCoder = transparent ? Coder(ref _alpha, manyFrames, new Av1StreamFormat(Monochrome: true, StillPicture: !manyFrames, FullRange: true, ExtraBits: format.BitDepth - 8,
                 SpatialLayers: 1 + rougher.Length)) : null;
             AvifStream? colourStream = null, alphaStream = null;
             for (int k = 0; k < parts; k++)
             {
                 if (again) Convert(k);
-                colourCoder.FilmGrain = grain?.At(TimeSpan.FromMilliseconds(shownAt), k);   // (each cell of a grid has a seed of its own too)
+                if (denoiser != null) await denoiser.CleanAsync(k, y, u, v, o.DenoiseLevel!.Value);
+                colourCoder.FilmGrain = denoiser != null ? denoiser.GrainOf(k) : grain?.At(TimeSpan.FromMilliseconds(shownAt), k);   // (each cell of a grid has a seed of its own too)
                 shownAt += delays?[k] ?? 0;
                 colourStream = await AddAsync(colourStream, colourCoder, y, u, v, grey, quantizer);
                 if (alphaCoder != null) alphaStream = await AddAsync(alphaStream, alphaCoder, a, a, a, true, alphaQuantizer);

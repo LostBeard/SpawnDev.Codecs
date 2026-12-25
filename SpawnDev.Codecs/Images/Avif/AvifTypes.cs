@@ -95,6 +95,13 @@ public sealed record AvifEncodeOptions
     public Av1FilmGrainTable? FilmGrain { get; init; }
 
     /// <summary>
+    /// Takes the picture's own noise out before it is coded, measures it, and has readers add film grain that looks the same. 1 to 50, as libavif's encoders have it with
+    /// <c>-a denoise-noise-level</c>: noise with a deviation of a fifth of it, in 8-bit samples, is taken out. Not with <see cref="FilmGrainIso"/>,
+    /// <see cref="FilmGrain"/> or <see cref="Lossless"/>. Null: the noise is coded with the picture.
+    /// </summary>
+    public int? DenoiseLevel { get; init; }
+
+    /// <summary>
     /// The picture as a grid of so many pictures across (1 to 256), each coded by itself and of the same size, 64x64 pixels or more: hardware decoders take pictures up to a level only. 0, here or in
     /// <see cref="GridRows"/>: as few as level 5.1 allows, which the AVIF Baseline Profile has as its limit (8192x4352 pixels each). Not for animations.
     /// </summary>

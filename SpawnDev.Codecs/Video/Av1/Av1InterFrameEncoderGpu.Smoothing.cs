@@ -87,7 +87,7 @@ internal sealed partial class Av1InterFrameEncoderGpu
     /// the frames so far stays. A lossless frame's picture is left as it is. Of a stream without colour only the luma is averaged: its chroma planes, which nothing reads, keep what was loaded last.
     /// </summary>
     internal async Task SmoothAsync(ArrayView1D<byte, Stride1D.Dense> y, ArrayView1D<byte, Stride1D.Dense> u, ArrayView1D<byte, Stride1D.Dense> v, int width, int height, int baseQIndex,
-        Av1TileLayout tiles, IReadOnlyList<int> others, Action<int> load)
+        Av1TileLayout tiles, IReadOnlyList<int> others, Func<int, Task> load)
     {
         if (baseQIndex == 0 | others.Count == 0) return;
         await StartAsync(width, height, baseQIndex, tiles);
@@ -108,7 +108,7 @@ internal sealed partial class Av1InterFrameEncoderGpu
         foreach (int other in others)
         {
             await _acc.SynchronizeAsync();   // before the planes get other samples
-            load(other);
+            await load(other);
             for (int plane = 0; plane < planes; plane++)
                 _neighbour(new Index1D((_p.ReconWidth >> Av1InterEncodeKernels.SsX(_p, plane)) * (_p.ReconHeight >> Av1InterEncodeKernels.SsY(_p, plane))), plane == 0 ? y : plane == 1 ? u : v,
                     Slot(slot), _p, plane);
@@ -136,6 +136,7 @@ internal sealed partial class Av1InterFrameEncoderGpu
             DeviceTransfer.Upload(y.View, planes.Y);
             DeviceTransfer.Upload(u.View, planes.U);
             DeviceTransfer.Upload(v.View, planes.V);
+            return Task.CompletedTask;
         });
         return (await y.CopyToHostAsync(), await u.CopyToHostAsync(), await v.CopyToHostAsync());
     }
