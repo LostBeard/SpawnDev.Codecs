@@ -47,9 +47,11 @@ public struct Av1LargeTransformArgs
     public int Lambda;
     /// <summary>1: a reference of the frame has another size.</summary>
     public int Scaled;
+    /// <summary>Where the levels of a launch's candidates start, after <see cref="LevelsAt"/>: behind those of the chosen blocks, of which the ones higher than wide have a part of their own.</summary>
+    public int Kept;
     /// <summary>
-    /// 1: the launch is over blocks half as large, two one above the other and two side by side for each square; those higher than wide have samples and levels of their own, <see cref="Half"/> ints
-    /// after the others.
+    /// 1: the launch is over blocks half as large, two one above the other and two side by side for each square; 2: over strips of a quarter of it, four and four. Those higher than wide have samples
+    /// and levels of their own, <see cref="Half"/> ints after the others.
     /// </summary>
     public int Halves;
     /// <summary>With <see cref="Halves"/>: how much less an area must cost in halves, in 1/512 bit.</summary>
@@ -78,8 +80,11 @@ internal static class Av1LargeTransformKernels
     /// the prices (<see cref="PriceKernel"/>). <see cref="RecordsAnArea"/> an area of 32x32; one of 64x64 has those of its first.</summary>
     public const int BlockInts = 4 + PricedPlanes + 3 + 2 + 2 + 4 + 1 + 1 + 3;
 
-    /// <summary>The records of an area: the square's in the first, or those of its halves (args.Halves): the upper, the lower, the left, the right one.</summary>
-    public const int RecordsAnArea = 4;
+    /// <summary>The records of an area: the square's in the first; or those of its halves or strips (args.Halves), up to four one above the other, then from the fifth on as many side by side.</summary>
+    public const int RecordsAnArea = 8;
+
+    /// <summary>In a block's place among the records: it is higher than wide.</summary>
+    private const int Tall = 4;
 
     /// <summary>
     /// Planes with a price in a block's record: the block's three, then those of its quarters (a quarter's first with what else the quarter costs); after them
@@ -121,10 +126,13 @@ internal static class Av1LargeTransformKernels
     public static int[] Cosines() => Enumerable.Range(0, 256).Select(m => (int)Math.Round(16384 * Math.Cos(m * Math.PI / 128))).ToArray();
 
     /// <summary>The blocks of a launch over blocks, and the threads of one over their samples.</summary>
-    internal static int Blocks(Av1LargeTransformArgs a) => (a.Log2 == 2 ? 4 : 1) * Units(a.P) * (a.Halves != 0 ? RecordsAnArea : 1);
+    internal static int Blocks(Av1LargeTransformArgs a) => (a.Log2 == 2 ? 4 : 1) * Units(a.P) << Parts(a);
+
+    /// <summary>log2 of the blocks that a launch has in an area: the square, two halves each way, four strips each way.</summary>
+    private static int Parts(Av1LargeTransformArgs a) => a.Halves + (a.Halves != 0 ? 1 : 0);
 
     /// <inheritdoc cref="Blocks"/>
-    internal static int Samples(Av1LargeTransformArgs a) => a.Half << a.Halves;
+    internal static int Samples(Av1LargeTransformArgs a) => a.Halves != 0 ? 2 * a.Half : a.Half;
 
     /// <summary>The planes a block's record has prices of: its own, and those of the four or two blocks that it would replace.</summary>
     internal static int Priced(Av1LargeTransformArgs a) => a.Motions != 0 ? 3 : a.Halves != 0 ? 3 * 3 : PricedPlanes;   // (with motions Av1LargeMotionKernels.SlotPriceKernel says what the others cost)
@@ -132,36 +140,42 @@ internal static class Av1LargeTransformKernels
     /// <summary>The block of a launch over blocks: its place among the records, and its position.</summary>
     internal static int BlockOf(int i, Av1LargeTransformArgs a, out int miRow, out int miCol)
     {
-        int area = a.Halves != 0 ? i >> 2 : i, block = (a.Log2 == 3 ? area * 4 : area) * RecordsAnArea + (a.Halves != 0 ? i & 3 : 0);
+        int area = i >> Parts(a), block = (a.Log2 == 3 ? area * 4 : area) * RecordsAnArea + PartOf(i - (area << Parts(a)), a);
         PositionOf(block, a, out miRow, out miCol);
         return block;
     }
 
+    /// <summary>The record, in its area's, of block <paramref name="k"/> of an area's: those one above the other, then those side by side.</summary>
+    private static int PartOf(int k, Av1LargeTransformArgs a) => (k >> a.Halves) * Tall + (k & ((1 << a.Halves) - 1));
+
     /// <summary>The position of the block that a record is of.</summary>
     internal static void PositionOf(int block, Av1LargeTransformArgs a, out int miRow, out int miCol)
     {
-        int area = block >> 2, part = block & 3, unit = area >> 2, cols = UnitCols(a.P), half = 1 << a.Log2;   // (of a square only part 0 is there)
-        miRow = unit / cols * 16 + ((area >> 1) & 1) * 8 + (part == 1 ? half : 0);
-        miCol = unit % cols * 16 + (area & 1) * 8 + (part == 3 ? half : 0);
+        int area = block / RecordsAnArea, unit = area >> 2, cols = UnitCols(a.P), from = (block & (Tall - 1)) * (2 << a.Log2 >> a.Halves);   // (of a square only the first is there)
+        bool tall = (block & Tall) != 0;
+        miRow = unit / cols * 16 + ((area >> 1) & 1) * 8 + (tall ? 0 : from);
+        miCol = unit % cols * 16 + (area & 1) * 8 + (tall ? from : 0);
     }
 
     /// <summary>The width and height of the block that a record is of.</summary>
     internal static void SidesOf(int block, Av1LargeTransformArgs a, out int width, out int height)
     {
         int size = 8 << a.Log2;
-        width = a.Halves != 0 & (block & 2) != 0 ? size >> 1 : size;
-        height = a.Halves != 0 & (block & 2) == 0 ? size >> 1 : size;
+        bool tall = (block & Tall) != 0;
+        width = tall ? size >> a.Halves : size;
+        height = tall ? size : size >> a.Halves;
     }
 
     /// <summary>The size (BLOCK_SIZE) of a block of the launch.</summary>
     internal static int SizeOf(Av1LargeTransformArgs a, int width, int height)
-        => Av1InterEncodeKernels.SquareBlock(width == height ? a.Log2 : a.Log2 - 1) + (width == height ? 0 : width > height ? 2 : 1);
+        => a.Halves == 2 ? Av1LargePartitionKernels.StripOf(a.Log2) + (width > height ? 1 : 0)
+            : Av1InterEncodeKernels.SquareBlock(a.Log2 - a.Halves) + (width == height ? 0 : width > height ? 2 : 1);
 
     /// <summary>The record of the block that a mode-info cell is in: with args.Halves of the one across, or (<paramref name="tall"/> 1) of the one higher than wide.</summary>
     internal static int RecordAt(Av1LargeTransformArgs a, int row, int col, int tall)
     {
         int block = (((row >> 4) * UnitCols(a.P) + (col >> 4)) * 4 + (a.Log2 == 3 ? 0 : ((row >> 3) & 1) * 2 + ((col >> 3) & 1))) * RecordsAnArea;
-        return a.Halves == 0 ? block : tall != 0 ? block + 2 + ((col >> a.Log2) & 1) : block + ((row >> a.Log2) & 1);
+        return block + tall * Tall + (((tall != 0 ? col : row) & ((2 << a.Log2) - 1)) >> (a.Log2 + 1 - a.Halves));
     }
 
     /// <summary>The same of the one that was chosen, if any was.</summary>
@@ -172,11 +186,14 @@ internal static class Av1LargeTransformKernels
     }
 
     /// <summary>Where the candidates' prediction starts for the block that a record is of.</summary>
-    internal static int TrialAt(int block, Av1LargeTransformArgs a) => a.Halves != 0 & (block & 2) != 0 ? a.Trial : 0;
+    internal static int TrialAt(int block, Av1LargeTransformArgs a) => (block & Tall) != 0 ? a.Trial : 0;
+
+    /// <summary>Where the mode info of the block that a record is of is among the candidates'.</summary>
+    internal static int TrialInfoAt(int block, Av1LargeTransformArgs a) => (block & Tall) != 0 ? a.P.FrameMiCols * a.P.FrameMiRows * Av1Mi.Stride : 0;
 
     /// <summary>Where the samples of the block that a record is of start: those of a launch over samples, and with them its levels among the candidates'.</summary>
     private static int StartOf(int block, Av1LargeTransformArgs a)
-        => BlockAt(a.P, block >> 2, a.Log2) + (a.Halves == 0 ? 0 : ((block >> 1) & 1) * a.Half + (block & 1) * (UnitIntsOf(a.P) >> (a.Log2 == 3 ? 1 : 3)));
+        => BlockAt(a.P, block / RecordsAnArea, a.Log2) + ((block & Tall) != 0 ? a.Half : 0) + (block & (Tall - 1)) * (UnitIntsOf(a.P) >> ((a.Log2 == 3 ? 0 : 2) + a.Halves));
 
     /// <summary>Of the blocks that one of <paramref name="width"/> pixels would replace, squares of half the area's size, where number <paramref name="k"/> lies in it.</summary>
     internal static void Quarter(int k, Av1LargeTransformArgs a, int width, out int row4, out int col4)
@@ -204,12 +221,9 @@ internal static class Av1LargeTransformKernels
         k -= unit * unitInts;
         int quarter = k / ints, block = (unit * 4 + quarter) * RecordsAnArea;
         k -= quarter * ints;
-        if (a.Halves != 0)
-        {
-            int second = k >= ints >> 1 ? 1 : 0;
-            block += high * 2 + second;
-            k -= second * (ints >> 1);
-        }
+        int one = ints >> a.Halves, part = k / one;
+        block += high * Tall + part;
+        k -= part * one;
         SidesOf(block, a, out int width, out int height);
         int luma = width * height, chroma = luma >> (Av1InterEncodeKernels.SsX(a.P, 1) + Av1InterEncodeKernels.SsY(a.P, 1));
         plane = k < luma ? 0 : k < luma + chroma ? 1 : 2;
@@ -251,9 +265,9 @@ internal static class Av1LargeTransformKernels
         {
             int first = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride, vector = mi[first + Av1Mi.Mv0], filter = mi[first + Av1Mi.InterpFilter], reference = mi[first + Av1Mi.RefFrame], second = mi[first + Av1Mi.RefFrame1], vector1 = mi[first + Av1Mi.Mv1];
             bool global = Av1GlobalMotionKernels.IsGlobal(mi, first, p), coded = false;   // (their vectors differ, and the large block's is another: nothing beside it may predict from that)
-            bool same = !Av1WarpKernels.Beside(mi, p, miRow, miCol, width >> 2, height >> 2, global ? 1 : a.Scaled) & (width >= height | p.HalfChroma == 0);   // 4:2:2 has none higher than wide
+            bool same = a.Halves < 2 & !Av1WarpKernels.Beside(mi, p, miRow, miCol, width >> 2, height >> 2, global ? 1 : a.Scaled) & (width >= height | p.HalfChroma == 0);   // 4:2:2 has none higher than wide
             segment = mi[first + Av1Mi.Segment];
-            for (int k = 0; k < (a.Halves != 0 ? 2 : 4); k++)
+            for (int k = 0; k < (a.Halves == 0 ? 4 : a.Halves == 1 ? 2 : 0); k++)
             {
                 Quarter(k, a, width, out int row4, out int col4);
                 int m = ((miRow + row4) * p.FrameMiCols + miCol + col4) * Av1Mi.Stride;
@@ -319,9 +333,10 @@ internal static class Av1LargeTransformKernels
                 high += (v >> split) * c;
                 low += (v & mask) * c;
             }
-        // six fraction bits after the columns, less those above 8; after the rows the scale of the size (Scale): 1, 1/4, 1/16 of the plain sums at 16, 32, 64
-        int shift = pass == 0 ? 8 : 10 + 2 * Scale(w * h) - extra;
-        if (pass == 0 | w == h) work[to] = (high + (low >> split) + (1 << (shift - 1))) >> shift;
+        // six fraction bits after the columns, less those above 8; after the rows the scale of the size (Scale): 1, 1/4, 1/16 of the plain sums at 16, 32, 64; of 4x16 twice them. One side four
+        // times the other: as the square of as many samples
+        int shift = pass == 0 ? 8 : 10 + 2 * Scale(w * h) - extra - (w * h == 64 ? 1 : 0);
+        if (pass == 0 | w == h | w == 4 * h | h == 4 * w) work[to] = (high + (low >> split) + (1 << (shift - 1))) >> shift;
         else
         {
             // 16x32: sqrt(2) / 4 of them, 1 + 1697 / 4096 with one more bit (at most 2^19 before: 8 times the root of 256 a 12-bit sample)
@@ -348,7 +363,7 @@ internal static class Av1LargeTransformKernels
         // the level that its own step gives: as Av1InterEncodeKernels.ThroughMatrix makes it for the smaller transforms
         int level = Av1ForwardQuantizerGpu.LevelOf(Abs(c) << scale, step, a.DeadZone);
         int value = (int)(((long)level * step) & 0xFFFFFF) >> scale, most = 1 << (7 + a.P.BitDepth);   // read_coeffs_txb's
-        coefs[a.LevelsAt + a.Half + i] = c < 0 ? -level : level;
+        coefs[a.LevelsAt + a.Kept + i] = c < 0 ? -level : level;
         work[i] = c < 0 ? (value > most ? -most : -value) : value >= most ? most - 1 : value;
     }
 
@@ -436,7 +451,7 @@ internal static class Av1LargeTransformKernels
             width = height = 8 << log2;
         }
         int g = Av1InterEncodeKernels.SlotOf(p, miRow, miCol, a.CoefStride, out var tile, out int slotBase), sbCols = Av1InterEncodeKernels.SbCols(tile);
-        int at = part < 0 ? a.LevelsAt + a.Half + StartOf(block, a) + PlaneOffset(p, width * height, plane)
+        int at = part < 0 ? a.LevelsAt + a.Kept + StartOf(block, a) + PlaneOffset(p, width * height, plane)
             : log2 == 2 ? a.LevelsAt + Block32At(p, miRow, miCol) + PlaneOffset(p, 32 * 32, plane)
             : Av1InterEncodeKernels.PlaneCoefs(p, slotBase, true, 0, plane);
         int price = 0;
@@ -498,14 +513,14 @@ internal static class Av1LargeTransformKernels
             int w = width >> Av1InterEncodeKernels.SsX(p, plane), h = height >> Av1InterEncodeKernels.SsY(p, plane), from = samples + PlaneOffset(p, width * height, plane);
             int at = Av1InterEncodeKernels.PlaneAt(p, plane, miRow, miCol, out int stride), trial = TrialAt(block, a);
             long gain = 0, quartersGain = 0;
-            int sum = 0, dc = coefs[a.LevelsAt + a.Half + from], weight = Av1InterEncodeKernels.WeightOf(p, plane);
+            int sum = 0, dc = coefs[a.LevelsAt + a.Kept + from], weight = Av1InterEncodeKernels.WeightOf(p, plane);
             for (int col = 0; col < w; col++)
             {
                 int quarters = 0, whole1 = 0;   // of a column: at most 64 * 4095^2
                 for (int row = 0; row < h; row++)
                 {
                     int k = col * h + row;
-                    sum += Abs(coefs[a.LevelsAt + a.Half + from + k]);
+                    sum += Abs(coefs[a.LevelsAt + a.Kept + from + k]);
                     int x = col, y = row, s = Source(src, p, plane, miRow, miCol, ref x, ref y), pixel = at + row * stride + col, predicted = prediction[trial + pixel];
                     int before = s - predicted, after = s - frame[pixel], own = s - Sample(predicted + work[from + k], p);
                     if (x != col | y != row) before = after = own = 0;   // past the picture nothing counts
@@ -549,18 +564,50 @@ internal static class Av1LargeTransformKernels
     /// </summary>
     public static void DivideKernel(Index1D i, ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> mi, ArrayView<int> blocks, ArrayView<int> positions, Av1LargeTransformArgs a)
     {
-        int first = BlockOf(i * RecordsAnArea, a, out int miRow, out int miCol) * BlockInts, alike = 0, quantizer = 0;
-        for (int k = 0; k < RecordsAnArea; k++)
-            if (blocks[first + k * BlockInts] != 0)
+        int first = BlockOf(i * 4, a, out int miRow, out int miCol) * BlockInts, alike = 0, quantizer = 0;
+        for (int k = 0; k < 4; k++)
+            if (blocks[first + PartOf(k, a) * BlockInts] != 0)
             {
                 alike |= 1 << k;
-                quantizer = blocks[first + k * BlockInts + SegmentAt] >> 3;
+                quantizer = blocks[first + PartOf(k, a) * BlockInts + SegmentAt] >> 3;
             }
         if (alike == 0) return;
         a = Av1QuantizerSteps.OfBlock(a, tab, quantizer);
-        int kind = Av1LargePartitionKernels.Cheapest(tab, prices, mi, a.P, miRow, miCol, a.Log2, alike, blocks[first + BetterAt], blocks[first + BlockInts + BetterAt], blocks[first + 2 * BlockInts + BetterAt],
-            blocks[first + 3 * BlockInts + BetterAt], a.Lambda, intra: false, a.Margin, a.Motions != 0 ? Av1LargeMotionKernels.Partitions(positions, a, miRow, miCol) : -1);   // (an intra block may be divided yet)
-        for (int k = 0; k < RecordsAnArea; k++) blocks[first + k * BlockInts] = ((Av1LargePartitionKernels.Halves(kind) >> k) & 1) != 0 ? Chosen : 0;
+        int kind = Av1LargePartitionKernels.Cheapest(tab, prices, mi, a.P, miRow, miCol, a.Log2, alike, blocks[first + BetterAt], blocks[first + BlockInts + BetterAt], blocks[first + Tall * BlockInts + BetterAt],
+            blocks[first + (Tall + 1) * BlockInts + BetterAt], a.Lambda, intra: false, a.Margin, a.Motions != 0 ? Av1LargeMotionKernels.Partitions(positions, a, miRow, miCol) : -1);   // (an intra block may be divided yet)
+        for (int k = 0; k < 4; k++) blocks[first + PartOf(k, a) * BlockInts] = ((Av1LargePartitionKernels.Halves(kind) >> k) & 1) != 0 ? Chosen : 0;
+    }
+
+    /// <summary>
+    /// Thread = an area whose strips <see cref="ChooseKernel"/> has weighed: four one above the other, or four side by side, where they are worth more for their bits than all that is coded in the area
+    /// now (<paramref name="positions"/>: Av1LargeMotionKernels.SlotPriceKernel's).
+    /// </summary>
+    public static void StripsKernel(Index1D i, ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> mi, ArrayView<int> blocks, ArrayView<int> positions, Av1LargeTransformArgs a)
+    {
+        int first = BlockOf(i * RecordsAnArea, a, out int miRow, out int miCol) * BlockInts, quantizer = 0, chosen = -1, there = 0;
+        for (int k = 0; k < RecordsAnArea; k++)
+            if (blocks[first + k * BlockInts] != 0)
+            {
+                there |= 1 << k;
+                quantizer = blocks[first + k * BlockInts + SegmentAt] >> 3;
+            }
+        if (there == 0) return;
+        a = Av1QuantizerSteps.OfBlock(a, tab, quantizer);
+        Av1InterEncodeKernels.SlotOf(a.P, miRow, miCol, 0, out var tile, out _);
+        int now = Av1LargeMotionKernels.AreaPrice(positions, a, miRow, miCol);
+        long best = 0;
+        for (int tall = 0; tall < 2; tall++)
+        {
+            int at = first + tall * Tall * BlockInts;
+            long better = Worth(a, now - PartitionPrice(tab, prices, mi, tile, miRow, miCol, a.Log2, tall != 0 ? Av1LargePartitionKernels.Vertical4 : Av1LargePartitionKernels.Horizontal4));
+            for (int k = 0; k < Tall; k++) better += blocks[at + k * BlockInts + BetterAt];
+            if (((there >> (tall * Tall)) & 15) == 15 & better > best)
+            {
+                best = better;
+                chosen = tall;
+            }
+        }
+        for (int k = 0; k < RecordsAnArea; k++) blocks[first + k * BlockInts] = k / Tall == chosen ? Chosen : 0;
     }
 
     /// <summary>
@@ -590,13 +637,16 @@ internal static class Av1LargeTransformKernels
     /// <inheritdoc cref="Worth(Av1LargeTransformArgs, int)"/>
     internal static long Worth(int lambda, int price) => ((long)lambda * price) >> 9;
 
-    /// <summary>The chosen blocks' levels to where the symbol coder reads them: thread = coefficient.</summary>
+    /// <summary>
+    /// The chosen blocks' levels to where the symbol coder reads them: thread = coefficient. Those higher than wide do not lie over the others': of an area that has one, two squares may still be there
+    /// with levels of their own.
+    /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void KeepKernel(Index1D i, ArrayView<int> coefs, ArrayView<int> blocks, Av1LargeTransformArgs a)
     {
         int block = Locate(i, a, out int plane, out _, out _, out _, out _, out _);
         if (blocks[block * BlockInts] != Chosen) return;
-        coefs[a.LevelsAt + (i < a.Half ? i : i - a.Half)] = blocks[block * BlockInts + 1 + plane] != 0 ? coefs[a.LevelsAt + a.Half + i] : 0;
+        coefs[a.LevelsAt + i] = blocks[block * BlockInts + 1 + plane] != 0 ? coefs[a.LevelsAt + a.Kept + i] : 0;
     }
 
     internal static int Sample(int v, Av1FrameSeqEncodeParams p)
@@ -654,7 +704,7 @@ internal static class Av1LargeTransformKernels
     }
 
     /// <summary>
-    /// The coefficients' symbols, after Av1InterEncodeKernels.SymbolizeKernel, whose threads and slots these are: a slot of a block larger than 16x16 walks
+    /// The coefficients' symbols, after Av1InterEncodeKernels.SymbolizeKernel, whose threads and slots these are: a slot of a block with a side of more than 16 walks
     /// all of the block's entries and appends its <see cref="Share"/> of them to its own. The slots of a block follow each other in coding order.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
@@ -667,13 +717,12 @@ internal static class Av1LargeTransformKernels
         var tile = Av1FrameSequentialEncodeKernel.TileParams(p, g);
         int sbCols = Av1InterEncodeKernels.SbCols(tile), sb = slot >> 4;
         int sbRow = sb / sbCols, sbCol = sb - sbRow * sbCols, miRow = tile.TileMiRowStart + sbRow * 16, miCol = tile.TileMiColStart + sbCol * 16;
-        int place = Av1LargePartitionKernels.PlaceOf(mi, p, miRow, miCol, slot & 15, out _, out _), q32 = place >> 2, q16 = place & 3;
-        miRow += (q32 >> 1) * 8 + (q16 >> 1) * 4;
-        miCol += (q32 & 1) * 8 + (q16 & 1) * 4;
+        int place = Av1LargePartitionKernels.PlaceOf(mi, p, miRow, miCol, slot & 15, out _, out int kind32);
+        Av1LargePartitionKernels.CellOf(place, kind32, ref miRow, ref miCol);
         if (!((miRow < tile.TileMiRowEnd) & (miCol < tile.TileMiColEnd) & (miRow < p.FrameMiRows) & (miCol < p.FrameMiCols))) return;
         int cell = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
         Av1InterEncodeKernels.UnitsOf(mi[cell + Av1Mi.BSize] - 1, out int w4, out int h4);
-        if (w4 * h4 <= 16 || mi[cell + Av1Mi.Skip] != 0) return;
+        if ((w4 <= 4 & h4 <= 4) || mi[cell + Av1Mi.Skip] != 0) return;
         bool intra = mi[cell + Av1Mi.RefFrame] == 0;
 
         int part = slot & ((w4 * h4 >> 4) - 1), size4 = w4 > h4 ? w4 : h4, log2 = size4 == 16 ? 3 : 2;
@@ -684,8 +733,8 @@ internal static class Av1LargeTransformKernels
         var room = sym.SubView(slotBase + header + 1, share);   // the slot's part: as many entries as the view has
         var tileCoefs = coefs.SubView((long)g * s.CoefStride, s.CoefStride);
         var lv = levels.SubView((long)t * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength);
-        // the block's levels: the second half of an area has them behind the first one's
-        int start = levelsAt + BlockAt(p, block, log2) + (((miRow | miCol) & (size4 - 1)) != 0 ? UnitIntsOf(p) >> (log2 == 3 ? 1 : 3) : 0);
+        // the block's levels: the halves or strips of an area have them one behind the other, those higher than wide apart from the others (KeepKernel)
+        int start = levelsAt + BlockAt(p, block, log2) + (h4 > w4 ? Units(p) * UnitIntsOf(p) : 0) + ((miRow | miCol) & (size4 - 1)) * ((UnitIntsOf(p) >> (log2 == 3 ? 0 : 2)) / size4);
         // an intra block's luma may have four transforms of 16x16, each of a type of its own; as large as the block it has no other type than DCT_DCT
         int first = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride, more = intra & log2 == 2 & mi[first + Av1Mi.InterTxSize] == 2 ? 3 : 0, planes = Av1InterEncodeKernels.Planes(p);
         for (int k = 0; k < planes + more; k++)

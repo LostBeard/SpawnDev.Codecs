@@ -7,6 +7,9 @@
 // How an area is divided is not written down anywhere: the sizes of its blocks say it (KindOf). Where one of them is higher than wide, those on the left come first, so that what goes over an area in
 // coding order asks for its places (PlaceOf), and with PARTITION_VERT_A the lower left square sees nothing above it on the right (BesideTall).
 //
+// The areas may also be four strips, 32x8, 8x32, 64x16 or 16x64 (PARTITION_HORZ_4 and VERT_4): only with motions and coefficients of their own (Av1LargeTransformKernels.StripsKernel). The strips of
+// 32x32 do not begin where 16x16 positions do: each of the area's four symbol slots stands for one of them (CellOf).
+//
 // Such blocks with coefficients, a transform of their own size each, come from Av1LargeTransformKernels (args.Halves), before the intra blocks; the choice between the partitions is the same (Cheapest).
 
 using System.Runtime.CompilerServices;
@@ -20,23 +23,28 @@ namespace SpawnDev.Codecs.Video.Av1;
 internal static class Av1LargePartitionKernels
 {
     private const int None = 0, Horizontal = 1, Vertical = 2, Split = 3, HorizontalA = 4, HorizontalB = 5, VerticalA = 6, VerticalB = 7;
+    internal const int Horizontal4 = 8, Vertical4 = 9;
+
+    /// <summary>The size (BLOCK_SIZE) of the strips higher than wide of an area of 8 &lt;&lt; <paramref name="log2"/> pixels; those wider than high have the next one.</summary>
+    internal static int StripOf(int log2) => Av1InterEncodeKernels.Block4x16 + 2 * (log2 - 1);
 
     /// <summary>Which halves of the area are one block, by its partition (four bits each): 1 the upper, 2 the lower, 4 the left, 8 the right one.</summary>
     private const int HalvesOf = 0x48120C30;
 
     /// <summary>
-    /// The partition of the area of 8 &lt;&lt; <paramref name="log2"/> pixels (2 or 3) at a mode info position, if it is one of those that have a block of half its size; else 0. An area over the
+    /// The partition of the area of 8 &lt;&lt; <paramref name="log2"/> pixels (2 or 3) at a mode info position, if it is one of those that have a block of half its size, or four strips; else 0. An area over the
     /// picture's edge has none.
     /// </summary>
     internal static int KindOf(ArrayView<int> mi, Av1FrameSeqEncodeParams p, int miRow, int miCol, int log2)
     {
-        int size4 = 2 << log2, half = size4 >> 1, square = Av1InterEncodeKernels.SquareBlock(log2 - 1), tall = square + 1, wide = square + 2, kind = None;
+        int size4 = 2 << log2, half = size4 >> 1, square = Av1InterEncodeKernels.SquareBlock(log2 - 1), tall = square + 1, wide = square + 2, strip = StripOf(log2), kind = None;
         if (miRow + size4 <= p.FrameMiRows & miCol + size4 <= p.FrameMiCols)
         {
             int first = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.BSize;
             int one = mi[first] - 1, right = mi[first + half * Av1Mi.Stride] - 1, below = mi[first + half * p.FrameMiCols * Av1Mi.Stride] - 1;
             kind = one == wide ? below == wide ? Horizontal : HorizontalB
                 : one == tall ? right == tall ? Vertical : VerticalB
+                : one == strip ? Vertical4 : one == strip + 1 ? Horizontal4
                 : one != square ? None : below == wide ? HorizontalA : right == tall ? VerticalA : None;
         }
         return kind;
@@ -49,15 +57,29 @@ internal static class Av1LargePartitionKernels
     internal static int PlaceOf(ArrayView<int> mi, Av1FrameSeqEncodeParams p, int sbMiRow, int sbMiCol, int q, out int kind64, out int kind32)
     {
         kind64 = KindOf(mi, p, sbMiRow, sbMiCol, 3);
-        int q32 = Turned(q >> 2, kind64);
+        // (the four slots of a strip of 64 pixels follow each other: q counts strips, then positions in one)
+        int along = q & 3, strip = q >> 2, q32 = kind64 == Horizontal4 ? (strip >> 1) * 2 + (along >> 1) : kind64 == Vertical4 ? (along >> 1) * 2 + (strip >> 1) : Turned(strip, kind64);
+        if (kind64 == Horizontal4) q = (strip & 1) * 2 + (along & 1);
+        if (kind64 == Vertical4) q = (along & 1) * 2 + (strip & 1);
         kind32 = kind64 != None ? None : KindOf(mi, p, sbMiRow + (q32 >> 1) * 8, sbMiCol + (q32 & 1) * 8, 2);
         return q32 * 4 + Turned(q & 3, kind32);
+    }
+
+    /// <summary>
+    /// The mode info position that a slot of place <paramref name="place"/> (<see cref="PlaceOf"/>) stands for, from its superblock's in <paramref name="miRow"/> and <paramref name="miCol"/>: that of
+    /// its 16x16 position, or in an area of 32x32 in strips where one of them begins.
+    /// </summary>
+    internal static void CellOf(int place, int kind32, ref int miRow, ref int miCol)
+    {
+        int q32 = place >> 2, k = place & 3;
+        miRow += (q32 >> 1) * 8 + (kind32 == Horizontal4 ? k * 2 : kind32 == Vertical4 ? 0 : (k >> 1) * 4);
+        miCol += (q32 & 1) * 8 + (kind32 == Vertical4 ? k * 2 : kind32 == Horizontal4 ? 0 : (k & 1) * 4);
     }
 
     /// <summary>The halves of an area that are blocks of their own with a partition: bits as in <see cref="Cheapest"/>'s alike.</summary>
     internal static int Halves(int kind) => (HalvesOf >> (4 * kind)) & 15;
 
-    private static int Turned(int k, int kind) => kind == Vertical | kind >= VerticalA ? (k >> 1) | ((k & 1) << 1) : k;
+    private static int Turned(int k, int kind) => kind == Vertical | kind == VerticalA | kind == VerticalB ? (k >> 1) | ((k & 1) << 1) : k;
 
     /// <summary>
     /// The partition of a square block's area as far as it matters to what the block may look at: PARTITION_VERT_A for the lower left one of three, whose neighbour above it on the right comes
@@ -74,7 +96,7 @@ internal static class Av1LargePartitionKernels
     /// What costs least against four squares in the area of 8 &lt;&lt; <paramref name="log2"/> pixels (2 or 3) at a mode info position, all of it inside the picture: a partition, or 0.
     /// <paramref name="alike"/>: the halves that may be one block (1 the upper, 2 the lower, 4 the left, 8 the right one), and what each gains besides the partitions, in squared error, a bit's
     /// worth of which is <paramref name="lambda"/>, and all of it <paramref name="margin"/> (1/512 bit) at least. <paramref name="intra"/>: the other two may be intra blocks.
-    /// <paramref name="partitions"/>: what the four say of their own partitions, where they may be divided themselves; -1: they are not.
+    /// <paramref name="partitions"/>: what the area says of its partition and of those of its quarters now, where these may be divided themselves; -1: they are not.
     /// </summary>
     internal static int Cheapest(ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> mi, Av1FrameSeqEncodeParams p, int miRow, int miCol, int log2, int alike, int upper, int lower, int left, int right,
         int lambda, bool intra, int margin, int partitions = -1)
@@ -94,7 +116,7 @@ internal static class Av1LargePartitionKernels
         int chosen = None;
         if (squares == 15 | partitions >= 0)
         {
-            divided += Av1LargeTransformKernels.PartitionPrice(tab, prices, mi, tile, miRow, miCol, log2, Split);
+            if (partitions < 0) divided += Av1LargeTransformKernels.PartitionPrice(tab, prices, mi, tile, miRow, miCol, log2, Split);
             long best = Av1LargeTransformKernels.Worth(lambda, margin);
             for (int kind = Horizontal; kind <= VerticalB; kind++)
             {

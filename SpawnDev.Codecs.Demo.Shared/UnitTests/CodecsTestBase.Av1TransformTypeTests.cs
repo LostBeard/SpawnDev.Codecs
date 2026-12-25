@@ -527,6 +527,46 @@ public abstract partial class CodecsTestBase
             enc.LargeVectors = on;
         }, enc => enc.CountLargeMotionsAsync(), 1.01);
 
+    /// <summary>
+    /// Strips of 8 by 32 or 16 by 64 pixels, in every square of 64 or 32 lying or upright, each with a pattern that moves by up to a pixel a frame each way, and a little noise that is new in every
+    /// frame: four long narrow blocks an area.
+    /// </summary>
+    private static int Av1StripPartsSample(int w, int x, int y, int f, int most)
+    {
+        static uint Mix(uint v) { v = (v ^ (v >> 15)) * 2654435761u; return v ^ (v >> 13); }
+        int column = x >> 6, line = y >> 6, size = (column + line * 3) % 4 < 2 ? 64 : 32;
+        bool upright = size == 64 ? (column + line & 1) != 0 : ((x >> 5) + (y >> 5) & 1) != 0;
+        int thin = size / 4, inX = x & (size - 1), inY = y & (size - 1), number = (upright ? inX : inY) / thin;
+        uint part = Mix((uint)((x - inX) * 374761393 + (y - inY) * 668265263 + number * 69069 + 12345)), v = (uint)(x * 73856093 ^ y * 19349663 ^ f * 83492791);
+        double px = (upright ? inX - number * thin : inX) - ((int)(part % 3) - 1) * (f - 2), py = (upright ? inY : inY - number * thin) - ((int)(part / 3 % 3) - 1) * (f - 2);
+        double value = 128 + 40 * Math.Sin(px * 0.63 + (part >> 8 & 7) + 1.3 * Math.Sin(py * 0.21)) + 36 * Math.Cos(py * 0.57 + (part >> 11 & 7));
+        v = (v ^ (v >> 15)) * 2654435761u;
+        v = (v ^ (v >> 13)) * 3266489917u;
+        return Math.Clamp((int)Math.Round(value * most / 255) + ((int)(v >> 28) - 7) * most / 1275, 0, most);
+    }
+
+    /// <summary>With and without inter blocks of 32x8, 8x32, 64x16 and 16x64.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_LargeStrips_DecodesToTheReconstruction()
+        => Av1ChoiceAsync("long narrow blocks", Av1StripPartsSample, (enc, on) =>
+        {
+            enc.LargeBlocks = enc.LargeTransforms = enc.LargeRectangles = enc.LargeVectors = enc.SmallBlocks = enc.RectangularBlocks = true;
+            enc.LargeStrips = on;
+        }, enc => enc.CountLargeStripsAsync(), 1);
+
+    /// <summary>The same without the halves, beside segments, narrow blocks, warps, overlaps and masks.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_LargeStrips_BesideOtherTools()
+        => Av1ChoiceAsync("long narrow blocks beside other tools", Av1StripPartsSample, (enc, on) =>
+        {
+            enc.LargeBlocks = enc.LargeTransforms = enc.LargeVectors = true;
+            enc.SmallBlocks = enc.OlderReference = enc.CompoundPrediction = enc.TransformTypes = enc.RectangularBlocks = enc.OverlappedBlocks = enc.WarpedMotion = enc.MaskedCompound = true;
+            enc.InterpolationFilters = enc.DualFilters = enc.SplitTransforms = enc.EarlierVectors = enc.InterTrim = enc.NarrowBlocks = true;
+            enc.OlderInterval = 3;
+            enc.Segments = Av1Segments.AdaptiveQuantization(0.4);
+            enc.LargeStrips = on;
+        }, enc => enc.CountLargeStripsAsync(), 1.01);
+
     /// <summary>With and without inter blocks of 32x16, 16x32, 64x32 and 32x64, beside what files have: every way to divide 32x32 and 64x64 is in use.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_LargeRectangles_DecodesToTheReconstruction()

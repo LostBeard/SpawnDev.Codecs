@@ -1,6 +1,6 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// AV1 inter blocks of 32x16 and more: their own motion. The search finds a vector for each 16x16 position, and four of them that are the same by themselves are rare where a picture moves, although
+// AV1 inter blocks of 32x8 and more: their own motion. The search finds a vector for each 16x16 position, and four of them that are the same by themselves are rare where a picture moves, although
 // one block of 32x32 with any of the four often costs less than the four with their own: one vector, one reference and one filter to say, and one transform. So before Av1LargeTransformKernels weighs
 // the blocks of a size, each that could be one takes the motion of a block that is in its place now, references, vectors and filter:
 //   1. SlotPriceKernel: what is coded in every 16x16 position now costs what the symbol coder makes of it, from a copy of the grid with its modes chosen, however the position is divided;
@@ -26,9 +26,17 @@ internal static class Av1LargeMotionKernels
     /// <summary>The motions a block may have: that of the first cell of each of its quarters (or two halves), then that of their last ones, which is another where a quarter is divided.</summary>
     internal static int Most(Av1LargeTransformArgs a) => a.Halves != 0 ? 4 : 8;
 
-    /// <summary>The cell of a block, from its first one, that has motion number <paramref name="k"/>.</summary>
+    /// <summary>The cell of a block, from its first one, that has motion number <paramref name="k"/>: of a strip those a quarter of its length apart.</summary>
     private static void CellOf(int k, Av1LargeTransformArgs a, int width, out int row4, out int col4)
     {
+        if (a.Halves == 2)
+        {
+            int along = k * (1 << (a.Log2 - 1));
+            bool across = width == 8 << a.Log2;
+            row4 = across ? 0 : along;
+            col4 = across ? along : 0;
+            return;
+        }
         int quarters = Most(a) >> 1, last = k >= quarters ? 1 : 0;
         Av1LargeTransformKernels.Quarter(k - last * quarters, a, width, out row4, out col4);
         row4 += last * ((1 << a.Log2) - 1);
@@ -36,19 +44,21 @@ internal static class Av1LargeMotionKernels
     }
 
     /// <summary>
-    /// Which motions (<see cref="CellOf"/>) a large block could have that none before them is, a bit each; 0 where the block cannot be. All of it is inter blocks of half its size at most, none has
-    /// its motion from a segment's rule, and nothing beside the block was predicted from the vectors it would lose.
+    /// Which motions (<see cref="CellOf"/>) a large block could have that none before them is, a bit each; 0 where the block cannot be. All that would give way to it, for a strip the whole area, is
+    /// inter blocks that lie in its place, none has its motion from a segment's rule, and nothing beside that was predicted from the vectors it would lose.
     /// </summary>
     internal static int Motions(ArrayView<int> mi, Av1LargeTransformArgs a, int miRow, int miCol, int width, int height, int segment)
     {
         var p = a.P;
-        int motions = 0, half = 1 << a.Log2;
-        bool can = width >= height | p.HalfChroma == 0;   // 4:2:2 has none higher than wide
-        for (int k = 0; k < (width >> 4) * (height >> 4); k++)
+        int motions = 0, area = 2 << a.Log2;
+        bool can = width >= height | p.HalfChroma == 0, strip = a.Halves == 2;   // 4:2:2 has none higher than wide
+        int top = strip ? miRow & -area : miRow, left = strip ? miCol & -area : miCol, across = strip ? area : width >> 2, down = strip ? area : height >> 2;
+        for (int k = 0; k < (across >> 2) * (down >> 2); k++)
         {
-            int row = k / (width >> 4), m = ((miRow + row * 4) * p.FrameMiCols + miCol + (k - row * (width >> 4)) * 4) * Av1Mi.Stride;
+            int row = k / (across >> 2), m = ((top + row * 4) * p.FrameMiCols + left + (k - row * (across >> 2)) * 4) * Av1Mi.Stride;
+            int fromRow = mi[m + Av1Mi.Origin] >> 16, fromCol = mi[m + Av1Mi.Origin] & 0xFFFF;
             Av1InterEncodeKernels.UnitsOf(mi[m + Av1Mi.BSize] - 1, out int w4, out int h4);
-            can &= w4 <= half & h4 <= half & mi[m + Av1Mi.RefFrame] > 0 & mi[m + Av1SegmentKernels.Rule] == 0 & (p.SegmentsApart != 1 | mi[m + Av1Mi.Segment] == segment);
+            can &= fromRow >= top & fromCol >= left & fromRow + h4 <= top + down & fromCol + w4 <= left + across & mi[m + Av1Mi.RefFrame] > 0 & mi[m + Av1SegmentKernels.Rule] == 0 & (p.SegmentsApart != 1 | mi[m + Av1Mi.Segment] == segment);
         }
         for (int k = 0; k < (can ? Most(a) : 0); k++)
         {
@@ -64,7 +74,7 @@ internal static class Av1LargeMotionKernels
             }
             if (own) motions |= 1 << k;
         }
-        if (motions != 0 && Av1WarpKernels.Beside(mi, p, miRow, miCol, width >> 2, height >> 2, 1)) motions = 0;
+        if (motions != 0 && Av1WarpKernels.Beside(mi, p, top, left, across, down, 1)) motions = 0;
         return motions != 0 ? motions | Apart : 0;
     }
 
@@ -91,6 +101,7 @@ internal static class Av1LargeMotionKernels
         int g = t / waveSlots, slot = waveStart + (t - g * waveSlots);
         var tile = Av1FrameSequentialEncodeKernel.TileParams(p, g);
         int sbCols = Av1InterEncodeKernels.SbCols(tile), sb = slot >> 4, sbRow = sb / sbCols, miRow = tile.TileMiRowStart + sbRow * 16, miCol = tile.TileMiColStart + (sb - sbRow * sbCols) * 16;
+        // (of an area of 32x32 in strips each slot is one of them: its four positions share the price)
         int place = Av1LargePartitionKernels.PlaceOf(mi, p, miRow, miCol, slot & 15, out _, out _), q32 = place >> 2, q16 = place & 3;
         miRow += (q32 >> 1) * 8 + (q16 >> 1) * 4;
         miCol += (q32 & 1) * 8 + (q16 & 1) * 4;
@@ -116,7 +127,7 @@ internal static class Av1LargeMotionKernels
 
     /// <summary>
     /// What is coded where a block would be: of a square with every partition down from the square's own; of half an area without the partitions of the area and of its quarters, which
-    /// <see cref="Partitions"/> are.
+    /// <see cref="Partitions"/> are; of a strip nothing, as only the whole area has a price (<see cref="AreaPrice"/>).
     /// </summary>
     private static int PriceOf(ArrayView<int> positions, Av1LargeTransformArgs a, int miRow, int miCol, int width, int height)
     {
@@ -127,10 +138,19 @@ internal static class Av1LargeMotionKernels
         return price;
     }
 
-    /// <summary>The partitions of the four quarters of an area.</summary>
+    /// <summary>All that is coded in an area, with its partitions.</summary>
+    internal static int AreaPrice(ArrayView<int> positions, Av1LargeTransformArgs a, int miRow, int miCol)
+    {
+        int price = 0, across = 1 << (a.Log2 - 1), cols = Av1InterEncodeKernels.Cols16(a.P);
+        for (int k = 0; k < across * across; k++)
+            for (int level = 0; level <= a.Log2; level++) price += positions[(((miRow >> 2) + k / across) * cols + (miCol >> 2) + k % across) * PositionInts + level];
+        return price;
+    }
+
+    /// <summary>The partition of an area and those of its four quarters.</summary>
     internal static int Partitions(ArrayView<int> positions, Av1LargeTransformArgs a, int miRow, int miCol)
     {
-        int price = 0, half = 1 << (a.Log2 - 2), cols = Av1InterEncodeKernels.Cols16(a.P);
+        int half = 1 << (a.Log2 - 2), cols = Av1InterEncodeKernels.Cols16(a.P), price = positions[((miRow >> 2) * cols + (miCol >> 2)) * PositionInts + a.Log2];
         for (int k = 0; k < 4; k++) price += positions[(((miRow >> 2) + (k >> 1) * half) * cols + (miCol >> 2) + (k & 1) * half) * PositionInts + a.Log2 - 1];
         return price;
     }
@@ -205,7 +225,7 @@ internal static class Av1LargeMotionKernels
         if (blocks[record] == 0) return;
         Av1LargeTransformKernels.SidesOf(block, a, out int width, out int height);
         int w4 = width >> 2, h4 = height >> 2, bsize = Av1LargeTransformKernels.SizeOf(a, width, height);
-        int own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride, at = own + (a.Halves != 0 & (block & 2) != 0 ? p.FrameMiCols * p.FrameMiRows * Av1Mi.Stride : 0);
+        int own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride, at = own + Av1LargeTransformKernels.TrialInfoAt(block, a);
         int from = trial[at + Av1Mi.RefFrame], second = trial[at + Av1Mi.RefFrame1], mv = trial[at + Av1Mi.Mv0], mv1 = trial[at + Av1Mi.Mv1];
         var loc = ints.SubView((long)(int)i * Av1InterEncodeKernels.LocInts, Av1InterEncodeKernels.LocInts);
         var tab = constants.SubView(Av1InterEncodeKernels.TabAt, constants.IntLength - Av1InterEncodeKernels.TabAt);
@@ -236,14 +256,14 @@ internal static class Av1LargeMotionKernels
 
     /// <summary>
     /// Thread = mode-info cell: that of a chosen block gets its motion. Before Av1LargeTransformKernels.PlaceKernel, which says the rest. <paramref name="count"/>: the blocks whose quarters had
-    /// more than one motion, of 32x32, 64x64, then of half of these.
+    /// more than one motion, of 32x32, 64x64, then of half of these, then of a quarter.
     /// </summary>
     public static void TakeKernel(Index1D i, ArrayView<int> mi, ArrayView<int> trial, ArrayView<int> blocks, ArrayView<int> count, Av1LargeTransformArgs a)
     {
         var p = a.P;
         int row = i / p.FrameMiCols, col = i - row * p.FrameMiCols, block = Av1LargeTransformKernels.ChosenAt(blocks, a, row, col), record = block * Av1LargeTransformKernels.BlockInts;
         if (blocks[record] != Av1LargeTransformKernels.Chosen) return;
-        int m = i * Av1Mi.Stride, from = m + (a.Halves != 0 & (block & 2) != 0 ? p.FrameMiCols * p.FrameMiRows * Av1Mi.Stride : 0);
+        int m = i * Av1Mi.Stride, from = m + Av1LargeTransformKernels.TrialInfoAt(block, a);
         for (int n = 0; n < Av1Mi.Stride; n++)
             if (n != Av1SegmentKernels.OfLast) mi[m + n] = trial[from + n];   // (that is the cell's own)
         if (mi[m + Av1Mi.Origin] == ((row << 16) | col) & (blocks[record + Av1LargeTransformKernels.MotionsAt] & Apart) != 0) Atomic.Add(ref count[a.Halves * 2 + a.Log2 - 2], 1);

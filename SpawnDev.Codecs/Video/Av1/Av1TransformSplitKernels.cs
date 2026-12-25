@@ -289,7 +289,7 @@ internal static class Av1TransformSplitKernels
         int row = i / p.FrameMiCols, col = i - row * p.FrameMiCols, m = i * Av1Mi.Stride, bsize = mi[m + Av1Mi.BSize] - 1;
         Av1InterEncodeKernels.SlotOf(p, row, col, coefStride, out _, out int slotBase);
         bool coded = Av1InterEncodeKernels.Coded(p, coefs, slotBase, row, col, bsize);
-        if (bsize <= Av1InterEncodeKernels.Block16x16 | bsize >= Av1InterEncodeKernels.Block4x16)   // a larger block's units all have its context
+        if (bsize <= Av1InterEncodeKernels.Block16x16 | bsize == Av1InterEncodeKernels.Block4x16 | bsize == Av1InterEncodeKernels.Block16x4)   // a larger block's units all have its context
         {
             Av1InterEncodeKernels.UnitsOf(bsize, out int w4, out int h4);
             int origin = mi[m + Av1Mi.Origin], fromRow = origin >> 16, fromCol = origin & 0xFFFF, largest = Av1LargeTransformKernels.TxOf(w4 * 4, h4 * 4), tx = mi[m + Av1Mi.InterTxSize];
