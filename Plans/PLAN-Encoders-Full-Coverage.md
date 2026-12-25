@@ -44,8 +44,8 @@ with the output decoding to the encoder's own reconstruction byte for byte in OU
      10 / 19 / 39 / 80 against 60 / 100 / 140 / 192), and at crf 35 the key frame has half of all bytes. So `KeyStepRatio` belongs at 4 to 6, not at 1.25; the AV1 bench has AV1_BENCH_KEYSTEPS for it.
      libvpx, the same clip: VP9's key frame has exactly 0.25 of the step at every crf, its golden frames (the 8th, 10th, 16th) 0.50; VP8's golden frame, every 7th as ours, has quantizer index 8 to 14 where
      the frames around it have 19 to 88 (1 Mbit/s). Ours gave golden frames no finer step: `GoldenStepRatio` (1), in the crf bench as `4/2`. The bitrate modes have 1.25 for key frames
-     (`RateKeyStepRatio`). To decide by the benches: all three ratios. Then look at `KeyBytesAt` (scene cuts): it scales the key frame's bytes by step^-1.2, libaom's fell by step^-0.87 (foreman), and
-     four times the step makes that 1.6 times too few bytes, so more frames count as cuts.
+     (`RateKeyStepRatio`). To decide by the benches: all three ratios. `KeyBytesAt` (scene cuts) took the key frame's bytes to fall by step^-1.2; ours fall by step^-0.8 (four clips,
+     0.52 to 1.02), so that four times the step made it 1.7 times too few and more frames count as cuts: 0.8 since 2026-12-25. The rate control still has one exponent for both kinds.
 5. **VP9 profiles 1..3 encoding** (4:4:4, 10 / 12-bit: the decoder's IVp9Bits split shows the way).
 
 Each step gets its own section with checkboxes when it starts.

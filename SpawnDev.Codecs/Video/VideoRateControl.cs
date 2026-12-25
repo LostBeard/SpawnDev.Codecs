@@ -23,6 +23,11 @@ internal class VideoRateControl
 {
     /// <summary>How fast a frame's bytes fall with its step, where nothing was measured.</summary>
     public const double UsualExponent = 1.2;
+    /// <summary>
+    /// The same for a key frame by itself, whose bytes fall more slowly: 0.52 to 1.02 between AV1's quantizer indices 60, 100, 140 and 192 on four clips (foreman, mobile, news, bbb), 0.78 on
+    /// average, where the inter frames had 1.1.
+    /// </summary>
+    public const double KeyFrameExponent = 0.8;
     /// <summary>A key frame's step is this much finer than the inter frames': its error stays in every frame predicted from it.</summary>
     public const double UsualKeyFiner = 1.25;
     /// <summary>The most the step changes from one inter frame to the next.</summary>
@@ -165,8 +170,8 @@ internal class VideoRateControl
         _log[^1] = last with { Bytes = 0 };
     }
 
-    /// <summary>The bytes of a frame at another quantizer step than the one it was coded at.</summary>
-    public static double BytesAt(int bytes, double step, double otherStep) => bytes * Math.Pow(step / otherStep, UsualExponent);
+    /// <summary>The bytes of a key frame at another quantizer step than the one it was coded at.</summary>
+    public static double KeyBytesAt(int bytes, double step, double otherStep) => bytes * Math.Pow(step / otherStep, KeyFrameExponent);
 
     protected double Complexity(int index, int bytes) => Math.Max(1, bytes) * Math.Pow(_steps[index], Exponent);
 

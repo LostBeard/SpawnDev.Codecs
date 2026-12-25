@@ -1007,7 +1007,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         }
 
         // the last key frame's bytes, at the quantizer of the frame it is compared with
-        double KeyBytesAt(int at) => at == keyQ ? keyBytes : VideoRateControl.BytesAt(keyBytes, steps[keyQ], steps[at]);
+        double KeyBytesAt(int at) => at == keyQ ? keyBytes : VideoRateControl.KeyBytesAt(keyBytes, steps[keyQ], steps[at]);
 
         // an inter frame that is larger than what the player's buffer holds: undone and coded again, coarser, until it fits
         async Task<(int Length, int QIndex)> FitAsync(int length, int at, Func<int, Task<int>> encode, Action undoFrame)
