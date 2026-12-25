@@ -102,7 +102,7 @@ internal static class Av1MaskKernels
                 int m = ((miRow + r) * p.FrameMiCols + miCol + c) * Av1Mi.Stride;
                 mi[m + Av1Mi.RefFrame1] = with;
                 mi[m + Av1Mi.Mv1] = second;
-                mi[m + Av1Mi.YMode] = (mv | second) == 0 ? Av1InterEncodeKernels.GlobalGlobalMvMode : Av1InterEncodeKernels.NewNewMvMode;
+                mi[m + Av1Mi.YMode] = Av1GlobalMotionKernels.PairModeOf(p, mi[m + Av1Mi.RefFrame], with, mv | second);
                 mi[m + Av1Mi.CompIdx] = Masked;
                 mi[m + Av1Mi.CompType] = mask;
             }

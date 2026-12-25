@@ -135,6 +135,9 @@ public struct Av1FrameSeqEncodeParams
     /// <summary>1: the frame's blocks may have any transform type their size allows (reduced_tx_set 0; Av1InterFrameEncoderGpu's inter frames alone).</summary>
     public int AllTypes;
 
+    /// <summary>The references that the picture has a movement of its own against (Av1GlobalMotion): bit n is that of the name n. Their blocks do not say with GLOBALMV that they stand still.</summary>
+    public int GlobalModels;
+
     /// <summary>1: inter blocks may be 4 pixels wide or high (Av1NarrowBlockKernels): the passes behind that one look for blocks at every 4x4 unit, not at the 8x8 units alone.</summary>
     public int Narrow;
 

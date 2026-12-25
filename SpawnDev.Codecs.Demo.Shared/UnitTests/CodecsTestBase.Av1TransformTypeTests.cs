@@ -473,6 +473,31 @@ public abstract partial class CodecsTestBase
             enc.NarrowBlocks = on;
         }, async enc => (await enc.CountNarrowBlocksAsync()).Concat(await enc.CountOverlapsAsync()).ToArray(), 1);
 
+    /// <summary>With and without the picture's own movement in the frame's header: blocks take it instead of a vector.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_GlobalMotion_DecodesToTheReconstruction()
+        => Av1ChoiceAsync("global motion", Av1TurningSample, (enc, on) => { enc.SmallBlocks = enc.ToolPrices = true; enc.GlobalMotion = on; }, async enc => new[] { await enc.CountGlobalBlocksAsync() }, 1);
+
+    /// <summary>
+    /// A picture that gets wider and leans over, which only a model of six numbers follows, with a disc before it that moves on its own; beside the tools whose blocks predict their vectors and
+    /// samples from their neighbours'.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_GlobalMotion_BesideOtherTools()
+        => Av1ChoiceAsync("global motion beside other tools", (w, x, y, f, most) =>
+        {
+            int dx = x - w / 4 - 4 * f, dy = y - w / 5 - 2 * f;
+            double px = x * (1 - f * 0.014) + y * f * 0.017, py = y + x * f * 0.004;
+            double v = dx * dx + dy * dy < w * w / 64 ? 120 + 50 * Math.Sin(dx * 0.41) * Math.Cos(dy * 0.37) : 126 + 42 * Math.Sin(px * 0.33 + 2.3 * Math.Sin(py * 0.081)) + 38 * Math.Cos(py * 0.29 + 2.1 * Math.Sin(px * 0.067));
+            return Math.Clamp((int)Math.Round(v * most / 255), 0, most);
+        }, (enc, on) =>
+        {
+            enc.SmallBlocks = enc.OlderReference = enc.CompoundPrediction = enc.TransformTypes = enc.RectangularBlocks = enc.OverlappedBlocks = enc.WarpedMotion = enc.MaskedCompound = true;
+            enc.InterpolationFilters = enc.DualFilters = enc.SplitTransforms = enc.EarlierVectors = enc.InterTrim = enc.ToolPrices = enc.NarrowBlocks = true;
+            enc.OlderInterval = 3;
+            enc.GlobalMotion = enc.AffineModels = on;
+        }, async enc => (await enc.CountOverlapsAsync()).Append(await enc.CountGlobalBlocksAsync()).ToArray(), 1);
+
     /// <summary>All of the inter frames' options that files do not have yet, at once: what each finds must hold beside the others.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_EveryNewTool_DecodesToTheReconstruction()

@@ -80,6 +80,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     // is compared with (-1: none); how it is coded, once it is known; whether _constants have a frame's that was compared
     private MemoryBuffer1D<int, Stride1D.Dense>? _keptMaps;
     private readonly bool[] _hasMap = new bool[8];
+    private readonly Av1GlobalModels?[] _keptModels = new Av1GlobalModels?[8];   // of the frames whose probabilities are kept, in the same places
     private int _mapFrom = -1;
     private Task<int[]>? _mapCoding;
     private bool _mapCoded;
@@ -265,6 +266,15 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// has two references. Not in lossless frames.
     /// </summary>
     internal bool NarrowBlocks { get; set; }
+
+    /// <summary>
+    /// With <see cref="ToolPrices"/>: a frame can say how the whole picture moves against a reference, a camera that turns, comes closer or pans, and blocks that cost less by it are warped that way
+    /// and say no vector (Av1GlobalMotion). Found from the vectors of the motion search. Not in lossless frames, with references of another size or with segments that have rules of their own.
+    /// </summary>
+    internal bool GlobalMotion { get; set; }
+
+    /// <summary>With <see cref="GlobalMotion"/>: the movement may also be sheared or stretched one way (AFFINE: six numbers), not only turned, scaled and shifted (ROTZOOM: four).</summary>
+    internal bool AffineModels;
 
     /// <summary>With <see cref="NarrowBlocks"/>: the bits a division has to save.</summary>
     internal double NarrowStayBits;
@@ -1277,6 +1287,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         var kinds = new List<int>();
         if (references) kinds.AddRange(pairs ? [Av1AlternativeKernels.Both, Av1AlternativeKernels.Other, Av1AlternativeKernels.FirstOfTwo, Av1AlternativeKernels.SecondOfTwo] : [Av1AlternativeKernels.Other]);
         if (pairs & UsesMasks) kinds.Add(Av1AlternativeKernels.Mask);
+        if (_p.GlobalModels != 0) kinds.Add(Av1AlternativeKernels.Global);
         if (LastSyntax.Warps) kinds.Add(Av1AlternativeKernels.Warp);
         if (OverlappedBlocks) kinds.Add(Av1AlternativeKernels.Overlap);
         if (kinds.Count == 0) return _alternativeCount.CopyToHostAsync();
@@ -1311,6 +1322,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                 _chooseMask!(new Index1D(units), _reference!.View, _meta!.View, _tables.View, _prices!.View, _source!.View, _mi.View, _maskCount.View, _p, second,
                     Math.Max(1, (int)(qAc * 512 / MaskCostDivisor)), 0, 1);
             else if (kind == Av1AlternativeKernels.Warp) _warpModels!(new Index1D(units), _meta!.View, _mi.View, _tables.View, _p, 1, ownFilters);
+            else if (kind == Av1AlternativeKernels.Global) _proposeGlobal!(new Index1D(cells), _mi.View, _constants!.View, _p, ownFilters);
             else if (kind == Av1AlternativeKernels.Overlap) _allowOverlap!(new Index1D(cells), _mi.View, _p);
             else _proposeAlternative!(new Index1D(cells), _mi.View, _p, kind, second, ownFilters | (AskEveryStart ? Av1AlternativeKernels.EveryStart : 0));
             await pacer.LaunchedAsync();
@@ -1325,8 +1337,80 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         return _alternativeCount.CopyToHostAsync();
     }
 
-    /// <summary>With <see cref="ToolPrices"/>: how many blocks of the last inter frame took each of Av1AlternativeKernels' alternatives (diagnostics).</summary>
-    internal async Task<int[]> CountAlternativesAsync() => (await _alternativeCount.CopyToHostAsync()).Where((_, k) => (k & 1) == 0).ToArray();
+    /// <summary>
+    /// With <see cref="ToolPrices"/>: how many blocks of the last inter frame took each of Av1AlternativeKernels' alternatives, without the picture's own movement
+    /// (<see cref="CountGlobalBlocksAsync"/>; diagnostics).
+    /// </summary>
+    internal async Task<int[]> CountAlternativesAsync() => (await _alternativeCount.CopyToHostAsync()).Where((_, k) => (k & 1) == 0).Take(Av1AlternativeKernels.Global).ToArray();
+
+    /// <summary>With <see cref="GlobalMotion"/>: how many blocks of the last inter frame moved as the picture does (diagnostics).</summary>
+    internal async Task<int> CountGlobalBlocksAsync() => (await _alternativeCount.CopyToHostAsync())[2 * Av1AlternativeKernels.Global];
+
+    private MemoryBuffer1D<int, Stride1D.Dense>? _globalWork;   // each reference's model, then the sums of the rows of positions (Av1GlobalMotionKernels)
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int>? _globalRows;
+    private Action<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int, int>? _solveGlobal;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>? _proposeGlobal, _settleGlobal;
+
+    private Task LoadGlobalAsync()
+    {
+        var a = _acc;
+        return _settleGlobal != null ? Task.CompletedTask : KernelLoadBatch.TogetherAsync(a,
+            async () => _globalRows = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int>(Av1GlobalMotionKernels.RowsKernel),
+            async () => _solveGlobal = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int, int>(Av1GlobalMotionKernels.SolveKernel),
+            async () => _proposeGlobal = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1GlobalMotionKernels.ProposeKernel),
+            async () => _settleGlobal = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1GlobalMotionKernels.SettleKernel));
+    }
+
+    /// <summary>
+    /// How the picture moves against each of its references (<see cref="GlobalMotion"/>), from the vectors of their searches, to the frame's meta and its syntax; not <paramref name="allowed"/>: not at
+    /// all. After the last search, before anything is chosen by it.
+    /// </summary>
+    private async Task FindGlobalMotionAsync(bool allowed, bool older, bool ahead)
+    {
+        var models = Av1GlobalModels.None;
+        if (allowed)
+        {
+            await LoadGlobalAsync();
+            const int most = 3;   // references
+            int rows = (_p.FrameMiRows + 3) >> 2, rowsAt = most * Av1GlobalMotionKernels.ResultInts;
+            _globalWork ??= _acc.Allocate1D<int>(rowsAt + (long)rows * Av1GlobalMotionKernels.RowInts);
+            var searched = new List<(int Name, MemoryBuffer1D<int, Stride1D.Dense> Vectors)> { (Av1InterEncodeKernels.LastFrame, _mvs!) };
+            if (older) searched.Add((Av1InterEncodeKernels.OlderFrame, _olderMvs!));
+            if (ahead) searched.Add((Av1InterEncodeKernels.AheadFrame, _aheadMvs!));
+            for (int k = 0; k < searched.Count; k++)
+                for (int round = 0; round < Av1GlobalMotionKernels.Rounds; round++)
+                {
+                    _globalRows!(new Index1D(rows), searched[k].Vectors.View, _globalWork.View, _p, k * Av1GlobalMotionKernels.ResultInts, rowsAt, round);
+                    _solveGlobal!(new Index1D(1), _globalWork.View, _p, k * Av1GlobalMotionKernels.ResultInts, rowsAt, round, AffineModels ? 1 : 0);
+                }
+            models = Av1GlobalModels.Of(searched.Select(s => s.Name).ToArray(), await _globalWork.View.SubView(0, rowsAt).CopyToHostAsync());
+        }
+        await PlaceModelsAsync(models);
+    }
+
+    /// <summary>The picture's movement against its references to the frame meta, for the vectors and the prediction, and to the frame's syntax.</summary>
+    private async Task PlaceModelsAsync(Av1GlobalModels models)
+    {
+        if ((models.Mask | _p.GlobalModels) != 0)
+        {
+            await _acc.SynchronizeAsync();   // (kernels that read the last ones)
+            int[] header = models.Header(), warps = models.Warps();
+            foreach (var buffer in new[] { _constants!, _meta! })
+            {
+                buffer.View.SubView(Av1FrameMeta.GmType, header.Length).CopyFromCPU(header);   // (the constants have the frame meta first: Av1InterEncodeKernels.MetaAt)
+                buffer.View.SubView(Av1FrameMeta.GmWarp, warps.Length).CopyFromCPU(warps);
+            }
+        }
+        _p.GlobalModels = models.Mask;
+        SetSyntax(LastSyntax with { Models = models, ModelsBefore = Continues(keyFrame: false) ? _keptModels[_references.Context] : null });
+    }
+
+    /// <summary>The vectors and filters of the blocks that move as the picture does, after blocks were merged or filters chosen.</summary>
+    private void SettleGlobalBlocks()
+    {
+        if (_p.GlobalModels != 0)
+            _settleGlobal!(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi!.View, _constants!.View, _p, LastSyntax.Filter == Av1InterEncodeKernels.SwitchableFilter ? 1 : 0);
+    }
 
     private async Task LoadHalvesAsync()
         => _halves ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
@@ -1503,6 +1587,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         await PlaceQuantizersAsync(Segments, Superblocks, name => known.Named(name) == known.Last ? Av1InterEncodeKernels.LastFrame : name);
         bool rules = LastSegments is { Rules: true }, still = LastSegments is { Still: true };
         if (still) await LoadStillAsync();
+        bool mayMove = GlobalMotion & ToolPrices & baseQIndex > 0 & !_scaled & !rules;
         int choiceStep = await ChoiceStepAsync(baseQIndex), newMvCost = choiceStep * 3 / 2;   // as the VP9 encoder's cost of a coded vector
         int second = ahead ? Av1InterEncodeKernels.AheadFrame : Av1InterEncodeKernels.OlderFrame;   // LAST_FRAME's partner in a block of two references
         if (older | ahead)
@@ -1524,6 +1609,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             }
             SearchMotion(Slot(known.Last), newMvCost);
             if (rules) ApplyRules(Av1InterEncodeKernels.LastFrame);
+            await FindGlobalMotionAsync(mayMove, older, ahead);
             if (AskEveryStart & ToolPrices & baseQIndex > 0)
             {
                 (_lastMvs ??= _acc.Allocate1D<int>(_mvs!.Length)).View.CopyFrom(_mvs!.View);
@@ -1553,6 +1639,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         {
             SearchMotion(Slot(known.Last), newMvCost);
             if (rules) ApplyRules(Av1InterEncodeKernels.LastFrame);
+            await FindGlobalMotionAsync(mayMove, false, false);
         }
         // the quantizer's steps (the frame's base_q_idx: a frame parameter, as the key frame encoder's)
         int qDc = DcStep(baseQIndex), qAc = AcStep(baseQIndex);
@@ -1629,11 +1716,14 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                     _warpedFilters ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(Av1PairVectorKernels.WarpedFilterKernel);
                     _warpedFilters(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi!.View);
                 }
+                SettleGlobalBlocks();
             }
             for (int plane = 0; plane < 3; plane++) Predict(plane);
         }
         var warpCount = LastSyntax.Warps & !byPrice ? await ChooseWarpsAsync(qAc) : null;
         var overlapCount = OverlappedBlocks & baseQIndex > 0 & !byPrice ? await ChooseOverlapAsync(qAc) : null;
+        // no block is moved as the picture is: then it need not be said, and GLOBALMV is a zero vector's again
+        if (_p.GlobalModels != 0 && (await alternativeCount!)[2 * Av1AlternativeKernels.Global] == 0) await PlaceModelsAsync(Av1GlobalModels.None);
         var narrowCount = _p.Narrow != 0 & baseQIndex > 0 ? await DivideBlocksAsync(qDc, qAc) : null;
         Task<int[]>? splitCount = null;
         if (baseQIndex == 0) await CodeLosslessAsync();
@@ -1700,6 +1790,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
 
         KeepVectors(target);
         KeepSegments(target);
+        _keptModels[ContextPlace(target)] = LastSyntax.Models;
         int length = await EncodeSymbolsAsync(width, height, tiles, output, target);
         _undo = before;
         KeepFrame(target);
@@ -2144,6 +2235,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         }
         await FilterAsync(keyFrame: true);
         KeepSegments(target);
+        _keptModels[ContextPlace(target)] = null;
         int length = await EncodeSymbolsAsync(_p.Width, _p.Height, tiles, output, target, keyFrame: true);
         KeepFrame(target);
         _hasReference = true;
@@ -2692,6 +2784,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _references = InReach(_references, _hint);
         SetSyntax(new(Slots: SlotsOf(_references, _references.Last, hidden: false)));
         PlaceReferences(_references);
+        await PlaceModelsAsync(Av1GlobalModels.None);
         await PlaceQuantizersAsync(null, null);
         PlaceBlocks();   // every block skipped
         StartPrices();
@@ -2701,6 +2794,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         LastRestoration = default;
         if (Restoration) _restoration!.Clear(_constants!.View);
         KeepVectors(_references.Last);
+        _keptModels[ContextPlace(_references.Last)] = null;
         int length = await EncodeSymbolsAsync(width, height, tiles, _out!.View, _references.Last);
         _references = _references.WithFrame(_references.Last, _hint, FilmGrain, null) with { Context = AdaptProbabilities ? ContextPlace(_references.Last) : -1, Open = false, Next = _hint + 1 };
         _lastSlot = _references.Last;
@@ -3007,6 +3101,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         int cells = _p.FrameMiCols * _p.FrameMiRows, units = cells / 4, wave = checked((int)(_modeScratch!.Length / Av1InterEncodeKernels.LocInts));
         if (LargeBlocks & !_scaled)   // (else they are already: the picture depends on it)
             for (int log2 = 1; log2 <= 3; log2++) Merge(log2);
+        SettleGlobalBlocks();
         var pacer = new LaunchPacer(_acc);
         for (int at = 0; at < units; at += wave)
         {
@@ -3412,6 +3507,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         System.Array.Clear(_placed);
         System.Array.Clear(_hasVectors);
         System.Array.Clear(_hasMap);
+        System.Array.Clear(_keptModels);
         _mapCoded = false;
         _hints = UsesOrderHints;
         _weights = UsesDistanceWeights;
@@ -3616,8 +3712,8 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _wide?.Dispose(); _picture?.Dispose(); _whole?.Dispose();
         _wide = null; _picture = null; _whole = null;
         _reference?.Dispose(); _frame?.Dispose(); _meta?.Dispose(); _noMask?.Dispose(); _mvs?.Dispose(); _searchArgs?.Dispose();
-        _shapes?.Dispose(); _keptInfo?.Dispose(); _narrow?.Dispose();
-        _shapes = _keptInfo = _narrow = null;
+        _shapes?.Dispose(); _keptInfo?.Dispose(); _narrow?.Dispose(); _globalWork?.Dispose();
+        _shapes = _keptInfo = _narrow = _globalWork = null;
         _keptVectors?.Dispose(); _keptVectors = null;
         _keptMaps?.Dispose(); _keptMaps = null;
         _mvsNext?.Dispose(); _costs?.Dispose(); _mvs8?.Dispose(); _mvs8Next?.Dispose(); _costs8?.Dispose(); _modes?.Dispose(); _modeScratch?.Dispose();

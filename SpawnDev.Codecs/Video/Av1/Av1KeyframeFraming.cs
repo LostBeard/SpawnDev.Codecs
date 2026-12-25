@@ -118,9 +118,12 @@ internal enum Av1BetweenKind
 /// <param name="EarlierVectors">The vectors of earlier frames are among those that a block predicts its own from (use_ref_frame_mvs): not with fixed probabilities either.</param>
 /// <param name="Kind">What kind of frame it is.</param>
 /// <param name="Resilient">Nothing of another frame but its picture is needed to read it (error_resilient_mode); so it is with fixed probabilities and in a switch frame anyway.</param>
+/// <param name="Models">How the picture moves against its references (null: not at all).</param>
+/// <param name="ModelsBefore">How that of the frame did whose probabilities it goes on from: what its own are coded against.</param>
 /// <param name="OwnProbabilities">What it leaves its probabilities as is not kept with it (disable_frame_end_update_cdf): the frames after it can be read before it is.</param>
 internal readonly record struct Av1InterSyntax(bool HighPrecision = false, int Filter = 0, Av1FrameSlots Slots = default, bool Pairs = false, bool AllTypes = false, bool Overlaps = false, bool SkipModes = false,
-    bool SelectTransforms = false, bool Warps = false, bool EarlierVectors = false, Av1BetweenKind Kind = Av1BetweenKind.Inter, bool Resilient = false, bool OwnProbabilities = false);
+    bool SelectTransforms = false, bool Warps = false, bool EarlierVectors = false, Av1BetweenKind Kind = Av1BetweenKind.Inter, bool Resilient = false, bool OwnProbabilities = false,
+    Av1GlobalModels? Models = null, Av1GlobalModels? ModelsBefore = null);
 
 /// <summary>The probabilities a frame is coded with.</summary>
 internal enum Av1Probabilities
@@ -632,7 +635,7 @@ internal static class Av1KeyframeFraming
     /// <see cref="BuildSequenceHeaderConfig"/> (no order hints, no frame ids, force_integer_mv = 0 with
     /// screen content tools or without): shown or hidden, with fixed probabilities error_resilient_mode = 1 (primary_ref_frame NONE: the default CDFs, as
     /// the frame's disable_cdf_update keeps them), its references and the one slot it refreshes as <paramref name="syntax"/> names them,
-    /// one reference a block or two, vectors and interpolation filters as <paramref name="syntax"/> says, plain, overlapped or warped block motion as it says, identity global motion.
+    /// one reference a block or two, vectors and interpolation filters as <paramref name="syntax"/> says, plain, overlapped or warped block motion as it says, and its global motion.
     /// </summary>
     private static (byte[] Bytes, int TileFieldsAt) BuildInterUncompressedHeader(
         Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles, Av1FilterLevels filter = default,
@@ -696,7 +699,7 @@ internal static class Av1KeyframeFraming
         if (sh.EnableOrderHint & syntax.Pairs) bw.WriteFlag(syntax.SkipModes);
         if (!resilient & !intra & sh.EnableWarpedMotion) bw.WriteFlag(syntax.Warps);   // allow_warped_motion: not where error resilient
         bw.WriteFlag(!syntax.AllTypes);                 // reduced_tx_set
-        for (int rf = 0; rf < 7 & !intra; rf++) bw.WriteFlag(false);   // is_global (LAST .. ALTREF): IDENTITY
+        if (!intra) (syntax.Models ?? Av1GlobalModels.None).Write(bw, (resilient ? null : syntax.ModelsBefore) ?? Av1GlobalModels.None);   // global_motion_params
         if (sh.FilmGrainParamsPresent) Av1FilmGrainSyntax.Write(bw, grain, sh, interFrame: syntax.Kind == Av1BetweenKind.Inter, grainFrom);   // (hidden frames too: they are showable)
         bw.ByteAlign();                                 // byte_alignment() before the tile group (Frame OBU)
         return (bw.ToArray(), tileFieldsAt);
