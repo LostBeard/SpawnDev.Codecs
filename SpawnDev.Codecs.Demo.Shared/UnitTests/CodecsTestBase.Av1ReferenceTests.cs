@@ -26,6 +26,13 @@ public abstract partial class CodecsTestBase
         return Math.Clamp((int)Math.Round(v * most / 255), 0, most);
     }
 
+    /// <summary>A still texture that gets brighter by the same step in every frame: each is the mean of any two that are as far before it as after it. So fine that no vector makes up for the light.</summary>
+    private static int Av1FadingSample(int w, int x, int y, int f, int most)
+    {
+        double v = 100 + 34 * Math.Sin(x * 0.79 + 1.7 * Math.Sin(y * 0.083)) + 28 * Math.Cos(y * 0.71 + 1.3 * Math.Sin(x * 0.061)) + 4 * f;
+        return Math.Clamp((int)Math.Round(v * most / 255), 0, most);
+    }
+
     /// <summary>A smooth picture that moves by (0.75, 0.25) pixels a frame, with noise that is another in every frame.</summary>
     private static int Av1NoisySample(int w, int x, int y, int f, int most)
     {
@@ -115,6 +122,7 @@ public abstract partial class CodecsTestBase
                 ("4:4:4, 10 bits, every tool, two ahead", 208, 146, 80, 4, 2, true, true, 6, Av1NoisySample, Every, deep),
                 ("grey only, two ahead", 208, 146, 80, 4, 2, true, true, 6, Av1NoisySample, Files, grey),
                 ("files' tools, three ahead, no order hints", 330, 190, 100, 8, 3, false, true, 10, Av1NoisySample, Files, default),
+                ("files' tools, three ahead, a fade", 208, 146, 100, 8, 3, false, true, 9, Av1FadingSample, Files, default),
             })
             {
                 string what = $"{w}x{h} q{q}, {name}";
@@ -197,10 +205,11 @@ public abstract partial class CodecsTestBase
                     }
                     for (int f = at + 1; f < frames; f++) await CodeAsync(f, false, 0);   // the rest in its order
 
-                    if (alone == 0) failures.Add($"{what}: no block predicts from a frame ahead alone");
+                    bool fade = name.EndsWith("a fade");   // both sides together are all that its frames need, and nothing is left to code: skip_mode says it
+                    if (alone == 0 && !fade) failures.Add($"{what}: no block predicts from a frame ahead alone");
                     if ((both == 0) == pairs) failures.Add($"{what}: {both} blocks predict from both sides");
-                    if (small == 0 && !name.StartsWith("16x16")) failures.Add($"{what}: no 8x8 block predicts from a frame ahead");
-                    if (!enc.OrderHints & flags > 0 | name.EndsWith("three ahead, older reference") & flags == 0) failures.Add($"{what}: {flags} blocks with skip_mode");
+                    if (small == 0 && !fade && !name.StartsWith("16x16")) failures.Add($"{what}: no 8x8 block predicts from a frame ahead");
+                    if (!enc.OrderHints & flags > 0 | fade & flags == 0) failures.Add($"{what}: {flags} blocks with skip_mode");
                     if (units.Count != frames) failures.Add($"{what}: {units.Count} temporal units, {frames} frames");
                     using var dec = new Av1DecoderGpu(acc);
                     for (int f = 0; f < units.Count; f++)
