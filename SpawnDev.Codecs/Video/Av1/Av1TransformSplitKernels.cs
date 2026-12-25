@@ -175,19 +175,22 @@ internal static class Av1TransformSplitKernels
         int mode = !intra ? 0 : (filter & 1) != 0 ? tab[Av1Tables.FimodeToIntradir + (filter >> 1)] : mi[first + Av1Mi.YMode];
         for (int part = 0; part < w4 * h4; part++)
         {
-            Part(part, w4, out int r4, out int c4);
-            int w = w4 * 4, h = h4 * 4;
+            int w = w4 * 4, h = h4 * 4, r4, c4;
             bool starts;
             if (intra)
             {
-                int parts = w / partW;
+                int parts = w / partW;   // (the block may be 4 wide)
                 r4 = part / parts * (partH >> 2);
                 c4 = part % parts * (partW >> 2);
                 starts = part * partW * partH < w * h;
                 w = partW;
                 h = partH;
             }
-            else starts = Starts(mi[first + (r4 * tile.FrameMiCols + c4) * Av1Mi.Stride + Av1Mi.InterTxSize], r4, c4, ref w, ref h);
+            else
+            {
+                Part(part, w4, out r4, out c4);
+                starts = Starts(mi[first + (r4 * tile.FrameMiCols + c4) * Av1Mi.Stride + Av1Mi.InterTxSize], r4, c4, ref w, ref h);
+            }
             if (starts)
             {
                 int across = w >> 2, down = h >> 2, row = miRow + r4, col = miCol + c4;
