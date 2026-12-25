@@ -634,20 +634,32 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         if (Again(_kernelsLoad)) _kernelsLoad = LoadKernelsAsync();
         if (lossless && Again(_losslessLoad)) _losslessLoad = LoadLosslessAsync();
         bool rectangles = WritesRectangles & !lossless, squares = !WritesRectangles & !lossless;
-        if (TransformTypes & !lossless && Again(_typesLoad)) _typesLoad = LoadTypesAsync();
         if (rectangles && Again(_rectanglesLoad)) _rectanglesLoad = LoadRectanglesAsync();
         if (squares && Again(_squaresLoad)) _squaresLoad = LoadSquaresAsync();
         await _kernelsLoad!;
-        if (TransformTypes & !lossless) await _typesLoad!;
         if (lossless) await _losslessLoad!;
         if (rectangles) await _rectanglesLoad!;
         if (squares) await _squaresLoad!;
         if (KeyFramesOnly) return;
-        bool splits = SplitTransforms & !lossless;
+        bool splits = SplitTransforms & !lossless, types = TransformTypes & !lossless;
+        if (types && Again(_typesLoad)) _typesLoad = LoadTypesAsync();
         if (splits && Again(_splitsLoad)) _splitsLoad = LoadSplitsAsync();
         if (Again(_interLoad)) _interLoad = LoadInterAsync();   // (key frames came first)
         await _interLoad!;
         if (splits) await _splitsLoad!;
+        if (types) await _typesLoad!;
+        if (!lossless) await LoadResidualsAsync();   // loaded already, unless the options changed since
+    }
+
+    /// <summary>The passes for the inter blocks' residual that the options use, but for <see cref="LoadSplitsAsync"/>'s.</summary>
+    private async Task LoadResidualsAsync()
+    {
+        bool loaded = (TransformTypes ? _typedResidual : _residual) != null & (_dropChoose != null | DropLambdaDivisor == 0) & (_price != null | !LargeTransforms);
+        if (SplitTransforms | loaded) return;
+        await KernelLoadBatch.TogetherAsync(_acc,
+            async () => { if (TransformTypes) await LoadTypedResidualAsync(); else await LoadPlainResidualAsync(); },
+            async () => { if (DropLambdaDivisor > 0) await LoadDropChoiceAsync(); },
+            async () => { if (LargeTransforms) await LoadLargePriceAsync(); });
     }
 
     private Task LoadKernelsAsync()
@@ -713,9 +725,28 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         return KernelLoadBatch.TogetherAsync(a,
             async () => _chooseTypes = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 ArrayView<short>, ArrayView<byte>, Av1ResidualArgs>(Av1TransformTypeKernels.ChooseKernel),
-            async () => _typedResidual = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<int>,
-                ArrayView<int>, Av1ResidualArgs>(Av1InterEncodeKernels.TypedResidualKernel));
+            async () => { if (!SplitTransforms) await LoadTypedResidualAsync(); });
     }
+
+    /// <summary>The inter blocks' residual with the DCT alone. This and the next three: not with <see cref="SplitTransforms"/>, which has passes of its own.</summary>
+    private async Task LoadPlainResidualAsync()
+        => _residual ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs>(Av1InterEncodeKernels.ResidualKernel);
+
+    /// <summary>The inter blocks' residual with <see cref="TransformTypes"/>.</summary>
+    private async Task LoadTypedResidualAsync()
+        => _typedResidual ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs>(Av1InterEncodeKernels.TypedResidualKernel);
+
+    /// <summary>Which inter blocks' coefficients are left out.</summary>
+    private async Task LoadDropChoiceAsync()
+        => _dropChoose ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1ResidualArgs>(Av1DropKernels.ChooseKernel);
+
+    /// <summary>What the larger transforms cost.</summary>
+    private async Task LoadLargePriceAsync()
+        => _price ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1LargeTransformArgs, int>(Av1LargeTransformKernels.PriceKernel);
+
+    /// <summary>The choice between one block and four by differences: without <see cref="ShapePrices"/>, and in lossless frames.</summary>
+    private async Task LoadPositionSplitAsync()
+        => _split ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.SplitKernel);
 
     /// <summary>What <see cref="SplitTransforms"/> uses.</summary>
     private Task LoadSplitsAsync()
@@ -781,18 +812,18 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         return KernelLoadBatch.TogetherAsync(a,
             async () => { if (LargeTransforms) await LoadLargeTransformsAsync(); },
             async () => { if (DropLambdaDivisor > 0) await LoadDropAsync(); },
+            async () => await LoadResidualsAsync(),
+            async () => { if (SmallBlocks & !ShapePrices) await LoadPositionSplitAsync(); },
+            async () => { if (SmallBlocks & ShapePrices) await LoadShapesAsync(); },
+            async () => { if (VectorPrices) await LoadVectorChoiceAsync(); },
             async () => _unitMotion = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.UnitMotionKernel),
             async () => _merge = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.MergeKernel),
-            async () => _split = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.SplitKernel),
             async () => _downsample = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int>(Vp9MotionSearchKernels.DownsampleKernel),
             async () => _fullPel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
                 ArrayView<int>, ArrayView<int>>(Vp9MotionSearchKernels.FullPelKernel),
             async () => _predict = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 ArrayView<int>, ArrayView<int>, int>(Av1InterPred.InterPredKernel),
             async () => _luma = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>, int, int, int>(Av1InterEncodeKernels.LumaKernel),
-            async () => _residual = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-                ArrayView<int>, ArrayView<short>, ArrayView<int>, ArrayView<int>,
-                Av1ResidualArgs>(Av1InterEncodeKernels.ResidualKernel),
             async () => _intra = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 Av1FrameSeqEncodeParams, int, int>(TransformedCosts ? Av1InterEncodeKernels.IntraTransformedKernel : Av1InterEncodeKernels.IntraKernel),
             async () => _refine = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
@@ -804,7 +835,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             async () => { if ((OlderReference | FramesAhead > 0) & (CompoundPrediction | ToolPrices)) await LoadPairsAsync(); },
             async () => { if (ToolPrices) await LoadAlternativesAsync(); },
             async () => { if (UsesOrderHints & CompoundPrediction) await LoadSkipModesAsync(); },
-            async () => { if (RectangularBlocks) await LoadHalvesAsync(); },
+            async () => { if (RectangularBlocks & !ShapePrices) await LoadHalvesAsync(); },
             async () => { if (OverlappedBlocks | UsesWarpedMotion) await LoadOverlapAsync(); },
             async () => { if (UsesWarpedMotion) await LoadWarpsAsync(); },
             async () => { if (UsesMasks) await LoadMasksAsync(); },
@@ -1060,8 +1091,6 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         return KernelLoadBatch.TogetherAsync(a,
             async () => _dropGains = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 Av1FrameSeqEncodeParams>(Av1DropKernels.GainsKernel),
-            async () => _dropChoose = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-                ArrayView<byte>, Av1ResidualArgs>(Av1DropKernels.ChooseKernel),
             async () => _dropApply = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 Av1ResidualArgs>(Av1DropKernels.ApplyKernel));
     }
@@ -1076,8 +1105,6 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                 Av1LargeTransformArgs>(Av1LargeTransformKernels.ResidualKernel),
             async () => _transform = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs, int>(Av1LargeTransformKernels.TransformKernel),
             async () => _candidateLevels = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>(Av1LargeTransformKernels.LevelsKernel),
-            async () => _price = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-                ArrayView<byte>, Av1LargeTransformArgs, int>(Av1LargeTransformKernels.PriceKernel),
             async () => _choose = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 Av1LargeTransformArgs>(Av1LargeTransformKernels.ChooseKernel),
             async () => _keep = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>(Av1LargeTransformKernels.KeepKernel),
@@ -1202,7 +1229,11 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         int qDc = DcStep(baseQIndex), qAc = AcStep(baseQIndex);
         bool shapes = SmallBlocks & ShapePrices & baseQIndex > 0;
         if (shapes) await ChooseShapesAsync(qDc, qAc, (int)(choiceStep * SplitSteps));
-        else if (SmallBlocks) _split(new Index1D(checked((int)_mvs!.Length)), _mvs.View, _costs!.View, _mvs8!.View, _costs8!.View, _p, (int)(choiceStep * SplitSteps));
+        else if (SmallBlocks)
+        {
+            await LoadPositionSplitAsync();
+            _split(new Index1D(checked((int)_mvs!.Length)), _mvs.View, _costs!.View, _mvs8!.View, _costs8!.View, _p, (int)(choiceStep * SplitSteps));
+        }
         if (SmallBlocks & RectangularBlocks & baseQIndex > 0 & !shapes)
         {
             await LoadHalvesAsync();
