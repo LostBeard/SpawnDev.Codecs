@@ -253,7 +253,7 @@ public abstract partial class CodecsTestBase
         double lean = Math.Sin(y * 0.021) * 40, at = x + lean - f * 11, bar = at - Math.Floor(at / 90) * 90;
         double v = bar < 34 ? 70 + 30 * Math.Sin(bar * 0.55 + y * 0.31) + 22 * Math.Cos(y * 0.47 - bar * 0.2)
             : 140 + 36 * Math.Sin(x * 0.59 + 2.1 * Math.Sin(y * 0.093)) + 30 * Math.Cos(y * 0.53 + 1.9 * Math.Sin(x * 0.071));
-        return Math.Clamp((int)Math.Round((v + (hash >> 28) - 8) * most / 255), 0, most);
+        return Math.Clamp((int)Math.Round((v + (hash >> 30) - 2) * most / 255), 0, most);
     }
 
     /// <summary>With and without masks between two references: edges and differences are both in use. The frames' other options are what depends on them: halves, filters, overlaps.</summary>
