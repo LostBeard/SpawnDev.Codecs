@@ -374,6 +374,7 @@ internal static class Av1LargeIntraKernels
         {
             int row = miRow + (k >> 3), col = miCol + (k & 7), m = (row * p.FrameMiCols + col) * Av1Mi.Stride;
             mi[m + Av1Mi.BSize] = Block32x32 + 1;
+            mi[m + Av1Mi.Partition] = 0;
             mi[m + Av1Mi.TxSize] = four4 ? 2 : 3;
             mi[m + Av1Mi.InterTxSize] = four4 ? 2 : 3;
             mi[m + Av1Mi.TxType] = four4 ? scratch[lumaAt + 1088 + k] : 0;

@@ -479,6 +479,12 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// </summary>
     internal bool IntraStrips { get; set; }
 
+    /// <summary>
+    /// Three intra blocks where one of 16x16 is: one of 16x8 with two of 8x8 below or above it, or one of 8x16 with two beside it (with 4:2:2 only the former). Of the four ways the one whose blocks
+    /// cost the least in the other partitions is tried. With <see cref="IntraRectangles"/>.
+    /// </summary>
+    internal bool IntraThrees { get; set; }
+
     /// <summary>Whether the blocks of the frame say their transforms' sizes (tx_mode_select).</summary>
     private bool SaysSizes(bool keyFrame) => keyFrame ? _p.BaseQIndex > 0 & UsesDepths : LastSyntax.SelectTransforms;
     private bool UsesDepths => IntraDepths & SplitTransforms & IntraModes & PricesIntra & IntraTrim;
@@ -487,7 +493,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private bool _keyFrameSizes;
 
     /// <summary>
-    /// With <see cref="Intra4x4"/> or <see cref="IntraStrips"/>: a wave of intra blocks is six launches, one for each size and 8x8 block (eight with <see cref="IntraRectangles"/>, thirteen with
+    /// With <see cref="Intra4x4"/> or <see cref="IntraStrips"/>: a wave of intra blocks is six launches, one for each size and 8x8 block (eight with <see cref="IntraRectangles"/>, fourteen with
     /// <see cref="IntraStrips"/>), instead of one: shorter ones, the same choice.
     /// </summary>
     internal bool IntraStepByStep { get; init; }
@@ -1908,7 +1914,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             | (palettes ? Av1InterEncodeKernels.WithPalette : 0) | (prices ? Av1InterEncodeKernels.WithPrices : 0) | (keyFrame ? Av1InterEncodeKernels.KeyFrame : 0)
             | (below8 ? Av1InterEncodeKernels.WithIntra4x4 : 0) | (IntraTypes ? Av1InterEncodeKernels.WithTypes : 0)
             | (PricesIntra & IntraTrim ? Math.Clamp(IntraRunners, 0, Av1InterEncodeKernels.MostRunners) << Av1InterEncodeKernels.RunnersShift : 0)
-            | (strips ? Av1InterEncodeKernels.WithIntraStrips : 0)
+            | (strips ? Av1InterEncodeKernels.WithIntraStrips : 0) | (halves & IntraThrees ? Av1InterEncodeKernels.WithIntraThrees : 0)
             | (UsesDepths & SaysSizes(keyFrame) ? Av1InterEncodeKernels.WithDepths : 0) | (BelowLeft ? Av1InterEncodeKernels.WithBelowLeft : 0) | (prices & IntraTrim ? Av1InterEncodeKernels.WithTrim : 0) | (halves ? Av1InterEncodeKernels.WithIntraHalves : 0);
         // with blocks of 32x32 the waves go by those: each one's four positions, then whether it is one block instead
         bool large = keyFrame & UsesLargeIntra;
@@ -1930,7 +1936,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                 for (args.Quarter = large ? 1 : 0; args.Quarter < (large ? 5 : 1); args.Quarter++)
                     for (int step = 0, next; step < Av1InterEncodeKernels.IntraSteps; step = next)
                     {
-                        // step by step: the 16x16 block, both kinds of halves, the strips, each 8x8 block as one and in two, in two and in four, the choice
+                        // step by step: the 16x16 block, both kinds of halves, the strips, each 8x8 block as one and in two, in two and in four, two of the three blocks, the third and the choice
                         args.FirstStep = step;
                         args.LastStep = !((below8 | strips) & IntraStepByStep) ? Av1InterEncodeKernels.IntraSteps : step == 0 ? 1
                             : Math.Min(step + (step < Av1InterEncodeKernels.FirstQuarter | strips ? 2 : 4), Av1InterEncodeKernels.IntraSteps);
@@ -2479,6 +2485,20 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                 if ((mi[m + Av1Mi.FilterIntra] & 1) != 0) n[5]++;
                 if (mi[m + Av1Mi.YMode] is >= 1 and <= 8) n[6]++;
                 if (mi[m + Av1Mi.InterTxSize] != Av1LargeTransformKernels.TxOf(kind == 0 ? 16 : kind == 2 ? 8 : 4, kind == 1 ? 16 : kind == 3 ? 8 : 4)) n[7]++;
+            }
+        return n;
+    }
+
+    /// <summary>The intra 16x16 positions of the last frame in three blocks: with the large one below, above, on the right and on the left of the others (diagnostics).</summary>
+    internal async Task<int[]> CountIntraThreesAsync()
+    {
+        int[] mi = await ReadModeInfoAsync();
+        var n = new int[4];
+        for (int row = 0; row < _p.FrameMiRows; row += 4)
+            for (int col = 0; col < _p.FrameMiCols; col += 4)
+            {
+                int m = (row * _p.FrameMiCols + col) * Av1Mi.Stride, partition = mi[m + Av1Mi.Partition];
+                if (mi[m + Av1Mi.RefFrame] == 0 && partition != 0) n[partition - Av1InterEncodeKernels.PartitionHorizontalA]++;
             }
         return n;
     }

@@ -97,7 +97,7 @@ public abstract partial class CodecsTestBase
                 var files = new List<byte[]>[2];
                 for (int steps = 0; steps < 2; steps++)
                 {
-                    using var enc = new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = true, FilterIntra = true, IntraPrices = true, Intra4x4 = below8, IntraRectangles = halves, IntraStrips = strips, IntraStepByStep = steps != 0 };
+                    using var enc = new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = true, FilterIntra = true, IntraPrices = true, Intra4x4 = below8, IntraRectangles = halves, IntraStrips = strips, IntraThrees = strips, IntraStepByStep = steps != 0 };
                     files[steps] = new List<byte[]>();
                     for (int f = 0; f < 2; f++)
                     {
