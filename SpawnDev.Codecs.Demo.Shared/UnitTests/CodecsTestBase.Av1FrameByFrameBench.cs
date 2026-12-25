@@ -17,6 +17,7 @@ using ILGPU.Runtime;
 using SpawnDev.Codecs.Video;
 using SpawnDev.Codecs.Video.Av1;
 using SpawnDev.Codecs.Video.Av1.Decoder;
+using SpawnDev.ILGPU;
 using SpawnDev.UnitTesting;
 using static SpawnDev.Codecs.Demo.Shared.UnitTests.TestHelpers;
 
