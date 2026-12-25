@@ -93,6 +93,10 @@ internal static class Av1Tables
     public const int ObmcMask = 511867;
     public const int WarpedFilter = 511994;
     public const int DivLut = 513538;
+    public const int QmSizeAt = 513795;
+    public const int QmInverse = 513814;
+    /// <summary>Entries of the matrices of one level and kind of plane.</summary>
+    public const int QmLength = 3344;
     /// <summary>Entries of the packed data.</summary>
-    public const int Total = 513795;
+    public const int Total = 614134;
 }

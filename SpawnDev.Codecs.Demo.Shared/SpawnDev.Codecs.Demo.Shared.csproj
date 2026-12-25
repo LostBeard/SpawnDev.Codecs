@@ -95,6 +95,10 @@
 		<EmbeddedResource Include="TestData\Vp8Conformance\*" Exclude="TestData\Vp8Conformance\SOURCES.md" />
 		<!-- AV1 decoder: libaom's AV1 test vectors + per-frame MD5s (TestData/Av1Conformance/SOURCES.md) -->
 		<EmbeddedResource Include="TestData\Av1Conformance\*" Exclude="TestData\Av1Conformance\SOURCES.md" />
+		<!-- AV1 decoder: inter blocks with transforms of several sizes (TestData/Av1Uneven/SOURCES.md) -->
+		<EmbeddedResource Include="TestData\Av1Uneven\*" Exclude="TestData\Av1Uneven\SOURCES.md" />
+		<!-- AV1 with quantizer matrices, against libdav1d: scripts/video/make_av1_matrix_fixtures.py -->
+		<EmbeddedResource Include="TestData\Av1Matrix\*" />
 		<!-- SVT-AV1 MP4 clips as ComfyUI's SaveVideo writes AV1 (svt/README.md) + aomdec's per-picture MD5s -->
 		<EmbeddedResource Include="TestData\Av1Conformance\svt\*.mp4;TestData\Av1Conformance\svt\*.md5" />
 		<EmbeddedResource Include="TestData\Vp9ComfyUI\*" />
