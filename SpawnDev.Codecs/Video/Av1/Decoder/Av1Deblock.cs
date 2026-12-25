@@ -62,11 +62,14 @@ internal static class Av1Deblock
 
     private static int Clamp63(int v) => v < 0 ? 0 : (v > 63 ? 63 : v);
 
-    /// <summary>get_transform_size of a plane at the cell <paramref name="m"/> (intra: the block's; chroma: its max uv size).</summary>
+    /// <summary>
+    /// get_transform_size of a plane at the cell <paramref name="m"/>: luma's is the block's, of inter blocks with coefficients that of the transform at the cell (their parts can differ in
+    /// size), chroma's the largest that fits.
+    /// </summary>
     private static int TxSizeAt(ArrayView<int> st, ArrayView<int> mi, ArrayView<int> tab, int m, int plane, int ssx, int ssy)
     {
         if (st[Av1FrameMeta.Lossless + mi[m + Av1Mi.Segment]] != 0) return 0;
-        if (plane == 0) return mi[m + Av1Mi.TxSize];
+        if (plane == 0) return mi[m + (mi[m + Av1Mi.RefFrame] > 0 & mi[m + Av1Mi.Skip] == 0 ? Av1Mi.InterTxSize : Av1Mi.TxSize)];
         int bsize = mi[m + Av1Mi.BSize] - 1;
         return Av1ParseKernels.AdjustedTxSize(T(tab, Av1Tables.MaxTxsizeRectLookup, T(tab, Av1Tables.SsSizeLookup, bsize * 4 + ssx * 2 + ssy)));
     }

@@ -37,6 +37,9 @@
 - **FIXED: `VorbisHeaderPackBuilder.BuildSetupPacketBytes` left out which channels are coupled**, so that no decoder could read the header of a stereo setup. (The library's encoders do not use it for stereo.)
 - **NEW: `AudioLoaderGpu` plays the codecs of telephones**: G.726 at 16 to 40 kbit/s (also G.721 and G.723's), G.722 and GSM 06.10 in WAV, Wave64, AU, AIFC, CAF and Matroska, bare `.gsm`
   files, Yamaha's ADPCM, and Microsoft's and IMA's ADPCM in CAF; in WAV, Wave64 and Matroska also the ADPCM of Dialogic (OKI), Creative, the Xbox and Duck (DK3, DK4). Sample for sample as the ITU's test sequences and libgsm have it, and in parallel though such a stream has no places to begin at.
+- **FIXED: the AV1 decoder filtered some edges within inter blocks by the wrong size** (`Av1DecoderGpu`, `VideoLoaderGpu`, AVIF animations): in blocks whose transforms have more than one size,
+  which slow encoder settings write now and then, the loop filter took the size of the last one for all. Such a picture came out slightly wrong, and those after it that refer to it. None
+  of libaom's test vectors has such a block; two files that do are among the tests now.
 - **FIXED: the MD5 of a FLAC file's samples took far too long, and up to 1.2 s in one launch** (`FlacEncoderGpu`, `FlacDecoderGpu`; Radeon RX 590:
   284 us for each 64 bytes, eight such launches in one submission; Windows resets a GPU that works about 2 s on one). The digest is one
   chain, so one thread computes it, and that thread also gathered every byte, with a 64-bit division each. Now many threads prepare the message and

@@ -804,8 +804,9 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>
-    /// Inter blocks whose transform is split unevenly, one part of 16x16 and three of 8x8 for example: the loop filter goes by the size of each part (libaom's get_transform_size,
-    /// inter_tx_size). One conformance vector whose frames have such blocks beside filter levels above 0 gives libaom's pictures.
+    /// Inter blocks whose transform is split unevenly, one part of 16x16 and four of 8x8 for example: the loop filter goes by the size of each part (libaom's get_transform_size,
+    /// inter_tx_size). None of the conformance vectors has such a block, so these are two files of libaom's with large blocks (TestData/Av1Uneven/SOURCES.md), and the pictures those that
+    /// dav1d and libaom both decode.
     /// </summary>
     [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
     public async Task Av1Decoder_UnevenTransformSplits_AreFilteredByTheirSizes()
@@ -814,31 +815,36 @@ public abstract partial class CodecsTestBase
         RequireFeatures(acc, SerialStreamKernels);
         try
         {
-            var v = Av1Vectors().First(x => x.Name.Contains("quantizer-32"));
             using var dec = new SpawnDev.Codecs.Video.Av1.Decoder.Av1DecoderGpu(acc);
             var failures = new List<string>();
-            int i = 0, uneven = 0, inter = 0, filtered = 0;
-            await foreach (var pic in dec.DecodeFileAsync(ReadEmbedded(Av1VectorPrefix + v.Name)))
+            foreach (string name in new[] { "uneven16.ivf", "uneven32_10bit.ivf" })
             {
-                int[] state = await dec.Pipeline.State.CopyToHostAsync();
-                int cols = state[Av1FrameMeta.MiCols], rows = state[Av1FrameMeta.MiRows];
-                int[] mi = await dec.Pipeline.ModeInfo.SubView(0, (long)rows * cols * Av1Mi.Stride).CopyToHostAsync();
-                if (state[Av1FrameMeta.LfLevel] != 0 | state[Av1FrameMeta.LfLevel + 1] != 0) filtered++;
-                var sizes = new Dictionary<int, HashSet<int>>();
-                for (int m = 0; m < mi.Length; m += Av1Mi.Stride)
-                    if (mi[m + Av1Mi.RefFrame] > 0 & mi[m + Av1Mi.Skip] == 0)
-                    {
-                        if (!sizes.TryGetValue(mi[m + Av1Mi.Origin], out var set)) sizes[mi[m + Av1Mi.Origin]] = set = new HashSet<int>();
-                        set.Add(mi[m + Av1Mi.InterTxSize]);
-                    }
-                inter += sizes.Count;
-                uneven += sizes.Values.Count(s => s.Count > 1);
-                if (Md5Hex(pic.Planes) != v.Frames[i].Md5) failures.Add($"{v.Name} picture {i + 1}: MD5 differs");
-                i++;
+                const string prefix = "SpawnDev.Codecs.Demo.Shared.TestData.Av1Uneven.";
+                string[] expected = System.Text.Encoding.ASCII.GetString(ReadEmbedded(prefix + name + ".md5")).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                int i = 0, uneven = 0, inter = 0, filtered = 0;
+                await foreach (var pic in dec.DecodeFileAsync(ReadEmbedded(prefix + name)))
+                {
+                    int[] state = await dec.Pipeline.State.CopyToHostAsync();
+                    int cols = state[Av1FrameMeta.MiCols], rows = state[Av1FrameMeta.MiRows];
+                    int[] mi = await dec.Pipeline.ModeInfo.SubView(0, (long)rows * cols * Av1Mi.Stride).CopyToHostAsync();
+                    if (state[Av1FrameMeta.LfLevel] != 0 | state[Av1FrameMeta.LfLevel + 1] != 0) filtered++;
+                    var sizes = new Dictionary<int, HashSet<int>>();
+                    for (int m = 0; m < mi.Length; m += Av1Mi.Stride)
+                        if (mi[m + Av1Mi.RefFrame] > 0 & mi[m + Av1Mi.Skip] == 0)
+                        {
+                            if (!sizes.TryGetValue(mi[m + Av1Mi.Origin], out var set)) sizes[mi[m + Av1Mi.Origin]] = set = new HashSet<int>();
+                            set.Add(mi[m + Av1Mi.InterTxSize]);
+                        }
+                    inter += sizes.Count;
+                    uneven += sizes.Values.Count(s => s.Count > 1);
+                    if (i < expected.Length && Md5Hex(pic.Planes) != expected[i]) failures.Add($"{name} picture {i + 1}: MD5 differs");
+                    i++;
+                }
+                Console.WriteLine($"[report] {acc.AcceleratorType}: {name}: {i} pictures, {filtered} filtered; {inter} inter blocks with coefficients, {uneven} of them with transforms of more than one size");
+                if (i != expected.Length) failures.Add($"{name}: {i} pictures, not {expected.Length}");
+                if (uneven == 0 || filtered == 0) failures.Add($"{name}: no block with transforms of more than one size in a filtered frame");
             }
-            Console.WriteLine($"[report] {acc.AcceleratorType}: {v.Name}: {i} pictures, {filtered} filtered; {inter} inter blocks with coefficients, {uneven} of them with transforms of more than one size");
             NoFailures(failures);
-            True(uneven > 0 && filtered > 0, "no block with transforms of more than one size in a filtered frame");
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
