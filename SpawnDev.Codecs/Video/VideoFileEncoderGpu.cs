@@ -557,13 +557,13 @@ public sealed class VideoFileEncoderGpu : IDisposable
             if (options.VideoTwoPass)
             {
                 // what each frame needs, at quantizers near the final ones: one pass for the average alone, its frames thrown away
-                var first = new VideoRateControl(bitrate, fps, frameCount, keyInterval, pixels, steps, finest);
+                var first = new VideoRateControl(bitrate, fps, frameCount, keyInterval, pixels, steps, finest, keyFiner: RateKeyStepRatio);
                 await VideoAsync(first, measure: true);
                 LastVideoPasses.Add(first.Log);
-                planFrom = (log, exponent) => new VideoTwoPassRateControl(bitrate, fps, frameCount, keyInterval, pixels, steps, finest, options.VideoBufferSeconds, log, exponent);
+                planFrom = (log, exponent) => new VideoTwoPassRateControl(bitrate, fps, frameCount, keyInterval, pixels, steps, finest, options.VideoBufferSeconds, log, exponent, RateKeyStepRatio);
                 rate = planFrom(first.Log, VideoRateControl.UsualExponent);
             }
-            else rate = new VideoRateControl(bitrate, fps, frameCount, keyInterval, pixels, steps, finest, options.VideoBufferSeconds);
+            else rate = new VideoRateControl(bitrate, fps, frameCount, keyInterval, pixels, steps, finest, options.VideoBufferSeconds, keyFiner: RateKeyStepRatio);
         }
         var packets = await VideoAsync(rate, measure: false);
         if (rate != null) LastVideoPasses.Add(rate.Log);
@@ -607,6 +607,15 @@ public sealed class VideoFileEncoderGpu : IDisposable
     /// frame, as <see cref="VideoFileEncodeOptions.QIndex"/> says.
     /// </summary>
     internal double KeyStepRatio = 1;
+
+    /// <summary>
+    /// VP8 and VP9: how many times finer the quantizer step of an inter frame is that becomes the golden frame, which the frames after it are predicted from, too. 1: as any other.
+    /// libvpx's VP9 encoder takes 2 (and 4 for key frames) at every crf.
+    /// </summary>
+    internal double GoldenStepRatio = 1;
+
+    /// <summary>With a bitrate: <see cref="KeyStepRatio"/>.</summary>
+    internal double RateKeyStepRatio = VideoRateControl.UsualKeyFiner;
 
     /// <summary>A later picture's hidden frame: alt-ref for the frames up to it, nothing else.</summary>
     private static readonly Vp8FrameOptions HiddenAltRef = new() { Show = false, RefreshLast = false, RefreshAltRef = true };
@@ -790,6 +799,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         int interQ = q, fixedKeyQ = q;
         while (rate == null && fixedKeyQ > (vp8 ? 0 : 1) && steps[interQ] > steps[fixedKeyQ] * KeyStepRatio) fixedKeyQ--;
         int InterQuantizer() => rate?.Next(key: false) ?? interQ;
+        int InterQuantizerOf(bool golden) => Av1FramesAhead.AtRatio(steps, InterQuantizer(), golden ? 1 / GoldenStepRatio : 1);
         bool undo = (altInterval != 0 && !vp8) || (vp8Options.VideoBufferSeconds != null && !measure);   // VP9: a hidden frame behind a scene cut is taken back
         LastFramesAgain = 0;
         if (vp8) _vp8!.KeepUndo = undo;
@@ -905,7 +915,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
                     bool golden = ++sinceGolden >= _vp8!.GoldenInterval;
                     _vp8.Frame = altInterval == 0 ? null : new() { AltRefSignBias = k <= altAt, RefreshGolden = golden };
                     if (golden) sinceGolden = 0;
-                    if (!key) q = InterQuantizer();
+                    if (!key) q = InterQuantizerOf(golden);
                     n = key ? 0 : await _vp8.EncodeFrameAsync(y.View, u.View, v.View, width, height, q, output.View);
                     if (!key && planned == null && n > KeyBytesAt(q)) key = true;
                     if (!key) (n, q) = await FitAsync(n, q, at => _vp8.EncodeFrameAsync(y.View, u.View, v.View, width, height, at, output.View), _vp8.UndoFrame);
@@ -926,7 +936,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
                     if (golden) sinceGolden = 0;
                     async Task<int> Vp9FrameAsync(bool asKey, int at) =>
                         (await _vp9!.EncodeFrameAsync(y.View, u.View, v.View, width, height, output.View, at, forceKeyFrame: asKey)).Length;
-                    if (!key) q = InterQuantizer();
+                    if (!key) q = InterQuantizerOf(golden);
                     n = key ? 0 : await Vp9FrameAsync(false, q);
                     if (!key && planned == null && (n == 0 || n > KeyBytesAt(q))) key = true;   // a scene cut
                     if (!key)

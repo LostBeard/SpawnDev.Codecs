@@ -9,7 +9,8 @@
 // against ffmpeg's encoder: the average difference in bytes at the same luma PSNR.
 //
 // The clips are those of the VP8 bench without their colour, so that both sides get exactly the same pictures. VIDEO_BENCH_CLIP: a video of one's own;
-// VIDEO_BENCH_FRAMES: its first frames (default 30, one key frame); VIDEO_BENCH_KEYRATIOS (default 1,2,4,5); VIDEO_BENCH_ONLY: a part of the clips' names.
+// VIDEO_BENCH_FRAMES: its first frames (default 30, one key frame); VIDEO_BENCH_KEYRATIOS (default 1,2,4,5,4/2;
+// what follows a / is VideoFileEncoderGpu.GoldenStepRatio, which AV1 files have no use for); VIDEO_BENCH_ONLY: a part of the clips' names.
 // A desktop test stops at 300 s: one clip and fewer ratios a run on a slow accelerator.
 
 using System.Globalization;
@@ -43,8 +44,9 @@ public abstract partial class CodecsTestBase
         try
         {
             int count = int.Parse(Environment.GetEnvironmentVariable("VIDEO_BENCH_FRAMES") ?? "30", CultureInfo.InvariantCulture);
-            var ratios = (Environment.GetEnvironmentVariable("VIDEO_BENCH_KEYRATIOS") ?? "1,2,4,5").Split(',', StringSplitOptions.RemoveEmptyEntries)
-                .Select(s => double.Parse(s, CultureInfo.InvariantCulture)).ToList();
+            var ratios = (Environment.GetEnvironmentVariable("VIDEO_BENCH_KEYRATIOS") ?? "1,2,4,5,4/2").Split(',', StringSplitOptions.RemoveEmptyEntries)
+                .Select(s => s.Split('/').Select(r => double.Parse(r, CultureInfo.InvariantCulture)).ToArray()).Select(r => (Key: r[0], Golden: r.Length > 1 ? r[1] : 1))
+                .Where(r => codec != VideoCodec.Av1 || r.Golden == 1).ToList();
             string only = Environment.GetEnvironmentVariable("VIDEO_BENCH_ONLY") ?? "";
             int[] crfs = { 15, 24, 32, 41, 50 };
             int[] indices = codec == VideoCodec.Vp8 ? new[] { 8, 24, 45, 75, 110 } : new[] { 40, 80, 120, 165, 210 };
@@ -86,9 +88,10 @@ public abstract partial class CodecsTestBase
 
                 List<(double Bytes, double Psnr)>? same = null;
                 using var encoder = new VideoFileEncoderGpu(acc);
-                foreach (double ratio in ratios)
+                foreach (var ratio in ratios)
                 {
-                    encoder.KeyStepRatio = ratio;
+                    encoder.KeyStepRatio = ratio.Key;
+                    encoder.GoldenStepRatio = ratio.Golden;
                     var curve = new List<(double Bytes, double Psnr)>();
                     string detail = "";
                     var clock = new System.Diagnostics.Stopwatch();
@@ -117,7 +120,7 @@ public abstract partial class CodecsTestBase
                         double bytes = Math.Exp(Math.Log(curve[k - 1].Bytes) * (1 - t) + Math.Log(curve[k].Bytes) * t);
                         at.Add($"crf {crfs[i]}: step {step:F1}, {step / Step(IndexOfCrf(crfs[i])):F2} of the crf's, {100 * (bytes / reference[i].Bytes - 1):+0;-0;0} % B{(t is < -0.1 or > 1.1 ? " (extrapolated)" : "")}");
                     }
-                    Console.WriteLine($"[report] key frames {ratio.ToString(CultureInfo.InvariantCulture)} times finer: BD-rate {BdRate(same, curve):+0.0;-0.0;0.0} % against {ratios[0].ToString(CultureInfo.InvariantCulture)}, " +
+                    Console.WriteLine($"[report] key frames {FormattableString.Invariant($"{ratio.Key} times finer, golden frames {ratio.Golden}")}: BD-rate {BdRate(same, curve):+0.0;-0.0;0.0} % against {FormattableString.Invariant($"{ratios[0].Key} and {ratios[0].Golden}")}, " +
                         $"{BdRate(reference, curve):+0.0;-0.0;0.0} % against ffmpeg, {clock.Elapsed.TotalMilliseconds / clip.Count / indices.Length:F0} ms a frame; same quality as {string.Join("; ", at)}; measured{detail}");
                 }
             }

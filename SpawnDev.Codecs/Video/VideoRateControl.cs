@@ -24,7 +24,7 @@ internal class VideoRateControl
     /// <summary>How fast a frame's bytes fall with its step, where nothing was measured.</summary>
     public const double UsualExponent = 1.2;
     /// <summary>A key frame's step is this much finer than the inter frames': its error stays in every frame predicted from it.</summary>
-    protected const double KeyFiner = 1.25;
+    public const double UsualKeyFiner = 1.25;
     /// <summary>The most the step changes from one inter frame to the next.</summary>
     private const double LargestChange = 1.3;
 
@@ -49,12 +49,14 @@ internal class VideoRateControl
     /// <param name="finest">The smallest quantizer index to use: content that needs fewer bytes than the bitrate allows gets no finer one.</param>
     /// <param name="bufferSeconds">The player's buffer in seconds of <paramref name="bitrate"/>. Null: none, only the average counts.</param>
     /// <param name="exponent">How fast a frame's bytes fall with its step.</param>
+    /// <param name="keyFiner">How many times finer a key frame's step is than the inter frames'.</param>
     public VideoRateControl(long bitrate, double framesPerSecond, int frames, int keyInterval, long pixels, IEnumerable<double> steps, int finest, double? bufferSeconds = null,
-        double exponent = UsualExponent)
+        double exponent = UsualExponent, double keyFiner = UsualKeyFiner)
     {
         if (bufferSeconds is <= 0) throw new ArgumentOutOfRangeException(nameof(bufferSeconds), "The buffer must hold something.");
         if (bitrate < 1) throw new ArgumentOutOfRangeException(nameof(bitrate), "The bitrate must be positive.");
         Exponent = exponent;
+        KeyFiner = keyFiner;
         _steps = steps.ToArray();
         _finest = finest;
         _frames = frames;
@@ -66,6 +68,7 @@ internal class VideoRateControl
     }
 
     protected double Exponent { get; }
+    protected double KeyFiner { get; }
     protected double[] Steps => _steps;
     protected int Finest => _finest;
     protected double FrameBytes => _frameBytes;
