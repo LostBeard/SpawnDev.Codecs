@@ -43,8 +43,9 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>
-    /// The same noise on a picture that stands still, before which a pattern moves by (3, 1) pixels a frame. No vector points between pixels, where the filters would take most of the noise out of
-    /// a single reference: the mean of two has half of it, and that must show.
+    /// The same noise on a picture that stands still, before which a pattern moves by (3, 1) pixels a frame. The mean of two references has half of their noise. So does one reference alone, or
+    /// less, at a vector that points between pixels (the picture is smooth, half a pixel costs little): the regular filter leaves 53 % of the noise at half a pixel both ways, the smooth one 13 %.
+    /// So the mean saves up to 0.14 bits a value where there is the regular filter only, and 0.04 where a block can have the smooth one, which its vectors and modes cost again.
     /// </summary>
     private static int Av1StillNoisySample(int w, int x, int y, int f, int most)
     {
@@ -81,12 +82,12 @@ public abstract partial class CodecsTestBase
     /// <summary>An older reference, against the last frame alone: blocks of both sizes take it as soon as it is another frame than the last, and the frames get smaller by it.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_OlderReference_DecodesToTheReconstruction()
-        => Av1ReferencesAsync("an older reference", Av1ReturningSample, (enc, on) => enc.OlderReference = on, 1, 0.95);
+        => Av1ReferencesAsync("an older reference", Av1ReturningSample, (enc, on) => enc.OlderReference = on, 1, 0.95, 0.95);
 
-    /// <summary>The mean of both references, against either alone.</summary>
+    /// <summary>The mean of both references, against either alone. With one filter it must save bytes, with the files' tools it must not cost any to speak of (<see cref="Av1StillNoisySample"/>).</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_CompoundPrediction_DecodesToTheReconstruction()
-        => Av1ReferencesAsync("the mean of two", Av1StillNoisySample, (enc, on) => { enc.OlderReference = true; enc.CompoundPrediction = on; }, 3, 0.99);
+        => Av1ReferencesAsync("the mean of two", Av1StillNoisySample, (enc, on) => { enc.OlderReference = true; enc.CompoundPrediction = on; }, 3, 1.003, 0.97);
 
     /// <summary>
     /// Frames coded ahead of their turn, hidden until it comes: one after so many frames, and with two or three places one in the middle of what is left, and so on. In several formats
@@ -407,9 +408,9 @@ public abstract partial class CodecsTestBase
     /// <summary>
     /// With and without an option (<paramref name="set"/>), in several formats and with several sets of tools: every frame decodes to the encoder's reconstruction, in our decoder and in
     /// ffmpeg's; blocks use it (<paramref name="kind"/>: where CountReferencesAsync has them) in the frames that can, and only there; the inter frames have less than
-    /// <paramref name="limit"/> of the bytes; and a frame that is taken back is coded again as it was.
+    /// <paramref name="limit"/> of the bytes (<paramref name="plainLimit"/> with 16x16 blocks and one filter); and a frame that is taken back is coded again as it was.
     /// </summary>
-    private async Task Av1ReferencesAsync(string option, Func<int, int, int, int, int, int> picture, Action<Av1InterFrameEncoderGpu, bool> set, int kind, double limit)
+    private async Task Av1ReferencesAsync(string option, Func<int, int, int, int, int, int> picture, Action<Av1InterFrameEncoderGpu, bool> set, int kind, double limit, double plainLimit)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);
@@ -469,7 +470,8 @@ public abstract partial class CodecsTestBase
                             if (can != (n[kind] != 0)) failures.Add($"{what}: frame {f} has {n[kind]} blocks with {option}");
                             if ((enc.LastSyntax.Slots.Older != enc.LastSyntax.Slots.Last) != (enc.OlderReference && (f - 1) % interval != 0) || enc.LastSyntax.Pairs != (n[3] != 0)) failures.Add($"{what}: frame {f}'s header has {enc.LastSyntax}");
                         }
-                        if (on && small == 0 && !name.StartsWith("16x16")) failures.Add($"{what}: no 8x8 block has {option}");
+                        // (at a coarse step a small block's second vector costs more than the mean saves)
+                        if (on && small == 0 && !name.StartsWith("16x16") && (kind != 3 || q <= 100)) failures.Add($"{what}: no 8x8 block has {option}");
                         string form = $"{what}, {(on ? "with" : "without")} {option}";
                         for (int f = 0; f < frames; f++)
                         {
@@ -484,7 +486,7 @@ public abstract partial class CodecsTestBase
                             if (!recons[f].AsSpan(0, shown[f].Length).SequenceEqual(shown[f])) failures.Add($"{form}, frame {f}: ffmpeg differs from the encoder's reconstruction");
                     }
                     Console.WriteLine($"[report] {acc.AcceleratorType}: {what}: {frames - 1} inter frames of {bytes[0]} B, with {option} (a new older frame every {interval}) of {bytes[1]} B; blocks with it: {string.Join(", ", used)}");
-                    if (bytes[1] >= bytes[0] * limit) failures.Add($"{what}: {bytes[1]} B with {option}, {bytes[0]} B without");
+                    if (bytes[1] >= bytes[0] * (name.StartsWith("16x16") ? plainLimit : limit)) failures.Add($"{what}: {bytes[1]} B with {option}, {bytes[0]} B without");
                 }
                 catch (Exception e) { failures.Add($"{what}: {Cause(e)}"); }
             }
