@@ -178,5 +178,5 @@ internal static class Av1TxRec
     public const int Lossless = 1 << 18;     // the segment is lossless: the 4x4 Walsh-Hadamard
     public const int BlockPred = 1 << 19;    // not a transform block: an inter-intra block's plane (its intra part, blended)
     public const int Mi = 2;                 // the block's mode-info cell (mi_row * stride + mi_col of its top-left)
-    public const int Eob = 3;
+    public const int Eob = 3;                // where its coefficients are (the residual, once it is reconstructed); -1: none
 }

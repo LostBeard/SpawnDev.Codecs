@@ -251,6 +251,17 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// </summary>
     internal List<List<int>>? TileSymbols;
 
+    /// <summary>Tests only: while set, an inter frame adds the luma of its prediction and that before the filters (8-bit samples).</summary>
+    internal List<(string Step, byte[] Luma)>? LumaSteps;
+
+    private async Task KeepLumaAsync(string step)
+    {
+        int[] samples = await Frame.SubView(0, (long)_p.ReconWidth * _p.Height).CopyToHostAsync();
+        var luma = new byte[_p.Width * _p.Height];
+        for (int k = 0; k < luma.Length; k++) luma[k] = (byte)samples[k / _p.Width * _p.ReconWidth + k % _p.Width];
+        LumaSteps!.Add((step, luma));
+    }
+
     /// <summary>With <see cref="SmallBlocks"/>: how much closer, in quantizer steps (the AC step) of luma difference, four blocks have to be than one.</summary>
     internal double SplitSteps = 2;
 
@@ -916,6 +927,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         {
             bool drop = DropLambdaDivisor > 0;
             if (LargeTransforms | drop) (_prediction ??= _acc.Allocate1D<int>(_frameInts)).View.CopyFrom(Frame);
+            if (LumaSteps != null) await KeepLumaAsync("the prediction");
             int positions = checked((int)_mvs!.Length), wave = Math.Min(ResidualWave, positions);
             var pacer = new LaunchPacer(_acc);
             if (LastSyntax.AllTypes) await ChooseTypesAsync(pacer, qDc, qAc);
@@ -933,6 +945,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             _skip(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi!.View, _coefs!.View, _p, _coefStride);
         }
         await DecideModesAsync();   // before the filter, which knows the blocks' sizes
+        if (LumaSteps != null) await KeepLumaAsync("before the filters");
         await FilterAsync();
         if (filtersUsed != null & FrameFilter == null)
         {

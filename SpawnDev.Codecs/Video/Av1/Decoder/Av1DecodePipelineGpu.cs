@@ -81,8 +81,7 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
 
     /// <summary>The mode-info grid of the last parsed frame (MiRows x MiCols cells of <see cref="Av1Mi.Stride"/> ints).</summary>
     public ArrayView1D<int, Stride1D.Dense> ModeInfo => _mi!.View;
-    /// <summary>Of the last parsed frame, by the tiles' states: the dequantized coefficients of its transform blocks, and the blocks (<see cref="Av1TxRec"/>).</summary>
-    internal ArrayView1D<int, Stride1D.Dense> Coefficients => _coef!.View;
+    /// <summary>The last parsed frame's transform blocks (<see cref="Av1TxRec"/>), by the tiles' states.</summary>
     internal ArrayView1D<int, Stride1D.Dense> TransformRecords => _txr!.View;
     /// <summary>The state buffer (frame meta at 0).</summary>
     public ArrayView1D<int, Stride1D.Dense> State => _st!.View;

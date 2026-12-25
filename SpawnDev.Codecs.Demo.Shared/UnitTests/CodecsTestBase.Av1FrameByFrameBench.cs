@@ -7,7 +7,7 @@
 //
 // Reported for each frame: bytes and luma PSNR, ours the levels of its filters, the 16x16 positions that are one block and that are smaller ones, inter and intra, and the blocks with
 // coefficients, and what its bytes are spent on. First of all our own key frame at the same quantizer index as libaom's, with the same account (AV1_BENCH_FLAT=1 makes the two comparable).
-// And what both encoders' frames are made of, counted alike: blocks by size and mode, those without coefficients, levels.
+// And what both encoders' frames are made of, counted alike: blocks by size and mode, those without coefficients, the luma PSNR of either kind.
 // AV1_BENCH_CLIP: a video of one's own, its sides multiples of 8 (a reference has the picture's own layout then); AV1_BENCH_FRAMES (default 4, with the key frame);
 // AV1_BENCH_Q: the quantizer index (default 140, libaom's crf 35); AV1_BENCH_CONFIGS: parts of the configurations' names;
 // AV1_BENCH_SET: more of them, as in CodecsTestBase.Av1EncoderBench.cs.
@@ -83,7 +83,7 @@ public abstract partial class CodecsTestBase
                     for (int f = 0, at = 0; f < clip.Count; at += sizes[f++])
                     {
                         if (await dec.DecodePacketAsync(obu.AsMemory(at, sizes[f]).ToArray()) == null) throw new Exception($"libaom's frame {f} shows no picture");
-                        Console.WriteLine($"[report] libaom, frame {f}: {await Av1FrameContentAsync(dec)}");
+                        Console.WriteLine($"[report] libaom, frame {f}: {await Av1FrameContentAsync(dec, clip[f], shown[f])}");
                     }
 
                 using var start = acc.Allocate1D(shown[0]);
@@ -96,19 +96,21 @@ public abstract partial class CodecsTestBase
                     var (keyY, keyU, keyV) = Vp8BenchPlanes(clip[0], w, h);
                     int keyBytes = (await enc.EncodeKeyFrameAsync(keyY, keyU, keyV, w, h, q, tiles)).Length;
                     Console.WriteLine(FormattableString.Invariant($"[report] {config}, a key frame of its own: {keyBytes} B, {Psnr(0, await enc.ReadReconAsync()):F2} dB; {Av1BytesByGroup(enc.TileSymbols)}"));
-                    Console.WriteLine($"[report] {config}, that key frame: {Av1Blocks(await enc.ReadModeInfoAsync(), (w + 3) >> 2)}; {Av1LevelsOf(enc.TileSymbols)}");
+                    Console.WriteLine($"[report] {config}, that key frame: {Av1Blocks(await enc.ReadModeInfoAsync(), (w + 3) >> 2, clip[0], await enc.ReadReconAsync())}; {Av1LevelsOf(enc.TileSymbols)}");
                     enc.SetReference(start.View, w, h, q, tiles);
                     for (int f = 1; f < clip.Count; f++)
                     {
                         var (y, u, v) = Vp8BenchPlanes(clip[f], w, h);
                         enc.TileSymbols = new();
+                        enc.LumaSteps = new();
                         int bytes = (await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles)).Length;
                         double psnr = Psnr(f, await enc.ReadReconAsync());
                         int[] at = await enc.CountPositionsAsync(), blocks = await enc.CountBlocksAsync(), coded = await enc.CountCodedBlocksAsync();
                         Console.WriteLine(FormattableString.Invariant($"[report] {config}, frame {f}: {bytes} B ({100.0 * bytes / sizes[f] - 100:+0;-0;0} %), {psnr:F2} dB ({psnr - Psnr(f, shown[f]):+0.00;-0.00;0.00}); ")
                             + $"levels {enc.LastFilterLevels.Luma}/{enc.LastFilterLevels.Chroma}, CDEF {(enc.LastCdef is { } c ? string.Join(" ", c.Sets.Select(s => $"{s.YPri}/{s.YSec}")) : "none")}; "
                             + $"positions inter {at[0]} + {at[1]} split, intra {at[2]} + {at[3]} split; blocks 8 to 64: {string.Join(" ", blocks)}, coded {string.Join(" ", coded)}; {Av1BytesByGroup(enc.TileSymbols)}");
-                        Console.WriteLine($"[report] {config}, frame {f}: {Av1Blocks(await enc.ReadModeInfoAsync(), (w + 3) >> 2)}; {Av1LevelsOf(enc.TileSymbols)}");
+                        Console.WriteLine($"[report] {config}, frame {f}, luma: {string.Join(", ", enc.LumaSteps.Select(s => FormattableString.Invariant($"{s.Step} {Psnr(f, s.Luma):F2} dB")))}, after them {psnr:F2} dB");
+                        Console.WriteLine($"[report] {config}, frame {f}: {Av1Blocks(await enc.ReadModeInfoAsync(), (w + 3) >> 2, clip[f], await enc.ReadReconAsync())}; {Av1LevelsOf(enc.TileSymbols)}");
                     }
                 }
             }
@@ -116,30 +118,37 @@ public abstract partial class CodecsTestBase
         finally { ReleaseAccelerator(ctx, acc); }
     }
 
-    /// <summary>What the last frame that <paramref name="dec"/> decoded is made of (<see cref="Av1Blocks"/>), and its levels.</summary>
-    private static async Task<string> Av1FrameContentAsync(Av1DecoderGpu dec)
+    /// <summary>What the last frame that <paramref name="dec"/> decoded is made of (<see cref="Av1Blocks"/>), its transform blocks with coefficients by size, and what its header says of the quantizer and the filters.</summary>
+    private static async Task<string> Av1FrameContentAsync(Av1DecoderGpu dec, byte[] source, byte[] picture)
     {
         var pipe = dec.Pipeline;
         int[] state = await pipe.State.CopyToHostAsync();
         int cols = state[Av1FrameMeta.MiCols], rows = state[Av1FrameMeta.MiRows], tiles = state[Av1FrameMeta.TileCols] * state[Av1FrameMeta.TileRows];
-        int[] mi = await pipe.ModeInfo.SubView(0, (long)rows * cols * Av1Mi.Stride).CopyToHostAsync(), coefficients = await pipe.Coefficients.CopyToHostAsync(), records = await pipe.TransformRecords.CopyToHostAsync();
-        long levels = 0, places = 0, units = 0;
+        int[] mi = await pipe.ModeInfo.SubView(0, (long)rows * cols * Av1Mi.Stride).CopyToHostAsync(), records = await pipe.TransformRecords.CopyToHostAsync();
+        string[] sizes = { "4x4", "8x8", "16x16", "32x32", "64x64", "4x8", "8x4", "8x16", "16x8", "16x32", "32x16", "32x64", "64x32", "4x16", "16x4", "8x32", "32x8", "16x64", "64x16" };
+        var coded = new Dictionary<string, int>();
+        int other = 0;   // luma transform blocks with another type than DCT_DCT
         for (int t = 0; t < tiles; t++)
         {
-            int tile = state[Av1FrameMeta.TileStateAt] + t * Av1TileState.Stride, from = state[tile + Av1TileState.CoefBase], first = state[tile + Av1TileState.TxBase];
-            for (int i = 0; i < state[tile + Av1TileState.CoefCount]; i++) if (coefficients[from + i] != 0) levels++;
+            int tile = state[Av1FrameMeta.TileStateAt] + t * Av1TileState.Stride, first = state[tile + Av1TileState.TxBase];
             for (int i = 0; i < state[tile + Av1TileState.TxCount]; i++)
             {
                 int record = (first + i) * Av1TxRec.Stride;
-                if ((records[record + Av1TxRec.SizeType] & Av1TxRec.NonZero) == 0) continue;
-                units++;
-                places += records[record + Av1TxRec.Eob];
+                int type = records[record + Av1TxRec.SizeType], plane = records[record + Av1TxRec.PlaneRowCol] & 3;
+                if ((type & Av1TxRec.NonZero) == 0) continue;
+                string size = (plane == 0 ? "" : "chroma ") + sizes[type & 255];
+                coded[size] = coded.GetValueOrDefault(size) + 1;
+                if (plane == 0 && ((type >> 8) & 255) != 0) other++;
             }
         }
-        return $"{Av1Blocks(mi, cols)}; {levels} levels among {places} coded places of {units} transform blocks";
+        string Some(int at, int count) => string.Join("/", Enumerable.Range(at, count).Select(k => state[k]));
+        return $"{Av1Blocks(mi, cols, source, picture)}; transform blocks with coefficients: {string.Join(", ", coded.OrderByDescending(c => c.Value).Select(c => $"{c.Key} {c.Value}"))}, {other} of luma not DCT; "
+            + $"quantizer index {state[Av1FrameMeta.BaseQIdx]}, filter levels {Some(Av1FrameMeta.LfLevel, 4)}, sharpness {state[Av1FrameMeta.LfSharpness]}, CDEF of {1 << state[Av1FrameMeta.CdefBits]}: "
+            + $"{Some(Av1FrameMeta.CdefYPri, 1 << state[Av1FrameMeta.CdefBits])} and {Some(Av1FrameMeta.CdefYSec, 1 << state[Av1FrameMeta.CdefBits])}, damping {state[Av1FrameMeta.CdefDamping]}, "
+            + $"restoration {Some(Av1FrameMeta.LrType, 3)}, frame filter {state[Av1FrameMeta.InterpFilterFrame]}, transform mode {state[Av1FrameMeta.TxMode]}, eighths {state[Av1FrameMeta.AllowHp]}";
     }
 
-    /// <summary>The levels a frame's symbols say, as <see cref="Av1FrameContentAsync"/> counts a decoder's: each place up to a transform block's last level has one base symbol.</summary>
+    /// <summary>The levels a frame's symbols say: each place up to a transform block's last level has one base symbol.</summary>
     private static string Av1LevelsOf(List<List<int>> symbols)
     {
         long levels = 0, places = 0, units = 0;
@@ -155,8 +164,8 @@ public abstract partial class CodecsTestBase
         return $"{levels} levels among {places} coded places of {units} transform blocks";
     }
 
-    /// <summary>A frame's blocks from its mode info (<see cref="Av1Mi"/>, the decoder's and the encoder's alike): in shares of its area by size, by what they are predicted with, and without coefficients.</summary>
-    private static string Av1Blocks(int[] mi, int cols)
+    /// <summary>A frame's blocks from its mode info (<see cref="Av1Mi"/>, the decoder's and the encoder's alike): in shares of its area by size, by what they are predicted with, and without coefficients, with the luma PSNR of each kind (8-bit I420, <paramref name="cols"/> * 4 pixels wide).</summary>
+    private static string Av1Blocks(int[] mi, int cols, byte[] source, byte[] picture)
     {
         string[] sizes = { "4x4", "4x8", "8x4", "8x8", "8x16", "16x8", "16x16", "16x32", "32x16", "32x32", "32x64", "64x32", "64x64", "64x128", "128x64", "128x128", "4x16", "16x4", "8x32", "32x8", "16x64", "64x16" };
         string[] modes = { "DC", "V", "H", "D45", "D135", "D113", "D157", "D203", "D67", "SMOOTH", "SMOOTH_V", "SMOOTH_H", "PAETH", "NEAREST", "NEAR", "GLOBAL", "NEW" };
@@ -164,6 +173,8 @@ public abstract partial class CodecsTestBase
         var bySize = new Dictionary<string, int>();
         var byMode = new Dictionary<string, int>();
         var bySkip = new int[2];
+        var error = new double[4];   // intra, inter; + 2: without coefficients
+        var area = new int[4];
         for (int cell = 0; cell < cells; cell++)
         {
             int m = cell * Av1Mi.Stride, mode = mi[m + Av1Mi.YMode], angle = (mi[m + Av1Mi.AngleDelta] & 15) - 3;
@@ -174,6 +185,13 @@ public abstract partial class CodecsTestBase
             bySize[size] = bySize.GetValueOrDefault(size) + 1;
             byMode[kind] = byMode.GetValueOrDefault(kind) + 1;
             if (mi[m + Av1Mi.Skip] != 0) bySkip[intra ? 0 : 1]++;
+            int sort = (intra ? 0 : 1) + (mi[m + Av1Mi.Skip] != 0 ? 2 : 0), pixel = cell / cols * 4 * cols * 4 + cell % cols * 4;
+            area[sort] += 16;
+            for (int k = 0; k < 16; k++)
+            {
+                int at = pixel + (k >> 2) * cols * 4 + (k & 3), d = source[at] - picture[at];
+                error[sort] += d * d;
+            }
             if (intra && mode is >= 1 and <= 8 && angle != 0) turned++;
             if (!intra && mi[m + Av1Mi.InterpFilter] != 0) filters++;
             if (!intra && mi[m + Av1Mi.MotionMode] != 0) moving++;
@@ -182,8 +200,9 @@ public abstract partial class CodecsTestBase
         }
         string Share(Dictionary<string, int> by) => string.Join(" ", by.OrderByDescending(x => x.Value).Select(x => FormattableString.Invariant($"{x.Key} {100.0 * x.Value / cells:F1}")));
         double Of(int n) => 100.0 * n / cells;
+        string Db(int sort) => area[sort] == 0 ? "-" : FormattableString.Invariant($"{10 * Math.Log10(255.0 * 255 * area[sort] / Math.Max(error[sort], 1)):F2}");
         return FormattableString.Invariant($"{blocks} blocks, % of the area: {Share(bySize)}; {Share(byMode)}; turned directions {Of(turned):F1}, other filters {Of(filters):F1}, overlapped or warped {Of(moving):F1}, pairs {Of(pairs):F1}; ")
-            + FormattableString.Invariant($"without coefficients: intra {Of(bySkip[0]):F1}, inter {Of(bySkip[1]):F1}");
+            + FormattableString.Invariant($"without coefficients: intra {Of(bySkip[0]):F1}, inter {Of(bySkip[1]):F1}; luma dB: intra {Db(0)}, without {Db(2)}; inter {Db(1)}, without {Db(3)}");
     }
 
     /// <summary>What a frame's symbols (<see cref="Av1InterFrameEncoderGpu.TileSymbols"/>) cost, in bytes, by what they say; frame headers and tile sizes are not in it.</summary>
