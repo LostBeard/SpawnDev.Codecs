@@ -75,6 +75,19 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>
+    /// A still, smooth ground on which areas of 32x32 with <see cref="DeepEdges"/> appear, more in every frame: 4x4 pixels at a time go on with the row above or the column beside them, which only a
+    /// block of 4x4 can follow. (Cells of 8x8 with a pattern in each quarter no longer ask for it: a block of 8x8 with four transforms codes them as well.)
+    /// </summary>
+    private static byte[] Av1EdgesAppear(int w, int h, int f)
+    {
+        var y = Av1SmoothPan(w, h, 0.2, 0);
+        for (int r = 0; r < h; r++)
+            for (int c = 0; c < w; c++)
+                if ((r & 63) is >= 16 and < 48 && (c & 63) is >= 16 and < 48 && ((r >> 6) * 2 + (c >> 6)) % 3 < f) y[r * w + c] = (byte)DeepEdges((c & 63) - 16, (r & 63) - 16, 0);
+        return y;
+    }
+
+    /// <summary>
     /// Files have four 4x4 intra blocks where an 8x8 block is one (Av1InterFrameEncoderGpu.Intra4x4), in key frames and beside inter blocks: two clips whose pictures ask for them (the
     /// smooth pan above never does). Our decoder and ffmpeg give the same pictures, close to the source.
     /// </summary>
@@ -92,7 +105,7 @@ public abstract partial class CodecsTestBase
             foreach (var (name, frames, picture, container) in new (string, int, Func<int, byte[]>, VideoContainer)[]
             {
                 ("a key frame of quartered cells", 1, f => Av1QuarteredCells(w, h, f).Y, VideoContainer.Mp4),
-                ("cells that appear on a still ground", 4, f => Av1CellsAppear(w, h, f).Y, VideoContainer.WebM),
+                ("areas of 4x4 that appear on a still ground", 4, f => Av1EdgesAppear(w, h, f), VideoContainer.WebM),
             })
             {
                 var luma = Enumerable.Range(0, frames).Select(picture).ToList();
