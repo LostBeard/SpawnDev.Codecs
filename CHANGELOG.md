@@ -1,5 +1,21 @@
 # SpawnDev.Codecs CHANGELOG
 
+## 1.1.21 (2026-12-24)
+
+Fixes only; nothing else changes. If your program opens files from others, please update.
+
+- **Fixed: damaged picture, video and sound files could end the program, hang it or take all of its memory** (EXIF data in WebP
+  files since 1.0.0 and in PNG files since 1.1.4; MP4, WebM and Matroska files; AV1 streams; GDeflate streams). The readers now
+  throw an `InvalidDataException`.
+- **Fixed: the zlib, PNG and weight compressors could write a damaged stream on desktop GPUs, without an error.**
+- **Fixed: AV1 pictures with palettes (screen content) had wrong colours in some blocks** (since 1.1.17).
+- **Fixed: VP9 files in BT.709 loaded with the colours of BT.601** (`VideoLoaderGpu`, `WebMVideoLoaderGpu`; since 1.1.0).
+- **Fixed: the VP9 encoder threw when a smaller picture followed a larger one** (since 1.1.0).
+- **Fixed: MP3 files with a variable bit rate could be damaged, or their encoding fail, at a hard hit out of near silence** (since
+  1.1.0).
+- **Fixed: VP8 key frames were garbage on a Radeon RX 590 with OpenCL** (since 1.0.0).
+- Requires SpawnDev.ILGPU 5.4.80, as before.
+
 ## 1.1.20 (2026-12-16)
 
 - **AV1 files with inter frames: `VideoFileEncoderGpu` with `VideoCodec.Av1` codes a key frame every `KeyFrameInterval` frames
