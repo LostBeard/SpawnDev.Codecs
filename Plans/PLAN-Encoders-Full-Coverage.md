@@ -256,15 +256,19 @@ reference_select = 0, every global motion type IDENTITY.
       d. The first two DECODE RIGHT (Velocity, as c), the third is under test; not measured on real clips, off in files: all sixteen transform types of inter blocks (`TransformTypes`, reduced_tx_set 0; AV1_BENCH_TYPES), inter blocks of 16x8 and 8x16
          (`RectangularBlocks`; AV1_BENCH_HALVES), overlapped blocks (`OverlappedBlocks`, OBMC; AV1_BENCH_OVERLAP). Open: 32x16, 16x32 and the narrow shapes; warped motion (a block's model
          comes from its neighbours' vectors AND sizes, so no neighbour may be merged after the choice; a warped block codes no filter).
-- [~] M12 choices by transformed differences (WRITTEN 2026-12-24, not compiled or measured, off in files: `TransformedCosts`, `TransformedSteps`; AV1_BENCH_TRANSFORMED). Vectors, references, pairs, block
+      STATE 2026-12-25 (line 8a341229): c, d and the vectors of earlier frames are measured and ON in files (`ToolPrices`: every tool is tried and priced with real levels), but for warps, overlaps and
+      pairs, which are worth nothing without hidden frames (foreman/news +26.6/+12.7 % against +26.8/+12.4 %). Key frames: trimmed levels with lambda 16 (-6.5/-5.4/-6.8/-6.9 % on four stills), and
+      half the step of the frames after them (`KeyFiner`; with 0.35 of it files grow again). Files against libaom without frames ahead, foreman/news/mobile/bbb: **+20.3/+5.1/+9.5/+12.1 %**
+      (1.1.21: +67.6/+38.0/+48.1/+30.5). Still open: 32x16, 16x32 and the narrow shapes, inter-intra, global motion, blocks over 16x16 split in transforms.
+- [~] M12 choices by transformed differences (written 2026-12-24, compiled and decoding right since, off in files: `TransformedCosts`, `TransformedSteps`; AV1_BENCH_TRANSFORMED). Vectors, references, pairs, block
       shapes and intra blocks were chosen by the sum of the pixels' differences. An 8x8 Hadamard transform of them says better what the residual will cost: a gentle slope is cheap to code, noise is not. Scaled
       so that noise has the same sum either way, so the prices of bits keep their meaning. Open: the overlap's and the interpolation filter's choices, which still go by the pixels; the full-pixel search.
-- [~] M13 every transform type for intra blocks (WRITTEN 2026-12-24, not compiled or measured, off in files: `IntraTypes`; AV1_BENCH_INTRATYPES=1). The mode is chosen as before, with its own type or the
+- [x] M13 every transform type for intra blocks (2026-12-25: ON in files and stills, part of M10's numbers: `IntraTypes`; AV1_BENCH_INTRATYPES=1). The mode is chosen as before, with its own type or the
       DCT; then the choice, a palette too, tries every type of its set: five (none at all among them), or V_DCT and H_DCT as well for 8x8 and 4x4 blocks where the frame has every type (with
       `TransformTypes`, then key frames too). Open: the same for AVIF pictures, if it is worth its time; the type tried together with the mode, not after it.
-- [~] M14 a filter for each direction (written 2026-12-24, decodes right on Velocity, +0.1 to -10.2 % bytes for the same quality on the test's pictures; films not measured yet, off in files: `DualFilters`; AV1_BENCH_DUAL=1). Every block's nine pairs are compared by the difference they leave and
+- [~] M14 a filter for each direction (written 2026-12-24, decodes right on Velocity, +0.1 to -10.2 % bytes for the same quality on the test's pictures; films 0.2 %, ON in files since 2026-12-25: `DualFilters`; AV1_BENCH_DUAL=1). Every block's nine pairs are compared by the difference they leave and
       their two symbols' prices. It takes nine predictions of a block where the choice of one filter takes three.
-- [~] M15 two references weighted by their distance (WRITTEN 2026-12-24, not compiled or measured, off in files: `DistanceWeights`, `WeightSteps`; AV1_BENCH_WEIGHTS beside AV1_BENCH_AHEAD).
+- [~] M15 two references weighted by their distance (written 2026-12-24, decodes right, off in files like all pairs: `DistanceWeights`, `WeightSteps`; AV1_BENCH_WEIGHTS beside AV1_BENCH_AHEAD).
       The choice of pairs has both predictions of every sample anyway, so it adds up the weighted difference beside that of the mean: no prediction more. A weighted block cannot be
       said with skip_mode, which is why it has to be closer by a quarter of a step.
 - [~] M11 frames coded ahead (design 2026-12-24; steps 1 to 4 WRITTEN the same day, not compiled or measured: `Av1FrameSlots`, `Av1FramesAhead`, `FramesAhead` / `CodeAhead` / `ShowAhead`,
@@ -291,6 +295,13 @@ reference_select = 0, every global motion type IDENTITY.
          WRITTEN 2026-12-24, not compiled, off in files (`Av1SmoothingReach`, `SmoothingStrength`; AV1_BENCH_SMOOTH): Av1SmoothingKernels, our own design. The noise is estimated from the
          picture (Immerkaer 1996); every neighbour is moved by this encoder's own search and prediction and counts by how little it differs around a sample (Tukey's biweight). Open: the
          middle pictures of a pyramid; VP9 and VP8, which have hidden frames too but not this encoder's search.
+      MEASURED 2026-12-25 (all decode right; off in files). libaom's own frames ahead (lag 19 against 0) are worth 15.1 % on foreman and 25.6 % on news (17 frames), 19.3 and 32.4 % (30 frames), with
+      its quantizers for each level; with one quantizer 4.6 and 12.4 %. With only the tools we have, blocks up to 16x16: about 8 and 9 %. What carries it: its lambda by what later frames take from a
+      block (TPL) and its filtered pictures; without both it LOSES 7.9 and 20.6 %, either one alone gives most of it back. A pyramid of one level costs 10 % against the full one.
+      Ours: +6 to +9 % on foreman, -1 to +3 % on news, with any ladder: our hidden frames take 40 % more bytes than libaom's at the same quantizer, the frames between 560 to 860 bytes against 310 to
+      530. Causes (Anakin's list, in work): skip_mode never proposed; pairs never take their neighbours' vectors; vectors chosen before the other tools; a block that starts on one reference is
+      never asked again; shapes of pairs not by price; the older reference renewed by counting; the search range of 32 pixels also over 8 to 16 frames.
+      Filtered KEY frames pay without any hidden ones: news at q 140, averaged with 4 later pictures at strength 1/2/4: -0.1/-1.6/-3.0 points; foreman at 2: -0.9 (`Av1KeySmoothingReach`).
       Judges as always: our decoder and ffmpeg against the reconstruction, every shown picture in its place, BD-rate against libaom with its own frames ahead (the bench now runs it without).
 
 ## Step 3: VP8 inter frames, intra modes, loop filter (designed 2026-12-20, during the 1.1.21 sweep)

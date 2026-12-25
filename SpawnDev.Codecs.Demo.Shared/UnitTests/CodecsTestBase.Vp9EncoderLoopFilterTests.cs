@@ -3,6 +3,7 @@
 // away; and a measurement on real clips (CODECS_BENCH=1) of what it is worth in bytes, with libvpx as the yardstick.
 
 using System.Globalization;
+using SpawnDev.Codecs.Video.Av1;
 using SpawnDev.Codecs.Video.Vp8;
 using SpawnDev.Codecs.Video.Vp9;
 using SpawnDev.Codecs.Video.Vp9.Decoder;
@@ -123,7 +124,8 @@ public abstract partial class CodecsTestBase
     /// against the encoder with DC prediction only in its key frames, one block and transform size and no dropped blocks, and against libvpx, of the clip and of its key frame alone. VP9_BENCH_FILTER=1: also without the
     /// loop filter and with sharpness 3 and 7. VP9_BENCH_ONLY: parts of configurations' names, such as golden,reference: besides the first two only those (for more
     /// frames in the time). VP9_BENCH_INTRA, VP9_BENCH_INTER: lists of lambda divisor / dead zone / rounding of the intra / inter blocks, such as 16/64/64.
-    /// VP9_BENCH_BOTH: the same for both kinds at once, such as 16/64/64+8/100/48. By PSNR, and by SSIM (<see cref="LumaSsim"/>) against the files' setting and libvpx: adaptive
+    /// VP9_BENCH_BOTH: the same for both kinds at once, such as 16/64/64+8/100/48. VP9_BENCH_STEPS: how many times finer the quantizer steps of the key frame / the golden frames are than the
+    /// others', such as 2/1,4/2 (libvpx has 4/2). By PSNR, and by SSIM (<see cref="LumaSsim"/>) against the files' setting and libvpx: adaptive
     /// quantization is judged by the second.
     /// </summary>
     [TestMethod(Timeout = 1800000)]
@@ -181,6 +183,15 @@ public abstract partial class CodecsTestBase
                         (e.InterLambdaDivisor, e.InterZbinQ7, e.InterRoundQ7) = (z[3], z[4], z[5]);
                     }));
                 }
+                double[] steps = Enumerable.Range(0, 256).Select(q => (double)Vp9Dequantizer.AcQuant(q, 0, 8)).ToArray();
+                var finer = new Dictionary<string, (double Key, double Golden)>();
+                foreach (string part in (Environment.GetEnvironmentVariable("VP9_BENCH_STEPS") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    double[] z = Array.ConvertAll(part.Split('/'), s => double.Parse(s, CultureInfo.InvariantCulture));
+                    string name9 = $"steps {part} times finer";
+                    finer[name9] = (z[0], z[1]);
+                    configs.Add((name9, _ => { }));
+                }
                 configs.Add(("no 8x8 blocks", e => e.SmallBlocks = false));
                 configs.Add(("no blocks below 8x8", e => e.TinyBlocks = false));
                 configs.Add(("no rectangular blocks", e => e.RectangularBlocks = false));
@@ -217,7 +228,8 @@ public abstract partial class CodecsTestBase
                         for (int f = 0; f < clip.Count; f++)
                         {
                             var (y, u, v) = Vp8BenchPlanes(clip[f], w, h);
-                            var (packet, _) = await enc.EncodeFrameAsync(y, u, v, w, h, q);
+                            double ratio = !finer.TryGetValue(config, out var most) ? 1 : f == 0 ? most.Key : f % enc.GoldenInterval == 0 ? most.Golden : 1;
+                            var (packet, _) = await enc.EncodeFrameAsync(y, u, v, w, h, Av1FramesAhead.AtRatio(steps, q, 1 / ratio));
                             if (f == 0) key = packet.Length;
                             bytes += packet.Length;
                             levels.Add(enc.LastFilterLevel);

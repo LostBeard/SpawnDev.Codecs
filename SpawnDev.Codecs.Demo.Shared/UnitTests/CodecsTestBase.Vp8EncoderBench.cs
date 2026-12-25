@@ -7,10 +7,12 @@
 //
 // Clips: two of libvpx's conformance vectors decoded (1410: ice hockey, 352x288, a pan with a moving player; 015: 320x240, a camera
 // move behind leaves, occlusions), or the video named by VP8_BENCH_CLIP (anything ffmpeg reads); the first VP8_BENCH_FRAMES frames
-// (default 30). VP8_BENCH_LAMBDAS: IntraLambdaDivisor values to sweep. The quantizers are the same on both sides: libvpx's 0 .. 63
+// (default 30). VP8_BENCH_LAMBDAS: IntraLambdaDivisor values to sweep. VP8_BENCH_STEPS: how many times finer the quantizer steps of the key frame / the golden frames are than the others',
+// such as 2/1,4/2. VP8_BENCH_ONLY: parts of configurations' names: only those. The quantizers are the same on both sides: libvpx's 0 .. 63
 // scale and the quantizer index each stands for (vp8 quantizer_trans).
 
 using System.Globalization;
+using SpawnDev.Codecs.Video.Av1;
 using SpawnDev.Codecs.Video.Vp8;
 using SpawnDev.UnitTesting;
 using static SpawnDev.Codecs.Demo.Shared.UnitTests.TestHelpers;
@@ -61,6 +63,16 @@ public abstract partial class CodecsTestBase
                     int divisor = int.Parse(part, CultureInfo.InvariantCulture);
                     configs.Add(($"lambda divisor {divisor}", () => enc.IntraLambdaDivisor = divisor));
                 }
+                double[] steps = Array.ConvertAll(Vp8Quantizer.AcQLookup, s => (double)s);
+                var finer = new Dictionary<string, (double Key, double Golden)>();
+                foreach (string part in (Environment.GetEnvironmentVariable("VP8_BENCH_STEPS") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    double[] z = Array.ConvertAll(part.Split('/'), s => double.Parse(s, CultureInfo.InvariantCulture));
+                    finer[$"steps {part} times finer"] = (z[0], z[1]);
+                    configs.Add(($"steps {part} times finer", () => { }));
+                }
+                if (Environment.GetEnvironmentVariable("VP8_BENCH_ONLY") is { Length: > 0 } only)
+                    configs = configs.Where(c => only.Split(',', StringSplitOptions.RemoveEmptyEntries).Any(c.Name.Contains)).ToList();
                 foreach (var (config, set) in configs)
                 {
                     enc.SplitMacroblocks = enc.BPredMacroblocks = enc.IntraMacroblocks = enc.GoldenReferences = true;
@@ -77,7 +89,9 @@ public abstract partial class CodecsTestBase
                         for (int f = 0; f < clip.Count; f++)
                         {
                             var (y, u, v) = Vp8BenchPlanes(clip[f], w, h);
-                            var packet = f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, q) : await enc.EncodeFrameAsync(y, u, v, w, h, q);
+                            double ratio = !finer.TryGetValue(config, out var most) ? 1 : f == 0 ? most.Key : f % enc.GoldenInterval == 0 ? most.Golden : 1;
+                            int at = Av1FramesAhead.AtRatio(steps, q, 1 / ratio);
+                            var packet = f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, at) : await enc.EncodeFrameAsync(y, u, v, w, h, at);
                             if (f == 0) key = packet.Length; else { split += enc.LastSplitMacroblocks; intra += enc.LastIntraMacroblocks; golden += enc.LastGoldenMacroblocks; alt += enc.LastAltRefMacroblocks; }
                             bytes += packet.Length;
                             recon.Add(await enc.ReadReconAsync());
