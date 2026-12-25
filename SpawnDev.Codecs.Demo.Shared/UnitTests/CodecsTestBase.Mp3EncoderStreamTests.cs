@@ -91,14 +91,27 @@ public abstract partial class CodecsTestBase
                     int tag = options.WriteId3 ? 10 + (one[6] << 21 | one[7] << 14 | one[8] << 7 | one[9]) : 0, info = tag + 4 + (rate >= 32000 ? channels == 1 ? 17 : 32 : channels == 1 ? 9 : 17);
                     if (one.Length != whole.Length) failures.Add($"{what}: {one.Length} bytes, the whole has {whole.Length}");
                     else if (!one.AsSpan(0, info + 152).SequenceEqual(whole.AsSpan(0, info + 152))) failures.Add($"{what}: the Info frame says something else than the whole file's");
-                    int crc = 0;
-                    using (var opened = await enc.OpenStreamAsync(channels, rate, options))
-                        foreach (byte b in one.AsSpan(opened.OpeningLength))
+                    int Crc(byte[] bytes)
+                    {
+                        int crc = 0;
+                        foreach (byte b in bytes)
                         {
                             crc ^= b;
                             for (int k = 0; k < 8; k++) crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xA001 : crc >> 1;
                         }
-                    if ((one[info + 152] << 8 | one[info + 153]) != crc) failures.Add($"{what}: the Info frame's CRC is not the audio's");
+                        return crc;
+                    }
+                    int opening;
+                    using (var opened = await enc.OpenStreamAsync(channels, rate, options)) opening = opened.OpeningLength;
+                    if ((one[info + 152] << 8 | one[info + 153]) != Crc(one[opening..])) failures.Add($"{what}: the Info frame's CRC is not the audio's");
+                    // that of the frame's own first 190 bytes, with zeros where it is shorter (ffmpeg's files have it so)
+                    foreach (var (file, whose) in new[] { (one, "in parts"), (whole, "whole") })
+                    {
+                        byte[] head = file[tag..Math.Min(opening, tag + 190)].Concat(new byte[Math.Max(0, tag + 190 - opening)]).ToArray();
+                        int own = info - tag + 154;
+                        if (own < 190) head[own] = head[own + 1] = 0;
+                        if ((file[info + 154] << 8 | file[info + 155]) != Crc(head)) failures.Add($"{what}, {whose}: the Info frame's CRC of itself is wrong");
+                    }
                     var a = await decoder.DecodeAsync(whole);
                     var b2 = await decoder.DecodeAsync(one);
                     if (b2.LostFrames != 0) failures.Add($"{what}: {b2.LostFrames} lost frames");

@@ -570,7 +570,7 @@ public static class Mp3EncodeKernels
     /// bit rate) or "Xing" (variable), flags 0x0F, the audio frame count, the byte count (Info frame included), the
     /// 100-entry seek table (entry i: 256 * end of audio frame floor(i * frames / 100) / bytes, entry 0 = 0), quality 0;
     /// then the LAME-format extension: a 9-byte encoder string, encoder delay / padding (12 + 12 bits), the music length
-    /// (= the byte count), the CRC-16 of the audio frames (state[0]) and the CRC-16 of the frame's first 190 bytes.
+    /// (= the byte count), the CRC-16 of the audio frames (state[0]) and the CRC-16 of the frame's first 190 bytes (this field 0, and what a shorter frame does not have).
     /// </summary>
     public static void InfoFrameKernel(Index1D _, ArrayView<byte> output, ArrayView<long> frameOffsets, ArrayView<byte> encoderName,
         ArrayView<int> table, ArrayView<int> state, ArrayView<long> p)
@@ -613,7 +613,7 @@ public static class Mp3EncodeKernels
         output[e + 32] = (byte)(music >> 8);
         output[e + 33] = (byte)music;
         int crc = 0;
-        for (int i = 0; i < 190; i++) crc = Crc16Step(crc, output[i], table);
+        for (int i = 0; i < 190; i++) crc = Crc16Step(crc, i < infoBytes ? output[i] : 0, table);   // (as others have it: a shorter frame goes on with zeros)
         output[e + 34] = (byte)(crc >> 8);
         output[e + 35] = (byte)crc;
     }
