@@ -175,6 +175,20 @@ internal sealed class Vp9DecodePipeline : IDisposable
     {
         await EnsureKernelsAsync();
         var h = _reader.ReadFrame(frame.Span);
+        try { return await DecodeAsync(h, frame, frameView, frameOffset, afterRecon); }
+        catch
+        {
+            _reader.AbandonFrame();
+            throw;
+        }
+    }
+
+    /// <summary>A packet could not be taken apart into its frames: see <see cref="Vp9HeaderReader.AbandonFrame"/>.</summary>
+    internal void Abandon() => _reader.AbandonFrame();
+
+    /// <summary>The frame behind its header <paramref name="h"/>.</summary>
+    private async Task<Vp9FrameInfo> DecodeAsync(Vp9FrameInfo h, ReadOnlyMemory<byte> frame, ArrayView<byte> frameView, int frameOffset, Func<Vp9FrameInfo, Task>? afterRecon)
+    {
         if (h.ShowExistingFrame)
         {
             _reader.FinishFrame();

@@ -104,6 +104,8 @@ public sealed class Vp8DecoderGpu : IDisposable
         public int Width, Height, MbCols, MbRows;
         public int Last = -1, Golden = -1, Alt = -1;
         public bool HaveKeyFrame, FullRange;
+        /// <summary>A packet did not decode, and no key frame came since.</summary>
+        public bool Damaged;
 
         public Stream(Accelerator a) { State = new Vp8FullStreamState(a); }
 
@@ -158,8 +160,25 @@ public sealed class Vp8DecoderGpu : IDisposable
     /// <summary>Decode the packet at <paramref name="packet"/>; returns the slot to show, or -1 for a hidden frame.</summary>
     private async Task<int> DecodeCoreAsync(Stream s, ArrayView1D<byte, Stride1D.Dense> packet, int length, byte[] head)
     {
-        if (length < 3) throw Vp8DecodeException.From(Vp8DecodeError.TooShort);
         if (length > packet.Length) throw new ArgumentOutOfRangeException(nameof(length));
+        try { return await DecodeFrameAsync(s, packet, length, head); }
+        catch
+        {
+            s.Damaged = true;
+            throw;
+        }
+    }
+
+    /// <summary>A packet that is too short to be one: the frame it stood for is missing from here on.</summary>
+    private static Vp8DecodeException TooShort(Stream s)
+    {
+        s.Damaged = true;
+        return Vp8DecodeException.From(Vp8DecodeError.TooShort);
+    }
+
+    private async Task<int> DecodeFrameAsync(Stream s, ArrayView1D<byte, Stride1D.Dense> packet, int length, byte[] head)
+    {
+        if (length < 3) throw Vp8DecodeException.From(Vp8DecodeError.TooShort);
         bool key = (head[0] & 1) == 0;
         int version = (head[0] >> 1) & 7;
         bool show = ((head[0] >> 4) & 1) != 0;
@@ -187,6 +206,7 @@ public sealed class Vp8DecoderGpu : IDisposable
         {
             throw Vp8DecodeException.From(Vp8DecodeError.NoKeyFrame);
         }
+        else if (s.Damaged) throw Vp8DecodeException.From(Vp8DecodeError.AfterDamage);
         if ((long)headerBytes + p0 > length) throw Vp8DecodeException.From(Vp8DecodeError.FirstPartitionExceedsFrame);
 
         int slot = 0;
@@ -201,6 +221,7 @@ public sealed class Vp8DecoderGpu : IDisposable
         if (key)
         {
             s.HaveKeyFrame = true;
+            s.Damaged = false;
             s.FullRange = meta[Vp8FullMeta.ClampingType] != 0;
         }
 
@@ -256,11 +277,11 @@ public sealed class Vp8DecoderGpu : IDisposable
     /// cross to the host. Returns the picture's format, or null for a hidden frame (show_frame = 0), which only updates the
     /// references.
     /// </summary>
-    /// <exception cref="Vp8DecodeException">The packet is truncated or corrupt, or the stream did not start with a key frame.</exception>
+    /// <exception cref="Vp8DecodeException">The packet is truncated or corrupt, or the stream did not start with a key frame. Behind a packet that threw, inter frames throw too until the next key frame.</exception>
     public async Task<Vp8PictureFormat?> DecodePacketAsync(
         ArrayView1D<byte, Stride1D.Dense> packet, int length, ArrayView1D<byte, Stride1D.Dense> dst)
     {
-        if (length < 3) throw Vp8DecodeException.From(Vp8DecodeError.TooShort);
+        if (length < 3) throw TooShort(_main);
         var head = Head(await DeviceTransfer.DownloadAsync(packet, Math.Min(10, length)));
         int slot = await DecodeCoreAsync(_main, packet, length, head);
         if (slot < 0) return null;
@@ -288,10 +309,10 @@ public sealed class Vp8DecoderGpu : IDisposable
     // ------------------------------------------------------------------
 
     /// <summary>Decode one packet (an IVF frame or WebM block). Returns its picture, or null for a hidden frame.</summary>
-    /// <exception cref="Vp8DecodeException">The packet is truncated or corrupt, or the stream did not start with a key frame.</exception>
+    /// <exception cref="Vp8DecodeException">The packet is truncated or corrupt, or the stream did not start with a key frame. Behind a packet that threw, inter frames throw too until the next key frame.</exception>
     public async Task<Vp8VideoFrame?> DecodePacketAsync(ReadOnlyMemory<byte> packet)
     {
-        if (packet.Length < 3) throw Vp8DecodeException.From(Vp8DecodeError.TooShort);
+        if (packet.Length < 3) throw TooShort(_main);
         int length = StageManaged(packet);
         int slot = await DecodeCoreAsync(_main, _stageIn.View, length, Head(packet.Span));
         if (slot < 0) return null;
@@ -312,8 +333,8 @@ public sealed class Vp8DecoderGpu : IDisposable
     /// </summary>
     public async Task<byte[]?> DecodeAlphaPacketAsync(ReadOnlyMemory<byte> alphaPacket)
     {
-        if (alphaPacket.Length < 3) throw Vp8DecodeException.From(Vp8DecodeError.TooShort);
         _alpha ??= new Stream(_acc);
+        if (alphaPacket.Length < 3) throw TooShort(_alpha);
         int length = StageManaged(alphaPacket);
         int slot = await DecodeCoreAsync(_alpha, _stageIn.View, length, Head(alphaPacket.Span));
         if (slot < 0) return null;
@@ -348,7 +369,7 @@ public sealed class Vp8DecoderGpu : IDisposable
     {
         ArgumentNullException.ThrowIfNull(packet);
         long length = packet.ByteLength;
-        if (length < 3) throw Vp8DecodeException.From(Vp8DecodeError.TooShort);
+        if (length < 3) throw TooShort(_main);
         _stageIn.Ensure(length);
         DeviceTransfer.Upload(_stageIn.View, packet);
         var head = Head(await DeviceTransfer.DownloadAsync(_stageIn.View, Math.Min(10, length)));

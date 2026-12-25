@@ -95,7 +95,7 @@ public sealed record Vp9FrameInfo
 /// <summary>
 /// The host half of a VP9 decoder: reads each frame's uncompressed header and keeps the state libvpx keeps between
 /// frames (reference map of frame buffers, loop filter deltas, segmentation parameters, last frame properties).
-/// Call <see cref="ReadFrame"/> for every frame in decode order, decode it, then <see cref="FinishFrame"/>.
+/// Call <see cref="ReadFrame"/> for every frame in decode order, decode it, then <see cref="FinishFrame"/>, or <see cref="AbandonFrame"/> when it did not decode.
 /// </summary>
 public sealed class Vp9HeaderReader
 {
@@ -114,7 +114,9 @@ public sealed class Vp9HeaderReader
     private readonly Buffer[] _buffers = Enumerable.Range(0, FrameBuffers).Select(_ => new Buffer()).ToArray();
     private readonly int[] _refMap = Enumerable.Repeat(-1, RefFrames).ToArray();
     private readonly int[] _nextRefMap = new int[RefFrames];
-    private bool _needResync = true;
+    // what the frame being decoded found, for when it fails
+    private readonly int[] _keptMap = new int[RefFrames], _keptCounts = new int[FrameBuffers];
+    private bool _needResync = true, _afterDamage, _inFrame;
     private int _newBuffer = -1;
     private int _currentVideoFrame;
     // VP9_COMMON fields that persist between frames
@@ -138,8 +140,50 @@ public sealed class Vp9HeaderReader
     public IReadOnlyList<int> ReferenceMap => _refMap;
 
     /// <summary>Read the uncompressed header of <paramref name="frame"/> (one frame, see <see cref="Vp9Packets.Split"/>).</summary>
-    /// <exception cref="InvalidDataException">The header is invalid or refers to frames the decoder does not hold.</exception>
+    /// <exception cref="InvalidDataException">The header is invalid or refers to frames the decoder does not hold, or it is that of an inter frame after a frame that failed.</exception>
     public Vp9FrameInfo ReadFrame(ReadOnlySpan<byte> frame)
+    {
+        _refMap.CopyTo(_keptMap, 0);
+        for (int i = 0; i < FrameBuffers; i++) _keptCounts[i] = _buffers[i].RefCount;
+        _inFrame = true;
+        try { return ReadHeader(frame); }
+        catch
+        {
+            AbandonFrame();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// The frame of the last <see cref="ReadFrame"/> did not decode, or a packet between two frames could not be taken apart: the buffer and the references it held are free again, and the reference map is the one before it. Its header may have changed what
+    /// the next inter frame reads, so inter frames are refused until a key frame or an intra-only frame (libvpx: need_resync). Frames that are held can still be shown.
+    /// </summary>
+    public void AbandonFrame()
+    {
+        if (_inFrame)
+        {
+            _keptMap.CopyTo(_refMap, 0);
+            for (int i = 0; i < FrameBuffers; i++) _buffers[i].RefCount = _keptCounts[i];
+            _newBuffer = -1;
+            _inFrame = false;
+        }
+        _afterDamage |= !_needResync;   // (a stream that has not begun yet is not damaged)
+        _needResync = true;
+    }
+
+    /// <summary>A key frame or an intra-only frame begins anew: no slot holds a frame of before.</summary>
+    private void Resync()
+    {
+        if (!_needResync) return;
+        for (int i = 0; i < RefFrames; i++)
+        {
+            Release(_refMap[i]);
+            _refMap[i] = -1;
+        }
+        _needResync = _afterDamage = false;
+    }
+
+    private Vp9FrameInfo ReadHeader(ReadOnlySpan<byte> frame)
     {
         // vp9_receive_compressed_data: a free buffer for this frame
         _newBuffer = Array.FindIndex(_buffers, b => b.RefCount == 0);
@@ -188,11 +232,7 @@ public sealed class Vp9HeaderReader
             ReadBitDepthColorSpaceSampling(ref rb);
             _refreshFrameFlags = 0xFF;
             SetupFrameSize(ref rb);
-            if (_needResync)
-            {
-                Array.Fill(_refMap, -1);
-                _needResync = false;   // (flush_all_fb_on_key releases buffers libvpx no longer maps)
-            }
+            Resync();
         }
         else
         {
@@ -211,11 +251,7 @@ public sealed class Vp9HeaderReader
                 }
                 _refreshFrameFlags = rb.Literal(RefFrames);
                 SetupFrameSize(ref rb);
-                if (_needResync)
-                {
-                    Array.Fill(_refMap, -1);
-                    _needResync = false;
-                }
+                Resync();
             }
             else if (!_needResync)
             {
@@ -233,7 +269,8 @@ public sealed class Vp9HeaderReader
                     : rb.Literal(2) switch { 0 => Vp9Interp.EightTapSmooth, 1 => Vp9Interp.EightTap, 2 => Vp9Interp.EightTapSharp, _ => Vp9Interp.Bilinear };
             }
         }
-        if (_needResync) throw new InvalidDataException("VP9: a key frame or intra-only frame is required to start decoding.");
+        if (_needResync)
+            throw new InvalidDataException(_afterDamage ? "VP9: a frame before this one did not decode; the stream goes on at the next key frame or intra-only frame." : "VP9: a key frame or intra-only frame is required to start decoding.");
 
         bool refreshCtx, frameParallel;
         if (!errorRes)
@@ -406,6 +443,7 @@ public sealed class Vp9HeaderReader
         _lastWidth = _width;
         _lastHeight = _height;
         if (_showFrame) _currentVideoFrame++;
+        _inFrame = false;
     }
 
     private void Release(int buffer)
