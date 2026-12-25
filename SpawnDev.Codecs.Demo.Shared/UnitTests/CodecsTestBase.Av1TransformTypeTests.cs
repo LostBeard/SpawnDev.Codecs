@@ -94,6 +94,21 @@ public abstract partial class CodecsTestBase
             enc.Segments = Av1Segments.AdaptiveQuantization(0.4);
         }, enc => enc.CountIntraDepthsAsync(), (_, _) => true);
 
+    /// <summary>
+    /// Key frames, and inter frames of a new scene, with and without the next-best luma modes tried in full: three with the tools that files have, eight without transforms smaller than their block and
+    /// without blocks of 32x32, with quantizers of their own.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_IntraRunners_DecodesToTheReconstruction()
+        => Av1IntraChoiceAsync("more modes tried in full", ("the files' tools", "one transform size, quantizers of their own"), Av1AreasSample, (enc, rich, on) =>
+        {
+            enc.IntraRunners = !on ? 0 : rich ? 8 : 3;
+            if (!rich) return;
+            enc.IntraDepths = enc.LargeIntraBlocks = false;
+            enc.Matrices = new(2, 14);
+            enc.Segments = Av1Segments.AdaptiveQuantization(0.4);
+        }, _ => Task.FromResult(Array.Empty<int>()), (_, _) => null);
+
     /// <summary>Areas of 64x64: slopes, soft stripes of one direction, and those with a small busy square in every other 16x16.</summary>
     private static int Av1WideAreasSample(int w, int x, int y, int scene, int most)
     {
