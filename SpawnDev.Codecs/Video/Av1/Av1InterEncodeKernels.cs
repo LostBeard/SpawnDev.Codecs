@@ -684,14 +684,14 @@ internal static class Av1InterEncodeKernels
     }
 
     /// <summary>
-    /// After <see cref="PairInfoKernel"/>, for blocks that have the second reference (<paramref name="with"/>) alone: thread = mode-info cell; as <see cref="Av1MaskKernels.OtherVector"/> it gets the
-    /// vector into the last frame that the search found for its place (<paramref name="lastMvs"/>, <paramref name="lastMvs8"/>: before another reference took it).
+    /// After <see cref="PairInfoKernel"/>, for blocks that have the reference <paramref name="with"/> alone: thread = mode-info cell; as <see cref="Av1MaskKernels.OtherVector"/> it gets the vector that
+    /// the search found for its place in another one (<paramref name="lastMvs"/>, <paramref name="lastMvs8"/>: a further reference's, or the last frame's before another took their place).
     /// </summary>
     public static void LastVectorKernel(Index1D i, ArrayView<int> mi, ArrayView<int> mvs, ArrayView<int> lastMvs, ArrayView<int> lastMvs8, Av1FrameSeqEncodeParams p, int with)
     {
         int row = i / p.FrameMiCols, col = i - row * p.FrameMiCols, m = i * Av1Mi.Stride, position = (row >> 2) * Cols16(p) + (col >> 2);
         if (mi[m + Av1Mi.RefFrame] == with & mi[m + Av1Mi.RefFrame1] <= 0)
-            mi[m + Av1MaskKernels.OtherVector] = InUnits(mvs[position]) ? lastMvs8[(row >> 1) * (p.FrameMiCols >> 1) + (col >> 1)] : lastMvs[position];
+            mi[m + Av1MaskKernels.OtherVector] = InUnits(mvs[position]) ? WithoutMark(lastMvs8[(row >> 1) * (p.FrameMiCols >> 1) + (col >> 1)]) : WithoutMark(lastMvs[position]);
     }
 
     /// <summary>
@@ -3260,9 +3260,9 @@ internal static class Av1InterEncodeKernels
         bool pair = second > 0;
         bool highPrecision = constants[MetaAt + Av1FrameMeta.AllowHp] != 0;
         int filterPrice = 0;   // of every mode but GLOBALMV
-        // skip_mode, where both vectors are the nearest ones too: one flag, less than any mode's symbols (with it, the frame's pairs are of the two references it stands for)
+        // skip_mode, where both vectors are the nearest ones too: one flag, less than any mode's symbols. It stands for one pair of references, whose second is the flag's value here
         bool switchable = constants[MetaAt + Av1FrameMeta.InterpFilterFrame] == SwitchableFilter;
-        bool skips = constants[MetaAt + Av1FrameMeta.SkipModeFlag] != 0 & pair & mi[own + Av1Mi.Skip] != 0 & (!switchable | mi[own + Av1Mi.InterpFilter] == 0)
+        bool skips = pair & second == constants[MetaAt + Av1FrameMeta.SkipModeFlag] & mi[own + Av1Mi.Skip] != 0 & (!switchable | mi[own + Av1Mi.InterpFilter] == 0)
             & mi[own + Av1Mi.CompIdx] == 1;   // the mean
         if (switchable & w4 > 1 & h4 > 1)   // (a narrow block says it with any mode)
         {

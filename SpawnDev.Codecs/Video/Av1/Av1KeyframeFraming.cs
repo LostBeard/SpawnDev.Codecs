@@ -120,10 +120,11 @@ internal enum Av1BetweenKind
 /// <param name="Resilient">Nothing of another frame but its picture is needed to read it (error_resilient_mode); so it is with fixed probabilities and in a switch frame anyway.</param>
 /// <param name="Models">How the picture moves against its references (null: not at all).</param>
 /// <param name="ModelsBefore">How that of the frame did whose probabilities it goes on from: what its own are coded against.</param>
+/// <param name="SkipModeWith">With <paramref name="SkipModes"/>: the reference that skip_mode means beside LAST_FRAME (SkipModeFrame[1]); a pair with another one is not coded by it.</param>
 /// <param name="OwnProbabilities">What it leaves its probabilities as is not kept with it (disable_frame_end_update_cdf): the frames after it can be read before it is.</param>
 internal readonly record struct Av1InterSyntax(bool HighPrecision = false, int Filter = 0, Av1FrameSlots Slots = default, bool Pairs = false, bool AllTypes = false, bool Overlaps = false, bool SkipModes = false,
     bool SelectTransforms = false, bool Warps = false, bool EarlierVectors = false, Av1BetweenKind Kind = Av1BetweenKind.Inter, bool Resilient = false, bool OwnProbabilities = false,
-    Av1GlobalModels? Models = null, Av1GlobalModels? ModelsBefore = null);
+    Av1GlobalModels? Models = null, Av1GlobalModels? ModelsBefore = null, int SkipModeWith = 0);
 
 /// <summary>The probabilities a frame is coded with.</summary>
 internal enum Av1Probabilities

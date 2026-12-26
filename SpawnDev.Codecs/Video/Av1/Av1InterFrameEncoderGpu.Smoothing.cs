@@ -113,7 +113,7 @@ internal sealed partial class Av1InterFrameEncoderGpu
         SourcePyramid();
         _smoothStart(new Index1D(samples), _source!.View, _smoothSums.View);
         int slot = FreeSlot(_references), newMvCost = AcStep(baseQIndex) * 3 / 2;
-        PlaceReferences(_references with { Last = slot, Older = slot, Ahead = System.Array.Empty<int>() });   // the next frame places its own again
+        PlaceReferences(_references with { Last = slot, Older = slot, Ahead = System.Array.Empty<int>(), Key = -1 });   // the next frame places its own again
         foreach (int other in others)
         {
             await _acc.SynchronizeAsync();   // before the planes get other samples

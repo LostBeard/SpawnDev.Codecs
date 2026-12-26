@@ -41,7 +41,7 @@ internal static class Av1MaskKernels
     {
         int cols = p.FrameMiCols >> 1, miRow = i / cols * 2, miCol = (i - i / cols * cols) * 2, own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride, from = mi[own + Av1Mi.RefFrame];
         bool pair = mi[own + Av1Mi.RefFrame1] > 0;
-        if ((!pair & from != Av1InterEncodeKernels.LastFrame) | mi[own + Av1Mi.Origin] != ((miRow << 16) | miCol)) return;
+        if ((!pair & from != Av1InterEncodeKernels.LastFrame) | (pair & mi[own + Av1Mi.RefFrame1] != with) | mi[own + Av1Mi.Origin] != ((miRow << 16) | miCol)) return;
         int bsize = mi[own + Av1Mi.BSize] - 1, mv = mi[own + Av1Mi.Mv0], second = pair ? mi[own + Av1Mi.Mv1] : mi[own + OtherVector], filters = mi[own + Av1Mi.InterpFilter];
         Av1InterEncodeKernels.SizeOf(bsize, out int w4, out int h4);
         int toLeft = -(miCol * 32), toRight = (p.FrameMiCols - w4 - miCol) * 32, toTop = -(miRow * 32), toBottom = (p.FrameMiRows - h4 - miRow) * 32;
