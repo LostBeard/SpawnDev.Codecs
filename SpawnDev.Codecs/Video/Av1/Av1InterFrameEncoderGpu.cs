@@ -260,6 +260,23 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>With <see cref="SmallBlocks"/>: inter blocks of 16x8 and 8x16 too (with 4:2:2 of 16x8 alone). Not in lossless frames.</summary>
     internal bool RectangularBlocks { get; set; }
 
+    /// <summary>
+    /// Where a frame's time goes, in milliseconds: when it is set, the encoder waits for the accelerator after each group of passes, which it does not do otherwise, and adds up what each took
+    /// (diagnostics).
+    /// </summary>
+    internal Dictionary<string, double>? PassTimes;
+    private long _passStart;
+
+    /// <summary>With <see cref="PassTimes"/>: everything since the last call was <paramref name="passes"/>; null: nothing was.</summary>
+    private async Task TimeAsync(string? passes)
+    {
+        if (PassTimes == null) return;
+        await _acc.SynchronizeAsync();
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (passes != null) PassTimes[passes] = PassTimes.GetValueOrDefault(passes) + (now - _passStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        _passStart = now;
+    }
+
     /// <summary>With <see cref="RectangularBlocks"/> and <see cref="ShapePrices"/>: a 16x16 position may also be one of those and two of 8x8 (with 4:2:2 beside one of 16x8 alone).</summary>
     internal bool InterThrees { get; set; }
 
@@ -1594,6 +1611,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     {
         if (KeyFramesOnly) throw new InvalidOperationException("This encoder is for key frames only.");
         if (!_hasReference) throw new InvalidOperationException("No reference: call SetReference with the key frame's reconstruction first.");
+        await TimeAsync(null);
         int width = _p.Width, height = _p.Height;
         SourcePyramid();   // motion search: then in each reference
         _hint = _references.Next + (CodeAhead ?? 0);
@@ -1672,6 +1690,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             if (rules) ApplyRules(Av1InterEncodeKernels.LastFrame);
             await FindGlobalMotionAsync(mayMove, false, false);
         }
+        await TimeAsync("motion search");
         // the quantizer's steps (the frame's base_q_idx: a frame parameter, as the key frame encoder's)
         int qDc = DcStep(baseQIndex), qAc = AcStep(baseQIndex);
         bool shapes = SmallBlocks & ShapePrices & baseQIndex > 0;
@@ -1689,6 +1708,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             (_mvs8, _mvs8Next) = (_mvs8Next, _mvs8);
         }
 
+        await TimeAsync("shapes");
         // where the picture is new: intra blocks
         _undo = null;
         LastIntraPositions = 0;
@@ -1720,10 +1740,14 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         }
         StartPrices();
         if (VectorPrices & baseQIndex > 0) await ChooseVectorsAsync(qDc, qAc);
+        await TimeAsync("vectors by price");
         var filtersUsed = InterpolationFilters | FrameFilter != null ? ChooseFilters(qAc) : null;
+        await TimeAsync("filters of blocks");
         var maskCount = pairs & UsesMasks & baseQIndex > 0 & !byPrice ? await ChooseMasksAsync(qAc, second) : null;
         for (int plane = 0; plane < 3; plane++) Predict(plane);
+        await TimeAsync("prediction, masks");
         var alternativeCount = byPrice ? await ChooseAlternativesAsync(new LaunchPacer(_acc), qDc, qAc, older | ahead, pairs, second) : null;
+        await TimeAsync("alternatives");
         bool again = VectorsAgain & VectorPrices & !LastSyntax.Warps;   // (a warped block's model comes from its neighbours' vectors, and its own)
         if ((again | PairVectors & pairs) & byPrice & (older | ahead))
         {
@@ -1751,11 +1775,13 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             }
             for (int plane = 0; plane < 3; plane++) Predict(plane);
         }
+        await TimeAsync("vectors again, pairs");
         var warpCount = LastSyntax.Warps & !byPrice ? await ChooseWarpsAsync(qAc) : null;
         var overlapCount = OverlappedBlocks & baseQIndex > 0 & !byPrice ? await ChooseOverlapAsync(qAc) : null;
         // no block is moved as the picture is: then it need not be said, and GLOBALMV is a zero vector's again
         if (_p.GlobalModels != 0 && (await alternativeCount!)[2 * Av1AlternativeKernels.Global] == 0) await PlaceModelsAsync(Av1GlobalModels.None);
         var narrowCount = _p.Narrow != 0 & baseQIndex > 0 ? await DivideBlocksAsync(qDc, qAc) : null;
+        await TimeAsync("narrow blocks");
         Task<int[]>? splitCount = null;
         if (baseQIndex == 0) await CodeLosslessAsync();
         else
@@ -1767,6 +1793,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             var pacer = new LaunchPacer(_acc);
             if (LastSyntax.AllTypes) await ChooseTypesAsync(pacer, qDc, qAc);
             if (LastSyntax.SelectTransforms) await ChooseSplitsAsync(pacer, qDc, qAc);
+            await TimeAsync("transform types and sizes");
             var residual = LastSyntax.SelectTransforms ? _splitResidual : LastSyntax.AllTypes | TypedResiduals ? _typedResidual : _residual;
             for (int at = 0; at < positions; at += wave)
             {
@@ -1777,7 +1804,9 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             }
             if (drop) await DropResidualsAsync(pacer, qAc);
             else if (still) DropStill();
+            await TimeAsync("residual");
             if (LargeTransforms) await CodeLargeBlocksAsync(pacer, qDc, qAc);   // before the intra blocks, which predict from this
+            await TimeAsync("large blocks");
             if (LargeBlocks & _scaled)
             {
                 FindSkipped();
@@ -1788,10 +1817,13 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             FindSkipped();
             if (LastSyntax.SelectTransforms) splitCount = _splitCount.CopyToHostAsync();
         }
+        await TimeAsync("intra blocks");
         await DecideModesAsync();   // before the filter, which knows the blocks' sizes
+        await TimeAsync("merging, modes");
         SettleQuantizers();
         if (LumaSteps != null) await KeepLumaAsync("before the filters");
         await FilterAsync();
+        await TimeAsync("frame filters");
         int warps = warpCount != null ? (await warpCount)[0] : 0, newPairs = maskCount != null ? (await maskCount)[1] : 0, overlaps = overlapCount != null ? (await overlapCount)[0] : 0;
         int changed = warps + newPairs + (narrowCount != null ? (await narrowCount).Sum() : 0);
         if (alternativeCount != null)
@@ -1822,7 +1854,9 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         KeepVectors(target);
         KeepSegments(target);
         _keptModels[ContextPlace(target)] = LastSyntax.Models;
+        await TimeAsync("header, kept vectors");
         int length = await EncodeSymbolsAsync(width, height, tiles, output, target);
+        await TimeAsync("bytes together");
         _undo = before;
         KeepFrame(target);
         _lastSlot = target;
@@ -2259,6 +2293,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         bool lossless = _p.BaseQIndex == 0;
         _keyFrameSizes = false;
         if (PricesIntra | lossless) StartPrices(keyFrame: true);
+        await TimeAsync(null);
         if (lossless) await CodeLosslessAsync(keyFrame: true);
         else
         {
@@ -2267,7 +2302,9 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             _keyFrameSizes = SaysSizes(keyFrame: true) && (await _splitCount.CopyToHostAsync()).Sum() > 0;
             SettleQuantizers(keyFrame: true);
         }
+        await TimeAsync("intra blocks");
         await FilterAsync(keyFrame: true);
+        await TimeAsync("frame filters");
         KeepSegments(target);
         _keptModels[ContextPlace(target)] = null;
         int length = await EncodeSymbolsAsync(_p.Width, _p.Height, tiles, output, target, keyFrame: true);
@@ -3578,10 +3615,12 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                 for (int t = 0; t < threads; t++)
                     TileSymbols[TileSymbols.Count - tileCount + t / wave].AddRange(entries.AsSpan(t * slotInts + 1, entries[t * slotInts]).ToArray());
             }
+            await TimeAsync("symbols");
             strides.Placement = tilePlacement;
             _rangeCode(new Index1D(checked((int)tilePlacement.Extent)), _tile.View, _tileLen.View, _sym!.View, _scratchInt.View, _contexts.View, _p, strides, w,
                 AdaptProbabilities ? 1 : 0);
             await pacer.LaunchedAsync();
+            await TimeAsync("range coder");
         }
 
         int cap = Av1KeyframeEncoderGpu.MaxEncodedSize(width, height, Format.Chroma);

@@ -76,6 +76,21 @@ public abstract partial class CodecsTestBase
                     inter.Add(interTime);
                 }
             double Middle(List<double> times) => times.Order().ElementAt(times.Count / 2);
+            // where the time goes: once more, with a wait after each group of passes
+            foreach (var (name, enc, _, _, _, tiles) in encoders)
+            {
+                string line = "";
+                for (int frame = 0; frame < 3; frame++)
+                {
+                    var (y, u, v) = pictures[frame & 1];
+                    enc.PassTimes = frame == 1 ? null : new();
+                    if (frame == 0) await enc.EncodeKeyFrameAsync(y, u, v, w, h, q, tiles);
+                    else await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles);
+                    if (enc.PassTimes is { } passes) line += (frame == 0 ? " key frame " : "; inter frame ") + string.Join(", ", passes.Select(p => FormattableString.Invariant($"{p.Key} {p.Value:F1}")));
+                    enc.PassTimes = null;
+                }
+                Console.WriteLine($"[report] {acc.AcceleratorType} {name}, ms:{line}");
+            }
             double files = Middle(encoders[0].Key), filesInter = Middle(encoders[0].Inter);
             foreach (var (name, _, key, inter, bytes, _) in encoders)
                 Console.WriteLine(FormattableString.Invariant(
