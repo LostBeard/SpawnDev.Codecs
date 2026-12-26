@@ -541,7 +541,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
     /// (Av1InterFrameEncoderGpu.SmoothAsync) for as long as this is measured. The picture itself is then coded again when its time comes, in VP9 too.
     /// </summary>
     internal int HiddenSmoothingReach;
-    /// <summary>With <see cref="HiddenSmoothingReach"/>: <see cref="Av1InterFrameEncoderGpu.SmoothingStrength"/>.</summary>
+    /// <summary>With <see cref="HiddenSmoothingReach"/>: <see cref="Av1InterFrameEncoderGpu.SmoothingWidth"/>.</summary>
     internal double HiddenSmoothingStrength = 1;
     /// <summary>
     /// AV1: the quantizer steps of the hidden frames of each level (<see cref="VideoFileEncodeOptions.AltRefLevels"/>), the farthest first, and of the frames between them, against those of
@@ -1043,7 +1043,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
                         _smoother ??= new Av1InterFrameEncoderGpu(_acc);
                         _smoother.Restart();
                         _smoother.FramesAhead = 1;
-                        _smoother.SmoothingStrength = HiddenSmoothingStrength;
+                        _smoother.SmoothingWidth = HiddenSmoothingStrength;
                         _smoother.Format = new Av1StreamFormat(Chroma: format.Chroma, ExtraBits: format.BitDepth - 8);
                         var around = Enumerable.Range(1, HiddenSmoothingReach).SelectMany(d => new[] { ahead - d, ahead + d }).Where(n => n >= 0 && n < frameCount).ToList();
                         var fine = QuantizerSteps(VideoCodec.Av1, format.BitDepth);
