@@ -1,21 +1,17 @@
 # SpawnDev.Codecs CHANGELOG
 
-## 1.1.23 (unreleased)
+## 1.1.24 (unreleased)
 
 - **WebM, MKV and MP4 films that are cut off give what is whole** (`MatroskaContainer.Frames`, `Mp4Demuxer`, `VideoLoaderGpu`, `WebMVideoLoaderGpu`, `AudioLoaderGpu`): a stopped download or
   recording gives every frame and packet up to its end, and `IsCutOff` says that there was more. Until now it was refused when it ended within a frame, and MP4 always. An MP4 file needs its index
   (the `moov` box) for that: where it stands at the end, the message says that it is missing. A file that ends before its first whole frame, or that is damaged in its middle, is an
   `InvalidDataException`.
-- **FIXED: a `Vp9DecoderGpu` that met about ten damaged packets refused every later one** (since 1.1.0).
-- **After a packet that did not decode, `Vp8DecoderGpu`, `Vp9DecoderGpu` and `Av1DecoderGpu` go on at the next key frame** (VP9 and AV1 also at an intra-only frame): the inter frames before it throw, as
-  they do in libvpx and libaom. They would predict from the wrong pictures, and VP8 and AV1 gave those without a word. New: `Vp8DecodeError.AfterDamage`.
 - **VP9 and AV1 frames whose data end early are refused** (`InvalidDataException`; `Vp9DecoderGpu`, `Av1DecoderGpu`, `VideoLoaderGpu`, `WebMVideoLoaderGpu`, AVIF): until now such a frame gave another
   picture without a word. For a VP9 picture that stays on the accelerator (`DecodePacketAsync(packet, dst)`), that takes a readback of one number a frame; elsewhere it costs nothing.
-- **NEW: `DecodeLimits`**: how much a decoder may make of a file, as the property `Limits` of every picture, film, sound and archive decoder and of the loaders. By default a picture or frame may have
-  268,435,456 pixels (16384 x 16384), an archive may give 2 GB and a sound 8 GB; `DecodeLimits.None` lifts that. Above a limit there is a `DecodeLimitException`, before
-  memory is taken; `DeflateDecodeOptions.MaxOutputBytes` throws it too. Until now only the formats themselves were a bound: pictures up to 2 GB of RGBA.
-- **Files whose data cannot hold what their headers say are refused before memory is taken**: PNG, PSD, JPEG (not with arithmetic coding), lossy WebP, FLAC, Vorbis and WeightPack. AVIF takes its output when the first picture
-  has been decoded, and refuses grids with cells outside of the picture. Lossy WebP and animated PNG of this kind are refused already when their facts are read.
+- **`DecodeLimits` (new in 1.1.23) also for PSD, AVIF, animated PNG and what lies packed in Matroska files**; `DeflateDecodeOptions.MaxOutputBytes` throws its `DecodeLimitException` too.
+- **PSD and JPEG files (not with arithmetic coding) whose data cannot hold what their headers say are refused before memory is taken**, as PNG, lossy WebP, FLAC, Vorbis and WeightPack since 1.1.23.
+  AVIF takes its output when the first picture has been decoded, and refuses grids with cells outside of the picture. Lossy WebP and animated PNG of this kind are refused already when their
+  facts are read.
 - **NEW: AV1 files with 10 and 12 bits a sample, with named colours and without colour**: `VideoFileEncodeOptions.Av1BitDepth`, `Av1Colors` (`VideoColors.Bt709`, `Bt2020`, `Bt2020Pq` and
   `Bt2020Hlg` for high dynamic range, or any codes of H.273 with a matrix of BT.601, BT.709, SMPTE 240M or BT.2020) and `Av1Monochrome`. The frames' floats become samples of that depth
   directly. The stream and the container (MP4's `colr` box, Matroska's Colour element) name the colours; ffmpeg and `VideoLoaderGpu` show the same pictures. Files with 8 bits and no named
@@ -324,7 +320,23 @@
   (512x384, Chrome); the other jobs within a few ms.
 - Requires SpawnDev.ILGPU 5.4.99.
 
-## 1.1.22 (unreleased)
+## 1.1.23 (2026-12-26)
+
+If your program opens files from others, please update.
+
+- **Fixed: files of a few hundred bytes could make a decoder take gigabytes of memory.** Files whose data cannot hold what their headers say are refused before memory is taken: PNG, lossy WebP,
+  Vorbis and WeightPack (FLAC since 1.1.22).
+- **New: `DecodeLimits`**, for formats in which a small file may well stand for a large picture. The decoders of pictures and video, FLAC, MP3, LZ4, Snappy, GDeflate and WeightPack, and the
+  film loaders have a property `Limits`. By default a picture or frame may have 268,435,456 pixels (16384 x 16384), compressed data may give 2 GB and sound 8 GB (WeightPack:
+  no limit); `DecodeLimits.None` lifts that. Above a limit there is a `DecodeLimitException`, before memory is taken.
+- **Fixed: a `Vp9DecoderGpu` that met about ten damaged packets refused every later one** (since 1.1.0).
+- **After a packet that did not decode, `Vp8DecoderGpu`, `Vp9DecoderGpu` and `Av1DecoderGpu` go on at the next key frame** (VP9 and AV1 also at an intra-only frame), and the inter frames before it throw,
+  as in libvpx and libaom. They would predict from the wrong pictures, and VP8 and AV1 gave those without a word. New: `Vp8DecodeError.AfterDamage`.
+- **AV1 says so where an OpenCL compiler makes wrong code for it**: AMD's for the Radeon RX 590 (OpenCL 3584.0) gave wrong pictures or ended the program. The AV1 decoder and encoders throw a
+  `NotSupportedException` there; `Av1DecoderGpu.IsSupportedAsync(accelerator)` tells beforehand. That card plays AV1 on the processor (`AcceleratorType.Velocity`).
+- Requires SpawnDev.ILGPU 5.4.80, as before.
+
+## 1.1.22 (2026-12-25)
 
 Fixes only, no new features. If your program reads or writes FLAC files on NVIDIA cards, please update.
 
