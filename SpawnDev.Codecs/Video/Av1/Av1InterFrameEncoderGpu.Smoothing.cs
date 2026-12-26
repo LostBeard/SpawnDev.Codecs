@@ -25,6 +25,12 @@ internal sealed partial class Av1InterFrameEncoderGpu
     /// </summary>
     internal double SmoothingStrength = 1;
 
+    /// <summary>
+    /// Above 0, instead of <see cref="SmoothingStrength"/>: as different as libaom's temporal filter lets them be, times this. That is far more (half the weight at a mean squared difference of 34 for a
+    /// picture with little noise, where the other rule has 4 at a step of 27), and all but the same at every quantizer.
+    /// </summary>
+    internal double SmoothingWidth;
+
     /// <summary>The noise the last smoothed picture was estimated to have: its standard deviation, in 8-bit samples (diagnostics).</summary>
     internal double LastNoise { get; private set; }
 
@@ -99,7 +105,10 @@ internal sealed partial class Av1InterFrameEncoderGpu
         double sigma = await NoiseAsync(), step = AcStep(baseQIndex) / 8.0;
         LastNoise = sigma / (1 << (_p.BitDepth - 8));
         // two pictures' noise makes a mean squared difference of 2 sigma^2, which should still count for a good half; an eighth of a quantizer step is not seen anyway
-        int limit = (int)Math.Min(4 * SmoothingStrength * (8 * sigma * sigma + step * step / 64), Av1SmoothingKernels.MostLimit);
+        double squared = SmoothingStrength * (8 * sigma * sigma + step * step / 64), unit = 1 << (_p.BitDepth - 8), fine = step / unit / 10;
+        // libaom's weight, exp(-e / 20 n) with n = 0.5 + ln(2 sigma + 5), less below a step of 10, is a half where e is 13.9 n; the biweight function where it is 0.293 of its limit
+        if (SmoothingWidth > 0) squared = SmoothingWidth * 47.3 * (0.5 + Math.Log(2 * LastNoise + 5)) * Math.Min(1, fine * fine) * unit * unit;
+        int limit = (int)Math.Min(4 * squared, Av1SmoothingKernels.MostLimit);
         if (limit < 1) return;
         SourcePyramid();
         _smoothStart(new Index1D(samples), _source!.View, _smoothSums.View);

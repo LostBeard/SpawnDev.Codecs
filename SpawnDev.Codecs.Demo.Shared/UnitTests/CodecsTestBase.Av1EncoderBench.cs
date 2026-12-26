@@ -31,6 +31,8 @@
 // AV1_BENCH_SET: files with other values of the encoder's own options, by their names: configurations with a comma between them, options with a + (IntraDeadZone=80/48+IntraLambdaDivisor=16;
 // a/b is a dead zone, 1 and 0 are true and false).
 // libaom has one quantizer for all frames, too (-qmin and -qmax); AV1_BENCH_LADDER=1: its own, with a far finer key frame. Over 17 frames of foreman_cif that is worth 2 % LESS to libaom.
+// Two more in AV1_BENCH_SET and AV1_BENCH_AHEADSET, of the film and not of the encoder: Depend (see there), and KeySmooth=12/1: the key frame averaged with so many pictures after it / SmoothingWidth;
+// Smooth=6/1: the same for the farthest hidden frames, with so many on either side.
 // The two clips there are without AV1_BENCH_CLIP were coded by VP8 before: what quantizes them best is not what quantizes a camera's pictures best.
 // A desktop test stops at 300 s: name fewer configurations for more frames.
 
@@ -153,9 +155,17 @@ public abstract partial class CodecsTestBase
             var plans = new Dictionary<string, (int Group, double[] Steps, double Between)>();   // of the configurations with hidden frames
             // Depend=<pictures ahead>/<strength>/<reach>/<1: the loop filter follows>: quantizers by what later pictures need (VideoDependencyGpu), for all frames; none of the plan's or the key frame's steps then
             var depends = new Dictionary<string, double[]>();
-            void SetOptions(Av1InterFrameEncoderGpu e, IEnumerable<string> options) { foreach (string option in options) if (!option.StartsWith("Depend=")) SetAv1Option(e, option); }
+            var averaged = new Dictionary<(string Config, bool Key), double[]>();
+            void SetOptions(Av1InterFrameEncoderGpu e, IEnumerable<string> options)
+            {
+                foreach (string option in options)
+                    if (!option.StartsWith("Depend=") && !option.StartsWith("KeySmooth=") && !option.StartsWith("Smooth=")) SetAv1Option(e, option);
+            }
             void NoteDependency(string config, IEnumerable<string> options)
             {
+                foreach (bool ofKey in new[] { false, true })
+                    if (options.FirstOrDefault(o => o.StartsWith(ofKey ? "KeySmooth=" : "Smooth=")) is { } filter)
+                        averaged[(config, ofKey)] = filter[(filter.IndexOf('=') + 1)..].Split('/').Select(s => double.Parse(s, CultureInfo.InvariantCulture)).ToArray();
                 if (options.FirstOrDefault(o => o.StartsWith("Depend=")) is not { } text) return;
                 var values = text[7..].Split('/').Select(s => double.Parse(s, CultureInfo.InvariantCulture)).ToList();
                 depends[config] = values.Concat(new double[] { 16, 1, 1, 0 }.Skip(values.Count)).ToArray();
@@ -274,6 +284,7 @@ public abstract partial class CodecsTestBase
                         using var enc = make();
                         bool hides = plans.TryGetValue(config, out var plan);
                         using var dependency = new VideoDependencyGpu(acc);
+                        using var smoother = new Av1InterFrameEncoderGpu(acc) { FramesAhead = 1 };
                         using var luma = acc.Allocate1D<byte>(w * h);
                         var order = CodingOrder(clip.Count, hides ? plan.Group : 0, hides ? plan.Steps.Length : 0);
                         int turn = 0;
@@ -308,7 +319,13 @@ public abstract partial class CodecsTestBase
                                 each[f].Kind += $" at {at}";
                             }
                             clock.Start();
-                            if (smooth) (y, u, v) = await enc.SmoothAsync(n => Vp8BenchPlanes(clip[n], w, h), f,
+                            if (averaged.TryGetValue((config, f == 0), out var filter) && (f == 0 | each[f].Kind.StartsWith("a0")))
+                            {
+                                smoother.SmoothingWidth = filter[1];
+                                (y, u, v) = await smoother.SmoothAsync(n => Vp8BenchPlanes(clip[n], w, h), f,
+                                    Enumerable.Range(1, (int)filter[0]).SelectMany(d => new[] { f - d, f + d }).Where(n => n >= 0 && n < clip.Count).ToList(), w, h, q, tiles);
+                            }
+                            else if (smooth) (y, u, v) = await enc.SmoothAsync(n => Vp8BenchPlanes(clip[n], w, h), f,
                                 Enumerable.Range(1, (int)smoothing[0]).SelectMany(d => new[] { f - d, f + d }).Where(n => n >= 0 && n < clip.Count).ToList(), w, h, at, tiles);
                             var packet = f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, keyStep == 1 | depend != null ? at : Av1FramesAhead.AtRatio(quantizerSteps, at, keyStep), tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, at, tiles);
                             clock.Stop();
