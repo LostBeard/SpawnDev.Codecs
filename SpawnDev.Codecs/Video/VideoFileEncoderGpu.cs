@@ -314,7 +314,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
     private readonly RgbToYuvGpu _toPlanes;
     private Vp9EncoderGpu? _vp9;
     private Vp8InterFrameEncoderGpu? _vp8;
-    private Av1InterFrameEncoderGpu? _av1Inter;
+    private Av1InterFrameEncoderGpu? _av1Inter, _smoother;
     private Action<Index1D, ArrayView<float>, ArrayView<byte>, int>? _toRgba;
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int>? _copy;
     /// <summary>The bytes behind a packet of two VP9 frames, on their way to the payloads.</summary>
@@ -536,6 +536,13 @@ public sealed class VideoFileEncoderGpu : IDisposable
 
     /// <summary>What is added to the quantizer index of the hidden frames of <see cref="VideoFileEncodeOptions.AltRefInterval"/>.</summary>
     internal int AltRefQuantizerOffset;
+    /// <summary>
+    /// VP8 and VP9: a hidden frame is coded from its picture averaged with this many before and after it (0: from the picture as it is), as libvpx's ARNR filter does. By AV1's filter
+    /// (Av1InterFrameEncoderGpu.SmoothAsync) for as long as this is measured. The picture itself is then coded again when its time comes, in VP9 too.
+    /// </summary>
+    internal int HiddenSmoothingReach;
+    /// <summary>With <see cref="HiddenSmoothingReach"/>: <see cref="Av1InterFrameEncoderGpu.SmoothingStrength"/>.</summary>
+    internal double HiddenSmoothingStrength = 1;
     /// <summary>
     /// AV1: the quantizer steps of the hidden frames of each level (<see cref="VideoFileEncodeOptions.AltRefLevels"/>), the farthest first, and of the frames between them, against those of
     /// frames without any ahead.
@@ -1031,6 +1038,20 @@ public sealed class VideoFileEncoderGpu : IDisposable
                     await LoadAsync(ahead);
                     int hiddenQ = InterQuantizer();
                     if (vp8 || hiddenQ != 0) hiddenQ = Math.Clamp(hiddenQ + AltRefQuantizerOffset, vp8 ? 0 : 1, vp8 ? 127 : 255);   // VP9's 0 is lossless, and nothing else is
+                    if (HiddenSmoothingReach > 0 && (vp8 || hiddenQ != 0))
+                    {
+                        _smoother ??= new Av1InterFrameEncoderGpu(_acc);
+                        _smoother.Restart();
+                        _smoother.FramesAhead = 1;
+                        _smoother.SmoothingStrength = HiddenSmoothingStrength;
+                        _smoother.Format = new Av1StreamFormat(Chroma: format.Chroma, ExtraBits: format.BitDepth - 8);
+                        var around = Enumerable.Range(1, HiddenSmoothingReach).SelectMany(d => new[] { ahead - d, ahead + d }).Where(n => n >= 0 && n < frameCount).ToList();
+                        var fine = QuantizerSteps(VideoCodec.Av1, format.BitDepth);
+                        int same = 1;   // AV1's index of the same step; a step of VP8 is twice as large
+                        while (same < fine.Length - 1 && fine[same] < steps[hiddenQ] * (vp8 ? 2 : 1)) same++;
+                        await _smoother.SmoothAsync(y.View, u.View, v.View, width, height, same, Av1TileLayout.SingleTile(width, height), around, LoadAsync);
+                        MapOf(ahead);
+                    }
                     if (vp8) _vp8!.Frame = HiddenAltRef;
                     else
                     {
@@ -1058,7 +1079,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
                     }
                 }
             }
-            bool again = av1 ? coming.Count > 0 && coming[^1] == k : !vp8 && k == altAt;   // the hidden frame is this picture
+            bool again = av1 ? coming.Count > 0 && coming[^1] == k : !vp8 && k == altAt && HiddenSmoothingReach == 0;   // the hidden frame is this picture
             if (!again) await LoadAsync(k);
             int n;
             bool key = true;
@@ -1564,6 +1585,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         _vp9?.Dispose();
         _vp8?.Dispose();
         _av1Inter?.Dispose();
+        _smoother?.Dispose();
         _toYuv.Dispose();
         _payloads?.Dispose();
         _payloads = null;
