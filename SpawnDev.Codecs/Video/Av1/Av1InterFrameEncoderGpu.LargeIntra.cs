@@ -48,7 +48,8 @@ internal sealed partial class Av1InterFrameEncoderGpu
     {
         var a = _acc;
         _cosines ??= a.Allocate1D(Av1LargeTransformKernels.Cosines());
-        return _largeIntraLoad ??= KernelLoadBatch.TogetherAsync(a,
+        if (_largeIntraLoad is { IsFaulted: false, IsCanceled: false }) return _largeIntraLoad;
+        return _largeIntraLoad = KernelLoadBatch.TogetherAsync(a,
             async () => _largeIntraResidual = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 ArrayView<int>, Av1ResidualArgs>(Av1LargeIntraKernels.ResidualKernel),
             async () => _largeIntraTransform = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs, int>(
