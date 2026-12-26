@@ -31,6 +31,7 @@ using SpawnDev.Codecs.Images.Bmp;
 using SpawnDev.Codecs.Images.Gif;
 using SpawnDev.Codecs.Images.Jpeg;
 using SpawnDev.Codecs.Images.Png;
+using SpawnDev.Codecs.Images.Psd;
 using SpawnDev.Codecs.Images.WebP;
 using SpawnDev.Codecs.Images.WebP.Lossy;
 using SpawnDev.Codecs.Images.Texture;
@@ -73,8 +74,9 @@ public abstract partial class CodecsTestBase
             var vorbisOptions = new VorbisAudioEncoderOptions { SampleRateHz = 44100, Channels = 1, BlockSize = 1024 };
             using var vorbisEnc = new VorbisAudioEncoderGpu(acc, vorbisOptions);
             using var vorbisDec = new VorbisAudioDecoderGpu(acc, vorbisEnc.Identification, vorbisEnc.Setup);
+            using var vorbis = new VorbisEncoderGpu(acc, 44100, 2);
             Equal(ca, Count(), "kernels loaded by the constructors (Mp3EncoderGpu, OpusDecoderGpu, SilkPacketDecoderGpu, " +
-                "CeltDecoderGpu, SilkDecodeFrameGpuOrchestrator, VorbisAudioEncoderGpu, VorbisAudioDecoderGpu)");
+                "CeltDecoderGpu, SilkDecodeFrameGpuOrchestrator, VorbisAudioEncoderGpu, VorbisAudioDecoderGpu, VorbisEncoderGpu)");
 
             // The codecs need scatter stores (their tests are NotOnWebGL): the constructor checks above run on every
             // backend, the warm-ups and the work below where the codecs run.
@@ -97,6 +99,18 @@ public abstract partial class CodecsTestBase
             True(flacEncWarm > 0, "FlacEncoderGpu.WarmUpAsync loaded no kernel. " + warmCounts);
             True(mp3Warm > 0, "Mp3DecoderGpu.WarmUpAsync loaded no kernel. " + warmCounts);
             True(opusWarm > 0, "OggOpusEncoder.WarmUpAsync loaded no kernel. " + warmCounts);
+            // files one after another make new encoders: the kernels stay with the accelerator
+            long vorbisWarm = await Compiled(() => OggVorbisEncoder.WarmUpAsync(acc));
+            True(vorbisWarm > 0, "OggVorbisEncoder.WarmUpAsync loaded no kernel");
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            Equal(0L, await Compiled(async () =>
+            {
+                await vorbis.WarmUpAsync();
+                await OggVorbisEncoder.EncodeAsync(acc, new float[20000], 48000, 2);
+                await OggVorbisEncoder.EncodeAsync(acc, new short[9000], 22050, 1);
+            }), "kernels loaded by Vorbis encodes after the warm-up");
             // The VP9 decoder's warm-up compiles its kernels without running them. On WebGPU they compile in Chrome in at
             // most a few seconds and under 0.6 GB each since 2026-11-10 (call-site rewrites); WebGL still cannot hold
             // them (GLSL). Its constructor check above runs everywhere.
@@ -205,13 +219,15 @@ public abstract partial class CodecsTestBase
             using var jpegEnc = new JpegEncoderGpu(acc);
             using var pngDec = new PngDecoderGpu(acc);
             using var pngEnc = new PngEncoderGpu(acc);
+            using var psdDec = new PsdDecoderGpu(acc);
+            using var psdEnc = new PsdEncoderGpu(acc);
             using var webpDec = new WebPDecoderGpu(acc);
             using var webpLossless = new WebPLosslessEncoderGpu(acc);
             using var webpLossy = new WebPLossyEncoderGpu(acc);
             using var bcnEnc = new BcnEncoderGpu(acc);
             using var bcnDec = new BcnDecoderGpu(acc);
             Equal(ci, Count(), "kernels loaded by the image codec constructors (BMP, GIF, JPEG, PNG decoders and encoders, " +
-                "WebPDecoderGpu, WebPLosslessEncoderGpu, WebPLossyEncoderGpu, BcnEncoderGpu, BcnDecoderGpu)");
+                "PsdDecoderGpu, PsdEncoderGpu, WebPDecoderGpu, WebPLosslessEncoderGpu, WebPLossyEncoderGpu, BcnEncoderGpu, BcnDecoderGpu)");
 
             // The codecs need scatter stores (their tests are NotOnWebGL): the constructor checks above run on every
             // backend, the warm-ups and the work below where the codecs run.
@@ -225,13 +241,14 @@ public abstract partial class CodecsTestBase
             }
             var imageWarmUps = new (string Name, Func<Task> WarmUp)[]
             {
-                ("BmpDecoderGpu", bmpDec.WarmUpAsync), ("BmpEncoderGpu", bmpEnc.WarmUpAsync),
+                ("BmpDecoderGpu", bmpDec.WarmUpAsync), ("BmpEncoderGpu", () => bmpEnc.WarmUpAsync()),
                 ("GifDecoderGpu", gifDec.WarmUpAsync), ("GifEncoderGpu", gifEnc.WarmUpAsync),
                 ("JpegDecoderGpu", jpegDec.WarmUpAsync), ("JpegEncoderGpu", jpegEnc.WarmUpAsync),
-                ("PngDecoderGpu", pngDec.WarmUpAsync), ("PngEncoderGpu", pngEnc.WarmUpAsync),
+                ("PngDecoderGpu", pngDec.WarmUpAsync), ("PngEncoderGpu", pngEnc.WarmUpAsync), ("PsdDecoderGpu", psdDec.WarmUpAsync),
+                ("PsdEncoderGpu", () => psdEnc.WarmUpAsync(everyCompression: true)),
                 ("WebPDecoderGpu", webpDec.WarmUpAsync), ("WebPLosslessEncoderGpu", webpLossless.WarmUpAsync),
                 ("WebPLossyEncoderGpu", webpLossy.WarmUpAsync),
-                ("BcnEncoderGpu", () => bcnEnc.WarmUpAsync()), ("BcnDecoderGpu", bcnDec.WarmUpAsync),
+                ("BcnEncoderGpu", () => bcnEnc.WarmUpAsync()), ("BcnDecoderGpu", bcnDec.WarmUpAsync), ("BcnDecoderGpu (BC6H)", bcnDec.WarmUpHalfAsync),
             };
             // Each warm-up loads at least one kernel no earlier one shares (the shared ones are cache hits, not counted).
             foreach (var (name, warmUp) in imageWarmUps)
@@ -270,6 +287,18 @@ public abstract partial class CodecsTestBase
             await Step("PngEncoderGpu.EncodeAsync", async () => png = await pngEnc.EncodeAsync(rgba, w, h));
             await Step("PngDecoderGpu.DecodeAsync", async () =>
                 True((await pngDec.DecodeAsync(png)).Pixels.AsSpan().SequenceEqual(rgba), "PNG round trip after the warm-ups is not lossless"));
+            foreach (string name in new[] { "made_v1_8_c1", "made_v1_16_c3", "made_lab_16" })
+                await Step($"PsdDecoderGpu ({name})", async () =>
+                {
+                    byte[] psd = PsdFileBytes(name);
+                    await psdDec.DecodeAsync(psd);
+                    await psdDec.DecodeChannelAsync(psd, -1, 0);
+                    using var device = acc.Allocate1D<byte>(psd.Length);
+                    device.View.CopyFromCPU(psd);
+                    await psdDec.ReadFileInfoAsync(device.View, psd.Length);
+                });
+            foreach (var c in Enum.GetValues<PsdCompression>())
+                await Step($"PsdEncoderGpu ({c})", async () => await psdEnc.EncodeAsync(PsdVariant(PsdColorMode.Rgb, 16, false, c, c, 0)));
             await Step("WebPLosslessEncoderGpu.EncodeAsync", async () => lossless = await webpLossless.EncodeAsync(rgba, w, h));
             await Step("WebPDecoderGpu.DecodeAsync (lossless)", async () =>
                 True((await webpDec.DecodeAsync(lossless)).Pixels.AsSpan().SequenceEqual(rgba), "WebP lossless round trip after the warm-ups is not lossless"));
@@ -281,6 +310,9 @@ public abstract partial class CodecsTestBase
                 await Step($"BcnEncoderGpu.EncodeAsync ({format})", async () => blocks = await bcnEnc.EncodeAsync(rgba, w, h, format));
                 await Step($"BcnDecoderGpu.DecodeAsync ({format})", async () => await bcnDec.DecodeAsync(blocks, format, w, h));
             }
+            byte[] floats = new byte[w * h * 8], half = null!;
+            await Step("BcnEncoderGpu.EncodeHalfAsync", async () => half = await bcnEnc.EncodeHalfAsync(floats, w, h, BcnFormat.Bc6hUnsigned));
+            await Step("BcnDecoderGpu.DecodeHalfAsync", async () => await bcnDec.DecodeHalfAsync(half, BcnFormat.Bc6hUnsigned, w, h));
             True(imageSteps.Count == 0, $"{acc.AcceleratorType}: kernels loaded by image work after the warm-ups: " + string.Join(", ", imageSteps));
 
         }
@@ -311,8 +343,10 @@ public abstract partial class CodecsTestBase
             using var lz4Dec = new Lz4FrameDecompressorGpu(acc);
             using var snappyEnc = new SnappyCompressorGpu(acc, waveBlocks: 4);
             using var snappyDec = new SnappyDecompressorGpu(acc);
+            using var deflateEnc = new DeflateEncoderGpu(acc, 1);
+            using var deflateDec = new DeflateDecoderGpu(acc);
             Equal(cz, Count(), "kernels loaded by the compressor constructors (ShuffleFilterGpu, WeightPackGpu, GDeflate, LZ4 frame " +
-                "and Snappy compressors and decompressors)");
+                "and Snappy compressors and decompressors, DEFLATE encoder and decoder)");
 
             // The codecs need scatter stores (their tests are NotOnWebGL): the constructor checks above run on every
             // backend, the warm-ups and the work below where the codecs run.
@@ -328,9 +362,11 @@ public abstract partial class CodecsTestBase
             var compressorWarmUps = new (string Name, Func<Task> WarmUp)[]
             {
                 ("ShuffleFilterGpu", shuffle.WarmUpAsync), ("WeightPackGpu", weightPack.WarmUpAsync),
-                ("GDeflateCompressorGpu", gdeflateEnc.WarmUpAsync), ("GDeflateDecompressorGpu", gdeflateDec.WarmUpAsync),
+                ("GDeflateCompressorGpu (level 6)", () => gdeflateEnc.WarmUpAsync()), ("GDeflateCompressorGpu (level 9)", () => gdeflateEnc.WarmUpAsync(9)), ("GDeflateDecompressorGpu", gdeflateDec.WarmUpAsync),
                 ("Lz4FrameCompressorGpu", lz4Enc.WarmUpAsync), ("Lz4FrameDecompressorGpu", lz4Dec.WarmUpAsync),
                 ("SnappyCompressorGpu", snappyEnc.WarmUpAsync), ("SnappyDecompressorGpu", snappyDec.WarmUpAsync),
+                ("DeflateEncoderGpu (level 6)", () => deflateEnc.WarmUpAsync()), ("DeflateEncoderGpu (level 1)", () => deflateEnc.WarmUpAsync(new() { Level = 1 })),
+                ("DeflateDecoderGpu", deflateDec.WarmUpAsync),
             };
             foreach (var (name, warmUp) in compressorWarmUps)
                 True(await Compiled(warmUp) > 0, $"{name}.WarmUpAsync loaded no kernel");
@@ -353,10 +389,13 @@ public abstract partial class CodecsTestBase
             await Zip("ShuffleFilterGpu (byte)", async () => await shuffle.UnshuffleAsync(await shuffle.ShuffleAsync(data, 4), 4));
             await Zip("ShuffleFilterGpu (bit)", async () => await shuffle.BitUnshuffleAsync(await shuffle.BitShuffleAsync(data, 4), 4));
             await Zip("WeightPackGpu", async () => await weightPack.UnpackAsync(await weightPack.PackAsync(data, 4)));
-            await Zip("GDeflate", async () => await gdeflateDec.DecompressAsync(await gdeflateEnc.CompressAsync(data)));
+            foreach (int level in new[] { 6, 9 })
+                await Zip($"GDeflate (level {level})", async () => await gdeflateDec.DecompressAsync(await gdeflateEnc.CompressAsync(data, level)));
             await Zip("LZ4 frame", async () => await lz4Dec.DecompressAsync(await lz4Enc.CompressAsync(data)));
             foreach (var format in new[] { SnappyFormat.Raw, SnappyFormat.Framed })
                 await Zip($"Snappy ({format})", async () => await snappyDec.DecompressAsync(await snappyEnc.CompressAsync(data, format), format));
+            foreach (int level in new[] { 6, 1 })
+                await Zip($"DEFLATE (level {level})", async () => await deflateDec.DecodeAsync(await deflateEnc.EncodeAsync(data, new() { Level = level })));
             True(zipSteps.Count == 0, $"{acc.AcceleratorType}: kernels loaded by compressor work after the warm-ups: " + string.Join(", ", zipSteps));
         }
         finally

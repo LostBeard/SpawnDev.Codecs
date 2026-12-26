@@ -72,6 +72,9 @@ public abstract partial class CodecsTestBase
             using var small = new Vp8BoolEncoderParallelGpu(acc, windowSymbols: Vp8BoolEncoderParallelGpu.ChunkSymbols * Vp8BoolEncoderParallelGpu.GroupChunks);
             using var large = new Vp8BoolEncoderParallelGpu(acc);
             using var tinyBlocks = new Vp8BoolEncoderParallelGpu(acc, windowSymbols: 4 * Vp8BoolEncoderParallelGpu.ChunkSymbols * Vp8BoolEncoderParallelGpu.GroupChunks, blockBytes: 1);
+            // the serial mode (the CPU accelerators' coder), with small windows
+            using var oneThread = new Vp8BoolEncoderParallelGpu(acc, 4 * Vp8BoolEncoderParallelGpu.ChunkSymbols * Vp8BoolEncoderParallelGpu.GroupChunks,
+                Vp8BoolEncoderParallelGpu.DefaultBlockBytes, serial: true);
             using var st = acc.Allocate1D<int>(Vp8BoolEncoderGpu.StateInts);
             using var lens = acc.Allocate1D<long>(2);
             var failures = new List<string>();
@@ -150,6 +153,23 @@ public abstract partial class CodecsTestBase
                     {
                         if (offsets[i] != run) { failures.Add($"{name}: segment {i} offset {offsets[i]}, expected {run}"); break; }
                         run += counts[i];
+                    }
+                    if (which != 2)
+                    {
+                        actual.View.MemSet(0xAB);
+                        oneThread.Begin(dCounts.View, counts.Count, capacity);
+                        int total = await oneThread.SymbolCountAsync();
+                        if (total != n) failures.Add($"{name}: serial mode counts {total} symbols");
+                        var pacer = new LaunchPacer(acc);
+                        for (int w = 0; w == 0 || w * oneThread.WindowSymbols < n; w++)
+                        {
+                            window(oneThread.WindowSymbols, oneThread.Window, w * oneThread.WindowSymbols, n, seed, mode);
+                            await oneThread.CodeWaveSeriallyAsync(w, n, actual.View, lens.View.SubView(1, 1), vp9 != 0, pacer);
+                        }
+                        await acc.SynchronizeAsync();
+                        long[] ls = await lens.View.CopyToHostAsync();
+                        string? serialDiff = ls[0] != ls[1] ? $"length {ls[1]}, expected {ls[0]}" : await DeviceVerify.CompareAsync(acc, actual.View, expected.View, ls[0]);
+                        if (serialDiff != null) failures.Add($"{name}, serial mode: {serialDiff}");
                     }
                     Console.WriteLine($"[report] parallel bool coder {name}: {l[0]} bytes, {(diff == null ? "identical" : "DIFFERENT")}");
                 }

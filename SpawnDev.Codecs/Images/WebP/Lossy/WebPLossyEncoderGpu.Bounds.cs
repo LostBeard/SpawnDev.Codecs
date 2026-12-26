@@ -8,7 +8,8 @@
 //              + the token partition: every token codes one bit at a probability of at least 1/256, so at most a byte;
 //                tokens per macroblock at most 25 blocks x (1 + 16 coefficients x 19), from VP8RecordCoeffTokens
 //                (WebPLossyEncodeRowKernel.RecordCoeffTokens: 5 tree decisions, 2 category bits, 11 extra bits of
-//                category 6, the sign and the end-of-block bit) + 1024 bytes of coder slack;
+//                category 6, the sign and the end-of-block bit) + 1024 bytes of coder slack for each of at most 8 partitions
+//                and 3 bytes for the size of all but the last;
 //   ALPH chunk = 1 + width x height (WebPLosslessEncoderGpu.GetMaxAlphaEncodedSize: a longer stream is stored raw).
 // Real files are a small fraction of this (the bound is a guarantee, not an estimate).
 
@@ -28,7 +29,7 @@ public sealed partial class WebPLossyEncoderGpu
     private static long MaxVp8Payload(int width, int height)
     {
         long mbs = (long)((width + 15) >> 4) * ((height + 15) >> 4);
-        return 10 + (4096 + mbs * 64) + mbs * MaxTokensPerMacroblock + 1024;
+        return 10 + (4096 + mbs * 64) + mbs * MaxTokensPerMacroblock + 8 * 1024 + 7 * 3;
     }
 
     private static long Chunk(long payload) => 8 + payload + (payload & 1);

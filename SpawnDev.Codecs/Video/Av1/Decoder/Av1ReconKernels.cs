@@ -121,7 +121,7 @@ internal static class Av1ReconKernels
 
     private static int MiAt(ArrayView<int> st, int miRow, int miCol) => (miRow * st[Av1FrameMeta.MiStride] + miCol) * Av1Mi.Stride;
 
-    private static bool IsSmooth(int mode) => mode >= 9 && mode <= 11;   // SMOOTH, SMOOTH_V, SMOOTH_H (Y and UV numbering)
+    internal static bool IsSmooth(int mode) => mode >= 9 && mode <= 11;   // SMOOTH, SMOOTH_V, SMOOTH_H (Y and UV numbering)
 
     /// <summary>
     /// Intra reconstruction of superblock row <paramref name="sbRow"/> of every tile (thread = tile): the tile's transform
@@ -282,9 +282,9 @@ internal static class Av1ReconKernels
             else if (palette)
             {
                 // palette: dst = palette[color map]
-                int mapStride = miCols * 4;
-                int mapAt = st[Av1FrameMeta.ColorMapAt] + (plane != 0 ? mapStride * miRows * 4 : 0)
-                    + ((bMiRow * 4) >> ssy) * mapStride + ((bMiCol * 4) >> ssx);
+                int mapStride = Av1ParseKernels.ColorMapSide(miCols);
+                int mapAt = st[Av1FrameMeta.ColorMapAt] + (plane != 0 ? mapStride * Av1ParseKernels.ColorMapSide(miRows) : 0)
+                    + Av1ParseKernels.ColorMapOffset(mapStride, bMiRow, bMiCol, ssx, ssy);
                 int colors = Av1ParseKernels.PaletteAt(st, 0, bMiRow, bMiCol) + plane * 8;
                 int x0 = colOff * 4, y0 = rowOff * 4;
                 for (int r = 0; r < txh; r++)

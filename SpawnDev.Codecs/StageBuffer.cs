@@ -18,6 +18,7 @@ internal sealed class StageBuffer<T> : IDisposable where T : unmanaged
 {
     private readonly Accelerator _accelerator;
     private MemoryBuffer1D<T, Stride1D.Dense>? _buffer;
+    private List<MemoryBuffer1D<T, Stride1D.Dense>>? _outgrown;
 
     public StageBuffer(Accelerator accelerator)
     {
@@ -57,8 +58,26 @@ internal sealed class StageBuffer<T> : IDisposable where T : unmanaged
         return _buffer.View;
     }
 
+    /// <summary>
+    /// Like <see cref="Ensure"/>, for the scratch of a launcher that cannot await: launches of an earlier call may still be
+    /// queued, so a buffer that has become too small is kept until <see cref="Dispose"/>. It grows by half at least.
+    /// </summary>
+    public ArrayView1D<T, Stride1D.Dense> EnsureQueued(long length)
+    {
+        if (_buffer is not null && _buffer.Length < length)
+        {
+            (_outgrown ??= new()).Add(_buffer);
+            length = Math.Max(length, _buffer.Length + _buffer.Length / 2);
+            _buffer = null;
+        }
+        return Ensure(length);
+    }
+
     public void Dispose()
     {
+        if (_outgrown is not null)
+            foreach (var old in _outgrown) old.Dispose();
+        _outgrown = null;
         _buffer?.Dispose();
         _buffer = null;
     }

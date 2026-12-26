@@ -82,8 +82,12 @@ segmentation off, loop filter level 0, one tile. Fixed quantizer (same q index a
      nearest, at equal RGB PSNR 23% and 28% fewer; best of the seven on both clips and both measures. 86 / 42
      (libvpx-like): 30% / 35%. Wider dead zones (to 120) gain nothing in luma and lose in chroma. No decay over
      the clip (last 8 frames within 0.1 dB of the worst frame). Guard test
-     `Vp9EncoderGpu_InterDeadZone_SmallerThanRoundToNearest` (red-checked, 3 mutations). Key frames still round
-     to nearest (their CPU reference mirrors it byte for byte): the same measurement is owed for them.
+     `Vp9EncoderGpu_InterDeadZone_SmallerThanRoundToNearest` (red-checked, 3 mutations). The old key
+     frame path still rounds to nearest (its CPU reference mirrors it byte for byte).
+   - [x] Intra dead zone and both lambda divisors (2026-12-23, `Bench_Vp9EncoderGpu_RateDistortionAgainstLibvpx`, two
+     real clips, 8 frames): intra 16 with 80 / 48 and inter 8 with 100 / 48 need 3.9 and 6.5 % fewer bytes at equal luma
+     PSNR than 8 with 64 / 64 and 16 with 100 / 48; the key frame alone 2.4 and 5.3 % fewer. Against libvpx (as the
+     bench sets it) files need +32.9 and +22.9 %, the key frame alone +1.8 and +2.5 %.
 3. [ ] **Large skipped partitions** (32x32 / 64x64 when all leaves under them are skipped with one MV).
 4. [ ] **Backward adaptation + previous-frame MV candidates** (`error_resilient_mode = 0`; counts written by the
    entropy pass; the decoder's `Vp9AdaptKernels`).
@@ -92,7 +96,7 @@ segmentation off, loop filter level 0, one tile. Fixed quantizer (same q index a
      probabilities too: `Vp9BlockCoefEncoderGpu.EncodeBlockAdaptive`) and counts every symbol in the decoder's
      FRAME_COUNTS layout (kept in the pass's state buffer: no extra binding), Adapt + EndFrame after the tiles;
      the entropy pass writes the frame's MV map and `FindMvRefs` reads the previous frame's.
-     `Vp9EncoderGpu.BackwardAdaptation` (internal, default on; off = the error resilient frames of before).
+     `Vp9EncoderGpu.ErrorResilient` (default off; on = the error resilient frames of before).
      Key frames are unchanged (refresh_frame_context = 0: the first inter frame starts from the defaults).
    - [x] CPU accelerator: `Vp9EncoderGpu_BackwardAdaptation_SmallerAndDecodes` (12 frames, 192x128 and 70x50, both
      modes): decoder == encoder reconstruction on every frame, the encoder's symbol counts and four saved contexts
@@ -100,11 +104,112 @@ segmentation off, loop filter level 0, one tile. Fixed quantizer (same q index a
      Red-checked: 20 mutations red (every count, the MV map, the context steps); one (the corner block's implied
      SPLIT) is red only through the counts / contexts comparison: no coded symbol depends on it yet.
    - [ ] Velocity, CUDA, WebGPU lanes (NOT run: the entropy step's WGSL grew: screen it first, watchdog on).
-   - [ ] Measure on the real clips (vp9-encode-bench) and against libvpx's files of the same clips at equal PSNR
-     (`DemoConsole vp9-psnr`; ffmpeg -c:v libvpx-vp9 -crf N -b:v 0).
+   - [x] Measured on the real clips against libvpx (`Bench_Vp9EncoderGpu_RateDistortionAgainstLibvpx`; libvpx "good", cpu-used 0, no lookahead, 8 frames with one key frame,
+     Velocity on the RX 590's PC). BD-rate of the files' setting, all frames / the key frame alone, 2026-12-24 (part 92):
+     foreman +0.7 / -4.6 %, mobile -4.3 / -2.2 %, news -1.8 / -2.8 %, bbb -4.4 / -4.4 % (part 74, a day before: +16.1, -1.0, +14.4, +16.7 % over all frames).
+     Open: longer clips (the golden interval and a hidden alt-ref only count there; libvpx with its lookahead is the harder yardstick).
+   - [~] The loop filter (2026-12-23, `Vp9EncoderLoopFilterGpu`): key and inter frames, the decoder's kernels, of none and four levels around libvpx's guess from the
+         quantizer (a half, one, two and four times it) the one closest to the source over all planes. One level for the frame, with deltas by reference and mode on request (S7), no segments. Test
+         `Vp9EncoderGpu_LoopFilter_DecoderAgreesAndCloserToTheSource`, measurement `Bench_Vp9EncoderGpu_RateDistortionAgainstLibvpx`. Open: what it gains, its time per
+         frame (every candidate is a wavefront of superblock columns + 2 * rows launches), Chrome's build time of the filter's pipeline in the encoder.
    - [ ] Forward probability updates in the compressed header (the reader side is already in the loop).
-5. [ ] **Loop filter** on the reconstruction (decoder's kernels; key frames too).
-6. [ ] Measure, then decide: intra blocks in inter frames, scene-cut key frames, high-precision MVs, golden / altref.
+5. [~] **Loop filter** on the reconstruction: stage 4's note, 2026-12-23.
+6. [ ] The rest of the format: "All options" below.
+
+## All options (2026-12-23, Geordi)
+
+Goal: every option the decoder reads (`PLAN-Encoders-Full-Coverage.md`). The base is one path for every frame: the layouts of the decoder,
+one symbol pass that writes whatever they say, and the choices made by prices.
+
+- [~] **S1, one symbol pass** (`Vp9BlockSymbols`, b507b0c8): every block size, intra and inter blocks, coded transform sizes, all three references,
+  switchable filters; contexts from the finished layouts, so every 8x8 position is a thread of its own. The bool coder has a serial mode
+  (`Vp8BoolEncoderParallelGpu`, for the CPU accelerator). The old serial walker stays as the oracle (`WalkerEntropy`) until S4.
+- [~] **S2, key frames with all ten intra modes** (`Vp9IntraEncodeKernels.IntraWaveKernel`, 99af7aa0): one launch per anti-diagonal of 16x16 blocks,
+  luma then chroma: every mode's prediction, transform (DCT / ADST by mode), levels, D + lambda R with exact token prices (`Vp9EncT`), then the best one
+  for good. No residual past the picture's edge (fixes the key frames' zero padding below). `IntraModes = false`: the old DC-only frames, to compare with.
+  To measure: `IntraLambdaDivisor` (8; 16, 32), `IntraZbinQ7` / `IntraRoundQ7` (64 / 64; 80 / 48), Chrome's build time of the kernel (if it is
+  too long: the choice and the final round as two kernels).
+- [~] **S3, transform size per block** (TX_MODE_SELECT): 4x4 .. the block's size, for intra blocks (every mode with every size) and inter blocks, by
+  `Vp9EncodeCost.Levels`: squared error + lambda * exact token prices. The same function drops a transform block's levels that are not worth their bits, and an inter block
+  is skipped when all of its are not. Inter blocks are chosen in parallel, so contexts from other blocks are their middle case (prices only). One compressed
+  header writer for all frames. `TransformSizes = false`: the old behaviour (the walker needs it). To measure: `InterLambdaDivisor` with the dead zone.
+- [ ] **S4, block sizes.**
+  - [~] a. 8x8 blocks (`SmallBlocks`). Inter frames: every 8x8 unit searches a vector of its own (`SmallRefineKernel`); each 16x16 position is predicted and coded as
+    one block and as four, and keeps what costs less (`SetupKernel` phases, `ForwardKernel` costs: squared error + lambda * bits with the prices of partitions, modes and
+    vectors). Key frames: `IntraWaveKernel` codes the position whole, then its quarters, then the whole again when that is cheaper. To measure: the time of
+    the three prediction + transform passes.
+  - [~] b. 32x32 / 64x64 inter blocks (`LargeBlocks`, `Vp9LargeBlockKernels`). First only where four blocks had the identical vector, which real clips nearly never have (of about
+    100 areas of 32x32 in foreman 0 to 2 stayed whole at every quantizer; libvpx keeps 7 to 51, more the coarser the quantizer). Now an area takes the vector, reference and filter of
+    the quarter that predicts all of it best, and also areas with intra positions can become one block (written, not built yet). For each size and shape (d): candidates, their
+    errors, the prediction, what it costs.
+  - [~] c. 32x32 and 64x64 intra blocks with TX_32X32 or TX_16X16 on key frames (`LargeIntraBlocks`, `Vp9LargeIntraKernels`; written, not built yet): an area's quarters are
+    coded, then the area as one block with every mode, and the cheaper stays. The next blocks predict from it, so the anti-diagonals are those of the 64x64 areas, 13 launches
+    each (a frame has about three times as many as before). To measure: what it gives, and the time of a key frame. Open: large intra blocks in inter frames.
+  - [~] d. Rectangular inter blocks (`RectangularBlocks`; written, not built yet): 16x8 and 8x16 with a vector searched for each half, chosen like the 8x8 blocks; 32x16, 16x32, 64x32
+    and 32x64 from their quarters' vectors like b.
+    Below 8x8 (`TinyBlocks`; written, not built yet): each 8x8 unit's quarters and halves search vectors (`TinyRefineKernel`), the best of 8x4, 4x8 and 4x4 by its error is coded in
+    one more pass, and each unit keeps what costs less. The symbol pass gives each part its mode (`PartCandidates`, append_sub8x8_mvs_for_idx).
+    Intra blocks below 8x8 (written, not built yet): the intra wave codes each 8x8 quarter also as four 4x4 with a mode each; equal modes side by side or one above the other make
+    it 8x4 or 4x8.
+    16x8 and 8x16 intra blocks (written, not built yet): both halves of a 16x16 position with the modes that the whole and their quarters got; what costs least is coded again.
+    32x16 to 64x32 intra blocks (written, not built yet): the large intra kernel tries an area as one block and as both kinds of halves and writes only what costs least.
+    Large intra blocks in inter frames (written, not built yet): the same kernel, where all positions of an area have intra modes; the waves take the order of key frames only when
+    the counts of the intra test allow such an area.
+  - [ ] e. then the walker and the old key frame path go.
+- [~] **S5, probabilities** (`ForwardUpdates`, `Vp9ProbabilityUpdate`): forward updates in the compressed header from the frame's counts (all tiles are counted before the
+  header is written); key frames adapt and save theirs (refresh_frame_context = 1), so the first inter frame starts from them. Open: the choices' prices are those
+  from before the update.
+- [~] **S6, inter**: intra blocks in inter frames (`IntraBlocks`, `Vp9IntraEncodeKernels.IntraTestKernel`: chosen per 16x16 position in one launch, from the source's
+  own neighbours; then the intra wave on the diagonals that have any) and scene cuts in files (`MaxIntraPercent`), both written, not measured;
+  interpolation filters (`SwitchableFilters`, `FilterKernel`: each 16x16 position coded with every filter, the cheapest stays; written, not measured: two more passes a
+  frame). High-precision vectors (`HighPrecisionVectors`, `VectorFlagsKernel`; written, not built yet): an odd vector can only be coded where the vector a decoder predicts is
+  shorter than 8 pixels, and that one is known only after every block is chosen. But it comes from at most three 8x8 units above or left, or from the frame before at the same
+  place, so where all those are short in a superblock and the three before it, any vector is legal: two flags a superblock, and the passes after them keep what they say. Once
+  the references are chosen, each position's vector is refined to eighths and merged with its neighbours', coded once more, and the cheaper one stays; the 8x8 units search in
+  eighths too. Off from quantizer 200 on, as in libvpx. Test `Vp9EncoderGpu_HighPrecisionVectors_DecoderAgreesAndCostsLess`. Open: the limit 200, eighths for two references.
+  Golden and altref (`GoldenReferences`, `ReferenceKernel`; written, not measured): golden is the key frame, then every `GoldenInterval`-th inter frame, altref the golden frame before it; each
+  older frame gets a motion search and a coding pass, and every 16x16 position keeps the cheapest before it is split or gets a filter. A hidden
+  altref of a later picture: S7. Two references for a block (`CompoundPrediction`, `CompoundKernel`; written, not built yet): only in frames whose references have different
+  sign biases (VP9 allows no others), so with a hidden later frame. After the single references every 16x16 position is coded with each pair, at most two passes, and keeps one
+  that costs less; the header lets blocks have two only when a position took them. Large blocks join such positions; the four 8x8 blocks of a split one have the first
+  reference only. The vectors are those found in each reference alone. Test `Vp9EncoderGpu_CompoundPrediction_CostsLessInAFade`. Open: a search of both vectors together,
+  two references below 16x16, scaled references.
+- [~] **S7, the frame's options**: lossless frames (quantizer 0; written, not built yet): the 4x4 Walsh-Hadamard transform with exact levels for every block size, no loop
+  filter, no transform size in the headers; the same kernels, whose choices then compare exact bits (`Vp9EncodeCost.Levels` makes "without its levels" cost more than
+  anything). Files: `QIndex` 0. Hidden and repeated frames (`Vp9EncoderGpu.Frame`, `ShowReference`, `EncodeRepeatFrame`; written, not built yet): a frame says
+  whether it is shown, which references it becomes, the sign bias of golden and altref, and whether its probabilities are kept; one byte shows a stored picture, and the slots
+  change names, nothing is copied. Files: `AltRefInterval` (VP8's too): the hidden frame shares the packet of the next shown one, so MP4 can have it; a key frame right after it
+  makes it worthless, and it is dropped. Off by default until measured; repeated source pictures are not looked for.
+  The uncompressed header is written on the host from the decoder's description of a frame (`Vp9HeaderWriter`, `Vp9FrameInfo`), every field of it, in all profiles; the
+  accelerator puts the compressed header's length in. Loop filter deltas by reference and mode with the sharpness (`Vp9FilterOptions`), quantizer deltas (`Vp9QuantizerDeltas`),
+  both in files too (written, not built yet). The filter now runs after the entropy pass: with mode deltas it has to know which mode a block is coded with (a zero vector can
+  be NEARESTMV's). Tests `Vp9HeaderWriter_EveryField_IsReadBackByTheDecoder`, `Vp9EncoderGpu_FilterAndQuantizerDeltas_DecodersAgree`, `VideoFileEncoder_Vp9_Settings`.
+  Intra-only frames, all four saved contexts and their resets (`Vp9FrameOptions.IntraOnly`, `Context`, `ResetContexts`), `Vp9EncoderGpu.FrameParallel` and `ErrorResilient` (both in
+  files too), `ColorSpace`, `FullRange`, `RenderSize` (written, not built yet). Tests `Vp9EncoderGpu_IntraOnlyFramesAndContexts_DecodersShowWhatTheEncoderKeeps`,
+  `Vp9EncoderGpu_ColoursAndRenderSize_AreInTheHeaders`. Files stay BT.601: another colour space there needs the RGB conversion for it (VP8, VP9 and AV1 alike).
+  Segments (`Vp9EncoderGpu.Segments`, `VideoFileEncodeOptions.Vp9Segments`; written, not built yet): all four features (quantizer, filter level, reference, skip as `Still`), by a map
+  of 16x16 positions or by activity, `AdaptiveQuantization`. The frame's map lies behind the grid in the mode info buffer (no further binding in any kernel); what a segment decides
+  is in the encoder's arguments (`Vp9IArg.Segments`), so quantizers and lambdas are the block's own everywhere. Map: not sent where decoders have it, else with or without temporal
+  prediction, whichever is shorter (`Vp9SegmentKernels.CodingKernel`, `Vp9Segments.Coding`). Tests `Vp9EncoderGpu_Segments_DecodersShowWhatTheEncoderKeeps`,
+  `Vp9EncoderGpu_SegmentsWithFrameOptions_DecodersShowWhatTheEncoderKeeps`. The motion search weighs vectors by the frame's quantizer, not the segment's.
+  By activity a block has the segment of its own size: that of its 16x16 position, or of the mean over the 32x32 or 64x64 area (`Vp9SegmentKernels.ByActivityKernel`). The first
+  version had one segment a position, and blocks kept to it: 23 % more bytes at 320x192, the flat half hardly better. On frame 15 of the four bench clips only 3, 8, 13 and 32 % of the
+  32x32 areas had one segment by position. Costs in different segments are compared by what a bit is worth in each (`Vp9InterEncodeKernels.Exchange`), the filter's level goes with
+  the step, and `SettleKernel` writes the blocks' segments back into the map. On the test clip (320x192, half flat, half busy) by activity now takes 5.5 % fewer bytes than
+  no segments, with 23 % less squared error in the flat half and 53 % more in the busy one, where it shows least (Velocity, 2026-12-24; the first version: 28 % more bytes, 8 % more
+  error in the flat half). What it is worth on real clips: bench "adaptive quantization", judged by SSIM.
+  Profile 1 (`Vp9EncoderGpu.Chroma`: 4:2:2, 4:4:0, 4:4:4; `ColorSpace` Srgb = G, B, R planes; written, not built yet): the kernels take the chroma planes' subsampling from the decoder's
+  arguments (`Vp9RArg.SsX`, `SsY`), transform sizes from `uv_txsize_lookup`; a chroma plane has 4096 >> (SsX + SsY) coefficients a superblock. Plain key frames
+  (`Vp9KeyframeEncoderGpu`) stay 4:2:0. Test `Vp9EncoderGpu_ChromaFormats_DecodersShowWhatTheEncoderKeeps`.
+  Profiles 2 and 3 (`Vp9EncoderGpu.BitDepth` 10 and 12; written, not built yet): the kernels that touch samples are generic over the decoder's `IVp9Bits`; the 8-bit entries
+  stay as they were (precompiled for WebGPU), those for two-byte samples are loaded by the first frame that needs them. Ranges at 12 bits: coefficients (8 x orthonormal) below
+  2^20, squares summed in three 32-bit parts, levels kept as shorts (a larger one is clamped and its error counted, so the choice falls on smaller transforms), level * step
+  within 8 bits more than the samples, category 6 with 16 and 18 extra bits. Tests `Vp9EncoderGpu_HighBitDepth_`, `_SamePictureAtEveryBitDepth_`, `_FullScaleStepsAt12Bits_`.
+  In files (`VideoFileEncodeOptions.Vp9Chroma`, `Vp9BitDepth`, `Vp9ColorSpace`; written, not built yet): `RgbToYuvGpu` makes the planes from the float frames, in integers, so
+  that every backend gets the same; files without these options take the old way and stay byte for byte what they were. `vpcC` has the profile, bits, chroma code and
+  colours, WebM the VP9 CodecPrivate and a Colour element. MP4 has no code for 4:4:0. Rate control counts steps in 8-bit units.
+  The loaders (`WebMVideoLoaderGpu`, `VideoLoaderGpu`) make RGB of every one of these formats again, of AV1's too (`YuvToRgbGpu`; written, not built yet), by the colours the
+  frame headers name. Tests `YuvToRgbGpu_EveryFormat_MatchesFfmpeg`, `VideoLoaderGpu_EveryFormat_MatchesFfmpeg`, and the loaded pictures in `VideoFileEncoder_Vp9Formats_`.
 
 ## Entropy speed and tiles (2026-11-13, Geordi)
 
@@ -125,7 +230,7 @@ segmentation off, loop filter level 0, one tile. Fixed quantizer (same q index a
   [0,8) [8,15) [15,23) [23,30), libvpx [0,7) [7,15) [15,22) [22,30); its test asserts the wrong values. Use master's
   formula (decoder `Vp9ParseKernels.Tiles.cs:341`, `Vp9ReconKernels.cs:234`, References `Vp9TileLayout`).
   Steps, each green with tiles off by default:
-  1. Header kernels (key `Vp9FrameUncompressedHeaderKernel`, inter `Vp9InterHeaderKernels.UncompressedHeaderKernel`):
+  1. Header kernels (key `Vp9FrameUncompressedHeaderKernel`, inter `Vp9HeaderWriter` since 2026-12-23):
      log2TileCols / log2TileRows arguments.
   2. Assembler: multi-tile layout, one thread per output byte like the current one (the branch's is one thread).
   3. Tile-major slot order (tile row, tile col, superblock raster inside the tile); one coder stream per tile.
@@ -155,8 +260,7 @@ segmentation off, loop filter level 0, one tile. Fixed quantizer (same q index a
   the last 8x8 costs bits on every frame. INTER FRAMES FIXED 2026-11-12 (no residual past the picture's edge, the
   motion search scores only pixels inside it): inter / key bytes went from 66% / 72% / 101% to 36% / 33% / 23% at
   80x50 / 70x50 / 200x9; guard in `Vp9EncoderGpu_InterFrames_DecoderMatchesEncoderReconstruction`, red-checked.
-  KEY FRAMES still code the zero padding: repeat the edge (or drop the residual) there (changes key frame bytes:
-  CPU reference too).
+  KEY FRAMES: dropped with S2's kernel (99af7aa0); only the old DC-only path (`IntraModes = false`) still codes it.
 
 ## Tests (per stage)
 - Every frame: encoder's frame buffer == `Vp9DecoderGpu` output (no drift over a clip, sizes with every edge leaf

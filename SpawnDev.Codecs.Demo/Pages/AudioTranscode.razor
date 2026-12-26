@@ -1,374 +1,335 @@
 @page "/audio"
 @using System.Diagnostics
+@using System.Globalization
+@using global::ILGPU
+@using global::ILGPU.Runtime
+@using SpawnDev.ILGPU.WebGPU
+@using SpawnDev.ILGPU.Wasm
 @using SpawnDev.SpawnJS
 @using SpawnDev.SpawnJS.JSObjects
+@using SpawnDev.Codecs.Audio
 @using SpawnDev.Codecs.Audio.Flac
+@using SpawnDev.Codecs.Audio.Mp3
 @using SpawnDev.Codecs.Audio.Opus
 @using SpawnDev.Codecs.Audio.Vorbis
+@using SpawnDev.Codecs.Video
+@implements IDisposable
 @inject SpawnJSRuntime JS
 
 <PageTitle>SpawnDev.Codecs Audio Demo</PageTitle>
 
-<h1>Browser Audio Transcode Demo</h1>
+<h1>Audio in the browser, on the GPU</h1>
 
-<p>Encode a synthetic mono PCM signal through every audio codec in this library, decode it back, and compare the recovered waveform to the source. All work runs in the browser via SpawnDev.Codecs Blazor WASM (no native binaries, no patent-encumbered codecs).</p>
+<p>
+    Choose a sound file. It is decoded here, encoded to Opus, Vorbis, FLAC and MP3, and you can play and download every result.
+    The file stays on this computer: encoders and decoders are ILGPU kernels, which run on WebGPU, or on Wasm where there is no WebGPU.
+</p>
 
-<div style="margin-bottom: 1rem;">
-    <label>Frequency (Hz): <input type="number" @bind="ToneHz" style="width:6em" min="50" max="8000" step="50" /></label>
-    <label>Duration (s): <input type="number" @bind="DurationSec" style="width:5em" min="0.25" max="5" step="0.25" /></label>
-    <label>Amplitude: <input type="number" @bind="Amplitude" style="width:5em" min="0.05" max="1.0" step="0.05" /></label>
-    <button class="btn btn-primary" @onclick="RunAsync" disabled="@_running">
-        @(_running ? "Running..." : "Encode + decode all 3 codecs")
-    </button>
+<div style="margin-bottom:1rem; display:flex; gap:1rem; flex-wrap:wrap; align-items:center;">
+    <label>Runs on
+        <select value="@_backend" @onchange="e => SetBackend((string)e.Value!)" disabled="@_running">
+            <option value="WebGPU">WebGPU</option>
+            <option value="Wasm">Wasm</option>
+        </select>
+    </label>
+    <InputFile OnChange="OpenAsync" disabled="@_running" accept="audio/*,video/webm,video/mp4,.mkv,.mka,.opus,.ogg,.oga,.flac,.w64,.aif,.aiff,.au" />
+    <button class="btn btn-secondary" @onclick="UseTones" disabled="@_running">Use test tones</button>
+    <label>Opus, Vorbis, MP3:
+        <select @bind="_kbps" disabled="@_running">
+            @foreach (int k in new[] { 48, 64, 96, 128, 160, 192, 256, 320 })
+            {
+                <option value="@k">@k kb/s</option>
+            }
+        </select>
+    </label>
+    <button class="btn btn-primary" @onclick="RunAsync" disabled="@(_running || _sound == null)">@(_running ? "Working..." : "Encode to all four")</button>
 </div>
 
-@if (_results.Count > 0)
+<p style="color:#555;">Reads Ogg (Opus, Vorbis, FLAC), MP3, FLAC, WAV, AIFF, AU and the sound of WebM, Matroska and MP4 files.</p>
+
+@if (_message.Length > 0)
 {
-    <table style="border-collapse:collapse;">
-        <thead>
-            <tr>
-                <th style="text-align:left;padding:4px 12px;">Codec</th>
-                <th style="text-align:right;padding:4px 12px;">Encoded bytes</th>
-                <th style="text-align:right;padding:4px 12px;">Compression</th>
-                <th style="text-align:right;padding:4px 12px;">Encode ms</th>
-                <th style="text-align:right;padding:4px 12px;">Decode ms</th>
-                <th style="text-align:right;padding:4px 12px;">SNR (dB)</th>
-                <th style="text-align:right;padding:4px 12px;">Decoded samples</th>
-                <th style="text-align:left;padding:4px 12px;">Result</th>
-            </tr>
-        </thead>
-        <tbody>
-            @foreach (var r in _results)
-            {
-                <tr>
-                    <td style="padding:4px 12px;">@r.Codec</td>
-                    <td style="text-align:right;padding:4px 12px;">@r.EncBytes</td>
-                    <td style="text-align:right;padding:4px 12px;">@r.CompressionRatio.ToString("F2")x</td>
-                    <td style="text-align:right;padding:4px 12px;">@r.EncMs.ToString("F1")</td>
-                    <td style="text-align:right;padding:4px 12px;">@r.DecMs.ToString("F1")</td>
-                    <td style="text-align:right;padding:4px 12px;">
-                        @(double.IsInfinity(r.SnrDb) ? "inf" : r.SnrDb.ToString("F1"))
-                    </td>
-                    <td style="text-align:right;padding:4px 12px;">@r.DecodedSamples</td>
-                    <td style="padding:4px 12px;">@r.Status</td>
-                </tr>
-            }
-        </tbody>
-    </table>
+    <p><strong>@_message</strong></p>
 }
 
-<h2>Source waveform</h2>
-<canvas id="src-wave" width="800" height="120" style="border:1px solid #888;"></canvas>
+@if (_sound != null)
+{
+    <p>
+        <strong>@_name</strong>: @_sound.Channels @(_sound.Channels == 1 ? "channel" : "channels"), @_sound.SampleRate Hz, @Seconds.ToString("F1", Invariant) s
+    </p>
+    <canvas id="wave-source" width="800" height="90" style="border:1px solid #888; max-width:100%;"></canvas>
+}
 
-<h2>Decoded waveforms</h2>
-<div style="display:flex; flex-direction:column; gap:1rem;">
-    <div>
-        <h3 style="margin-bottom:0;">FLAC (lossless)</h3>
-        <canvas id="flac-wave" width="800" height="120" style="border:1px solid #888;"></canvas>
+@foreach (var r in _results)
+{
+    <div style="margin-top:1.25rem; border-top:1px solid #ccc; padding-top:.75rem;">
+        <h3 style="margin:0 0 .25rem 0;">@r.Codec</h3>
+        @if (r.Url == null)
+        {
+            <p>@r.Text</p>
+        }
+        else
+        {
+            <p style="margin:.25rem 0;">@r.Text</p>
+            <div style="display:flex; gap:1rem; align-items:center; flex-wrap:wrap;">
+                <audio controls src="@r.Url"></audio>
+                <a href="@r.Url" download="@r.FileName">Download @r.FileName</a>
+            </div>
+            <canvas id="@($"wave-{r.Codec}")" width="800" height="90" style="border:1px solid #888; max-width:100%;"></canvas>
+        }
     </div>
-    <div>
-        <h3 style="margin-bottom:0;">Vorbis (lossy, Ogg)</h3>
-        <canvas id="vorbis-wave" width="800" height="120" style="border:1px solid #888;"></canvas>
-    </div>
-    <div>
-        <h3 style="margin-bottom:0;">Opus (lossy, Ogg, 48 kHz)</h3>
-        <canvas id="opus-wave" width="800" height="120" style="border:1px solid #888;"></canvas>
-    </div>
-</div>
+}
 
 @code {
-    int ToneHz = 440;
-    double DurationSec = 1.0;
-    double Amplitude = 0.5;
-    bool _running;
+    private static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
+    private const long LargestFile = 512L << 20;
 
-    sealed record Result(
-        string Codec,
-        int EncBytes,
-        double CompressionRatio,
-        double EncMs,
-        double DecMs,
-        double SnrDb,
-        int DecodedSamples,
-        string Status);
+    /// <summary>A codec's result: what the page says about it, and its file.</summary>
+    private sealed record Result(string Codec, string Text, string? Url = null, string FileName = "");
 
-    List<Result> _results = new();
+    private string _backend = "WebGPU", _message = "", _name = "";
+    private int _kbps = 128;
+    private bool _running;
+    private LoadedAudio? _sound;
+    private readonly List<Result> _results = new();
+    private Context? _context;
+    private Accelerator? _accelerator;
+    private AudioLoaderGpu? _loader;
 
-    const int SampleRateHz = 44100;
-    const int OpusSampleRateHz = 48000; // Opus is locked to 48 kHz internally
+    private double Seconds => _sound == null ? 0 : _sound.Samples.Length / (double)_sound.Channels / _sound.SampleRate;
 
-    async Task RunAsync()
+    private void SetBackend(string backend)
     {
-        _running = true;
-        _results = new List<Result>();
-        StateHasChanged();
-        await Task.Yield();
+        _backend = backend;
+        FreeAccelerator();
+    }
 
-        // Synthesize a mono sine wave at SampleRateHz.
-        int sampleCount = (int)(DurationSec * SampleRateHz);
-        var srcFloat = new float[sampleCount];
-        var srcInt16 = new int[sampleCount]; // FLAC takes int samples
-        for (int i = 0; i < sampleCount; i++)
+    // The accelerator stays until another one is chosen: it holds the compiled kernels
+    private async Task<Accelerator> AcceleratorAsync()
+    {
+        if (_accelerator != null) return _accelerator;
+        if (_backend == "WebGPU")
         {
-            double t = i / (double)SampleRateHz;
-            float v = (float)(Amplitude * Math.Sin(2.0 * Math.PI * ToneHz * t));
-            srcFloat[i] = v;
-            srcInt16[i] = (int)Math.Round(v * 32767.0);
-        }
-        DrawWave("src-wave", srcFloat, 800, 120);
-
-        // FLAC: int PCM -> .flac bytes -> int PCM (lossless)
-        await RunCodec("FLAC", "flac-wave",
-            sampleCount,
-            () =>
+            Context? context = null;
+            try
             {
-                var bytes = FlacEncoder.EncodeStream(srcInt16, SampleRateHz, channels: 1, bitsPerSample: 16);
-                return bytes;
-            },
-            (bytes) =>
-            {
-                var dec = FlacDecoder.Decode(bytes);
-                // FlacDecoder returns interleaved int samples in original bit-depth.
-                var decFloat = new float[dec.InterleavedSamples.Length];
-                for (int i = 0; i < decFloat.Length; i++)
-                    decFloat[i] = dec.InterleavedSamples[i] / 32767.0f;
-                return decFloat;
-            },
-            srcFloat, samplesPerSecondOfDecoded: SampleRateHz);
-
-        // Vorbis: float PCM -> .ogg -> float PCM
-        await RunCodec("Vorbis", "vorbis-wave",
-            sampleCount,
-            () =>
-            {
-                var enc = new VorbisAudioEncoder(new VorbisAudioEncoderOptions
+                var builder = Context.Create();
+                await builder.WebGPU();
+                context = builder.ToContext();
+                var devices = context.GetWebGPUDevices();
+                if (devices.Count > 0)
                 {
-                    SampleRateHz = SampleRateHz,
-                    Channels = 1,
-                    BlockSize = 1024,
-                });
-                return enc.EncodeStream(srcFloat);
-            },
-            (bytes) =>
-            {
-                var dec = VorbisOggDecoder.Decode(bytes);
-                return dec.InterleavedSamples;
-            },
-            srcFloat, samplesPerSecondOfDecoded: SampleRateHz);
-
-        // Opus: chunk into 20 ms frames at 48 kHz, encode -> .opus -> 48 kHz float PCM.
-        // Resample source from SampleRateHz to 48 kHz for fair Opus comparison.
-        var srcOpus = ResampleLinear(srcFloat, SampleRateHz, OpusSampleRateHz);
-        int frameSamples48k = OpusSampleRateHz / 50; // 20 ms = 960 samples @ 48 kHz
-        await RunCodec("Opus", "opus-wave",
-            srcOpus.Length,
-            () => EncodeOpusOgg(srcOpus, frameSamples48k),
-            async (bytes) =>
-            {
-                var dec = await OpusOggDecoder.DecodeAsync(bytes);
-                return dec.InterleavedSamples48kHz;
-            },
-            srcOpus, samplesPerSecondOfDecoded: OpusSampleRateHz);
-
-        _running = false;
-        StateHasChanged();
-    }
-
-    static byte[] EncodeOpusOgg(float[] mono48k, int frameSamples)
-    {
-        using var enc = new OpusEncoder(new OpusEncoderConfig
-        {
-            SampleRateHz = OpusSampleRateHz,
-            ChannelCount = 1,
-            Application = OpusEncoderApplication.Audio,
-        });
-        var packets = new List<byte[]>();
-        var packetBuf = new byte[1500]; // RFC 6716 max ~1275, give some headroom.
-        int idx = 0;
-        while (idx + frameSamples <= mono48k.Length)
-        {
-            int n = enc.EncodeFrame(mono48k.AsSpan(idx, frameSamples), packetBuf, frameSamples);
-            packets.Add(packetBuf.AsSpan(0, n).ToArray());
-            idx += frameSamples;
-        }
-        // Tail: pad the last partial frame with silence so EncodeFrame accepts it.
-        if (idx < mono48k.Length)
-        {
-            var tail = new float[frameSamples];
-            int rem = mono48k.Length - idx;
-            mono48k.AsSpan(idx, rem).CopyTo(tail);
-            int n = enc.EncodeFrame(tail, packetBuf, frameSamples);
-            packets.Add(packetBuf.AsSpan(0, n).ToArray());
-        }
-        return OpusOggEncoder.Encode(packets, new OpusOggEncoderOptions
-        {
-            OutputChannels = 1,
-            InputSampleRateHz = OpusSampleRateHz,
-            PreSkip = 312,
-            Vendor = "SpawnDev.Codecs Audio Demo",
-        });
-    }
-
-    static float[] ResampleLinear(float[] src, int srcRate, int dstRate)
-    {
-        if (srcRate == dstRate) return src;
-        long dstLen = (long)src.Length * dstRate / srcRate;
-        var dst = new float[(int)dstLen];
-        double ratio = (double)srcRate / dstRate;
-        for (int i = 0; i < dst.Length; i++)
-        {
-            double srcIdx = i * ratio;
-            int s0 = (int)srcIdx;
-            int s1 = Math.Min(s0 + 1, src.Length - 1);
-            float frac = (float)(srcIdx - s0);
-            dst[i] = src[s0] * (1 - frac) + src[s1] * frac;
-        }
-        return dst;
-    }
-
-    async Task RunCodec(
-        string codec, string canvasId, int sourceSampleCount,
-        Func<byte[]> encode,
-        Func<byte[], float[]> decode,
-        float[] reference, int samplesPerSecondOfDecoded)
-    {
-        await RunCodecCore(codec, canvasId, sourceSampleCount,
-            () => Task.FromResult(encode()),
-            (bytes) => Task.FromResult(decode(bytes)),
-            reference, samplesPerSecondOfDecoded);
-    }
-
-    async Task RunCodec(
-        string codec, string canvasId, int sourceSampleCount,
-        Func<byte[]> encode,
-        Func<byte[], Task<float[]>> decode,
-        float[] reference, int samplesPerSecondOfDecoded)
-    {
-        await RunCodecCore(codec, canvasId, sourceSampleCount,
-            () => Task.FromResult(encode()),
-            decode,
-            reference, samplesPerSecondOfDecoded);
-    }
-
-    async Task RunCodecCore(
-        string codec, string canvasId, int sourceSampleCount,
-        Func<Task<byte[]>> encode,
-        Func<byte[], Task<float[]>> decode,
-        float[] reference, int samplesPerSecondOfDecoded)
-    {
-        var swEnc = Stopwatch.StartNew();
-        byte[] encoded;
-        try { encoded = await encode(); }
-        catch (Exception ex)
-        {
-            _results.Add(new Result(codec, 0, 0, 0, 0, 0, 0, $"ENCODE FAIL: {ex.Message}"));
-            StateHasChanged();
-            return;
-        }
-        swEnc.Stop();
-
-        var swDec = Stopwatch.StartNew();
-        float[] decoded;
-        try { decoded = await decode(encoded); }
-        catch (Exception ex)
-        {
-            _results.Add(new Result(codec, encoded.Length, 0, swEnc.Elapsed.TotalMilliseconds, 0, 0, 0,
-                $"DECODE FAIL: {ex.Message}"));
-            StateHasChanged();
-            return;
-        }
-        swDec.Stop();
-
-        // Compute SNR vs reference (over the overlapping range, after lining up
-        // potential codec-side latency by trimming the longer of the two).
-        double snr = ComputeSnrDb(reference, decoded);
-
-        // Source PCM as int16 at SampleRateHz: 2 bytes per sample.
-        int rawBytes = reference.Length * 2;
-        double compression = encoded.Length > 0 ? (double)rawBytes / encoded.Length : 0;
-
-        DrawWave(canvasId, decoded, 800, 120);
-
-        _results.Add(new Result(
-            codec,
-            encoded.Length,
-            compression,
-            swEnc.Elapsed.TotalMilliseconds,
-            swDec.Elapsed.TotalMilliseconds,
-            snr,
-            decoded.Length,
-            "OK"));
-        StateHasChanged();
-        await Task.Yield();
-    }
-
-    static double ComputeSnrDb(float[] reference, float[] decoded)
-    {
-        if (reference.Length == 0 || decoded.Length == 0) return 0;
-        // Pick the smaller length; both encoders may add or trim a bit of latency.
-        int n = Math.Min(reference.Length, decoded.Length);
-        double sigPow = 0;
-        double errPow = 0;
-        for (int i = 0; i < n; i++)
-        {
-            sigPow += (double)reference[i] * reference[i];
-            double e = reference[i] - decoded[i];
-            errPow += e * e;
-        }
-        if (errPow <= 0) return double.PositiveInfinity;
-        if (sigPow <= 0) return 0;
-        return 10.0 * Math.Log10(sigPow / errPow);
-    }
-
-    void DrawWave(string canvasId, float[] samples, int width, int height)
-    {
-        // Min/max per pixel column for a fast peak waveform.
-        var rgba = new byte[width * height * 4];
-        // Fill background light gray.
-        for (int i = 0; i < rgba.Length; i += 4)
-        {
-            rgba[i + 0] = 250;
-            rgba[i + 1] = 250;
-            rgba[i + 2] = 250;
-            rgba[i + 3] = 255;
-        }
-        // Center axis (gray).
-        int yMid = height / 2;
-        for (int x = 0; x < width; x++)
-        {
-            int dst = (yMid * width + x) * 4;
-            rgba[dst + 0] = 200;
-            rgba[dst + 1] = 200;
-            rgba[dst + 2] = 200;
-            rgba[dst + 3] = 255;
-        }
-        if (samples.Length > 0)
-        {
-            for (int x = 0; x < width; x++)
-            {
-                int s0 = (int)((long)x * samples.Length / width);
-                int s1 = (int)((long)(x + 1) * samples.Length / width);
-                if (s1 <= s0) s1 = s0 + 1;
-                if (s1 > samples.Length) s1 = samples.Length;
-                float min = float.MaxValue, max = float.MinValue;
-                for (int i = s0; i < s1; i++)
-                {
-                    float v = samples[i];
-                    if (v < min) min = v;
-                    if (v > max) max = v;
-                }
-                int yMin = (int)Math.Clamp(yMid - max * (height / 2 - 2), 0, height - 1);
-                int yMax = (int)Math.Clamp(yMid - min * (height / 2 - 2), 0, height - 1);
-                if (yMin > yMax) (yMin, yMax) = (yMax, yMin);
-                for (int y = yMin; y <= yMax; y++)
-                {
-                    int dst = (y * width + x) * 4;
-                    rgba[dst + 0] = 30;
-                    rgba[dst + 1] = 100;
-                    rgba[dst + 2] = 200;
-                    rgba[dst + 3] = 255;
+                    _accelerator = await devices[0].CreateAcceleratorAsync(context);
+                    _context = context;
                 }
             }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[audio demo] no WebGPU: {ex.Message}");
+            }
+            if (_accelerator == null)
+            {
+                context?.Dispose();
+                _backend = "Wasm";
+                _message = "This browser has no WebGPU, so the page runs on Wasm.";
+            }
+        }
+        if (_accelerator == null)
+        {
+            var builder = Context.Create();
+            builder.Wasm();
+            _context = builder.ToContext();
+            _accelerator = await _context.CreateWasmAcceleratorAsync();
+        }
+        _loader = new AudioLoaderGpu(_accelerator);
+        return _accelerator;
+    }
+
+    private void FreeAccelerator()
+    {
+        _loader?.Dispose();
+        _accelerator?.Dispose();
+        _context?.Dispose();
+        (_loader, _accelerator, _context) = (null, null, null);
+    }
+
+    private async Task SayAsync(string message)
+    {
+        _message = message;
+        StateHasChanged();
+        await Task.Delay(1);   // the browser draws it
+    }
+
+    private async Task OpenAsync(InputFileChangeEventArgs e)
+    {
+        _running = true;
+        ClearResults();
+        _sound = null;
+        try
+        {
+            await SayAsync($"Decoding {e.File.Name}. The first file waits until its decoder's kernels are built.");
+            using var stream = new MemoryStream();
+            await e.File.OpenReadStream(LargestFile).CopyToAsync(stream);
+            await AcceleratorAsync();
+            var file = await _loader!.LoadAsync(stream.ToArray());
+            if (file.Audio == null) await SayAsync($"{e.File.Name}: its sound ({file.UndecodedAudio?.Codec}) is of a codec that is not decoded here.");
+            else if (file.Audio.Samples.Length == 0) await SayAsync($"{e.File.Name} has no sound.");
+            else await ShowAsync(file.Audio, e.File.Name);
+        }
+        catch (Exception ex)
+        {
+            await SayAsync($"{e.File.Name}: {ex.Message}");
+        }
+        finally
+        {
+            _running = false;
+        }
+    }
+
+    // Two seconds of stereo: a chord on the left, a rising tone on the right
+    private async Task UseTones()
+    {
+        ClearResults();
+        const int rate = 48000, samples = 2 * rate;
+        var pcm = new float[2 * samples];
+        for (int n = 0; n < samples; n++)
+        {
+            double t = n / (double)rate, fade = Math.Min(1, Math.Min(t, 2 - t) * 50);
+            pcm[2 * n] = (float)(fade * 0.2 * (Math.Sin(2 * Math.PI * 220 * t) + Math.Sin(2 * Math.PI * 277.18 * t) + Math.Sin(2 * Math.PI * 329.63 * t)));
+            pcm[2 * n + 1] = (float)(fade * 0.4 * Math.Sin(2 * Math.PI * (200 * t + 450 * t * t)));
+        }
+        await ShowAsync(new LoadedAudio(rate, 2, pcm), "test tones");
+    }
+
+    private async Task ShowAsync(LoadedAudio sound, string name)
+    {
+        (_sound, _name) = (sound, name);
+        await SayAsync("");
+        DrawWave("wave-source", sound);
+    }
+
+    private async Task RunAsync()
+    {
+        if (_sound is not { } sound) return;
+        _running = true;
+        ClearResults();
+        try
+        {
+            await SayAsync("Starting.");
+            var acc = await AcceleratorAsync();
+            string name = Path.GetFileNameWithoutExtension(_name);
+            int bitrate = _kbps * 1000;
+
+            var opus = new OggOpusEncodeOptions { Bitrate = bitrate };
+            await EncodeAsync("Opus", name + ".opus", "audio/ogg", () => OggOpusEncoder.WarmUpAsync(acc, sound.Channels, opus),
+                () => OggOpusEncoder.EncodeAsync(acc, sound.Samples, sound.SampleRate, sound.Channels, opus));
+
+            var vorbis = new VorbisEncodeOptions { Bitrate = bitrate, ManageBitrate = false };
+            await EncodeAsync("Vorbis", name + ".ogg", "audio/ogg", () => OggVorbisEncoder.WarmUpAsync(acc, sound.Channels, vorbis),
+                () => OggVorbisEncoder.EncodeAsync(acc, sound.Samples, sound.SampleRate, sound.Channels, vorbis));
+
+            using var flac = new FlacEncoderGpu(acc);
+            await EncodeAsync("FLAC", name + ".flac", "audio/flac", flac.WarmUpAsync, () => flac.EncodeAsync(sound.Samples, sound.Channels, sound.SampleRate));
+
+            using var mp3 = new Mp3EncoderGpu(acc);
+            // below 32 kHz MP3 has bitrates up to 160 kb/s
+            var mp3Options = new Mp3EncodeOptions { BitrateKbps = sound.SampleRate < 32000 ? Math.Min(_kbps, 160) : _kbps };
+            await EncodeAsync("MP3", name + ".mp3", "audio/mpeg", mp3.WarmUpAsync, () => mp3.EncodeAsync(sound.Samples, sound.Channels, sound.SampleRate, mp3Options));
+            await SayAsync("");
+        }
+        catch (Exception ex)
+        {
+            await SayAsync(ex.Message);
+        }
+        finally
+        {
+            _running = false;
+        }
+    }
+
+    // Builds the kernels, encodes, decodes what came out, and shows it
+    private async Task EncodeAsync(string codec, string fileName, string type, Func<Task> warmUp, Func<Task<byte[]>> encode)
+    {
+        try
+        {
+            await SayAsync($"{codec}: building the kernels. This takes longest the first time.");
+            var time = Stopwatch.StartNew();
+            await warmUp();
+            double built = time.Elapsed.TotalSeconds;
+            await SayAsync($"{codec}: encoding.");
+            time.Restart();
+            byte[] file = await encode();
+            double encoded = time.Elapsed.TotalSeconds;
+            await SayAsync($"{codec}: decoding it again.");
+            await _loader!.WarmUpAsync(file);
+            time.Restart();
+            var back = (await _loader.LoadAsync(file)).Audio!;
+            double decoded = time.Elapsed.TotalSeconds;
+
+            string text = string.Create(Invariant, $"{file.Length / 1024.0:F0} KB, {file.Length * 8 / Seconds / 1000:F0} kb/s. Encoded in {encoded:F2} s ({Seconds / encoded:F1} times real time), decoded in {decoded:F2} s ({Seconds / decoded:F1} times real time); kernels ready after {built:F1} s. {Check(codec, back)}");
+            using var blob = new Blob(new[] { file }, new BlobOptions { Type = type });
+            _results.Add(new Result(codec, text, URL.CreateObjectURL(blob), fileName));
+            StateHasChanged();
+            await Task.Delay(1);   // its canvas is there
+            DrawWave($"wave-{codec}", back);
+        }
+        catch (Exception ex)
+        {
+            _results.Add(new Result(codec, ex.Message));
+            StateHasChanged();
+        }
+    }
+
+    private string Check(string codec, LoadedAudio back)
+    {
+        var sound = _sound!;
+        if (codec == "FLAC")
+        {
+            float most = 0;
+            if (back.Samples.Length != sound.Samples.Length) return $"{back.Samples.Length / back.Channels} samples came back, not {sound.Samples.Length / sound.Channels}.";
+            for (int i = 0; i < back.Samples.Length; i++) most = Math.Max(most, Math.Abs(back.Samples[i] - Math.Clamp(sound.Samples[i], -1, 32767f / 32768)));
+            return most <= 0.5f / 32768 ? "Every sample came back, exact to 16 bits." : string.Create(Invariant, $"The largest difference is {most * 32768:F1} steps of 16 bits.");
+        }
+        if (back.SampleRate != sound.SampleRate) return $"Opus has {back.SampleRate} Hz inside: {back.Samples.Length / back.Channels} samples.";
+        return back.Samples.Length == sound.Samples.Length ? "As many samples came back as went in." : $"{back.Samples.Length / back.Channels} samples came back, not {sound.Samples.Length / sound.Channels}.";
+    }
+
+    private void ClearResults()
+    {
+        foreach (var r in _results)
+            if (r.Url != null) URL.RevokeObjectURL(r.Url);
+        _results.Clear();
+    }
+
+    public void Dispose()
+    {
+        ClearResults();
+        FreeAccelerator();
+    }
+
+    // The lowest and highest sample of all channels in each column
+    private void DrawWave(string canvasId, LoadedAudio sound)
+    {
+        const int width = 800, height = 90, middle = height / 2;
+        var rgba = new byte[width * height * 4];
+        void Put(int x, int y, byte r, byte g, byte b)
+        {
+            int at = (y * width + x) * 4;
+            (rgba[at], rgba[at + 1], rgba[at + 2], rgba[at + 3]) = (r, g, b, 255);
+        }
+        int samples = sound.Samples.Length / sound.Channels;
+        for (int x = 0; x < width; x++)
+        {
+            for (int y = 0; y < height; y++) Put(x, y, 250, 250, 250);
+            int first = (int)((long)x * samples / width), end = Math.Min(samples, Math.Max(first + 1, (int)((long)(x + 1) * samples / width)));
+            float low = 0, high = 0;
+            for (int i = first * sound.Channels; i < end * sound.Channels; i++)
+            {
+                low = Math.Min(low, sound.Samples[i]);
+                high = Math.Max(high, sound.Samples[i]);
+            }
+            int top = (int)Math.Clamp(middle - high * (middle - 2), 0, height - 1), bottom = (int)Math.Clamp(middle - low * (middle - 2), 0, height - 1);
+            for (int y = top; y <= bottom; y++) Put(x, y, 30, 100, 200);
         }
         using var doc = JS.Get<Document>("document");
         using var canvas = doc.GetElementById<HTMLCanvasElement>(canvasId);

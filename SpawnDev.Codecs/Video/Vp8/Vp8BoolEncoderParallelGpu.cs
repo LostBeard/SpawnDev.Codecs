@@ -76,33 +76,46 @@ public sealed class Vp8BoolEncoderParallelGpu : IDisposable
     /// <summary>The 32 zero bits at probability 128 that end a stream (vpx_stop_encode).</summary>
     public const int StopSymbols = 32;
 
-    // coder state (ints): the carried range and shifts, the stream's symbol total, its byte length
-    private const int SRange = 0, SP = 1, STotal = 2, SLen = 3, StateInts = 4;
+    /// <summary>Most symbols one launch of the serial mode codes.</summary>
+    internal const int SerialSymbols = 1 << 18;
+
+    // coder state (ints): the carried range and shifts, the stream's symbol total, its byte length, the serial mode's coder
+    private const int SRange = 0, SP = 1, STotal = 2, SLen = 3, SSerial = 4, StateInts = SSerial + Vp8BoolEncoderGpu.StateInts;
 
     private readonly Accelerator _acc;
+    private readonly bool _serialMode;
     private readonly Action<Index1D, ArrayView<int>, int, ArrayView<int>> _scanSums;
     private readonly Action<Index1D, ArrayView<int>, int, ArrayView<int>> _scanGroups;
     private readonly Action<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>> _scanWrite;
-    private readonly Action<Index1D, ArrayView<ushort>, ArrayView<int>, ArrayView<int>, int> _spec;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _groupSpec;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _waveWalk;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _chunkStart;
-    private readonly Action<Index1D, ArrayView<ushort>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _contribute;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _carry;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _blockStatus;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int> _blockWalk;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<long>, int, int> _apply;
+    private readonly Action<Index1D, ArrayView<ushort>, ArrayView<int>, ArrayView<byte>, ArrayView<long>, int, int, int, int> _serial = null!;
+    private readonly Action<Index1D, ArrayView<ushort>, ArrayView<int>, ArrayView<int>, int> _spec = null!;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _groupSpec = null!;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _waveWalk = null!;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _chunkStart = null!;
+    private readonly Action<Index1D, ArrayView<ushort>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _contribute = null!;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _carry = null!;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _blockStatus = null!;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int> _blockWalk = null!;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<long>, int, int> _apply = null!;
 
     private MemoryBuffer1D<int, Stride1D.Dense>? _offsets, _groupSums, _state, _spec1, _spec2, _groupStart, _chunkStartBuf, _accA, _accB, _blocks;
     private MemoryBuffer1D<ushort, Stride1D.Dense>? _window;
     private int _segCap, _accCap, _accAllocated, _windowSymbols, _blockBytes;
 
     /// <summary>WebGPU: builds the kernels' pipelines now, side by side (<see cref="KernelLoadBatch.BuildPipelinesAsync"/>).</summary>
-    internal Task BuildPipelinesAsync() => KernelLoadBatch.BuildPipelinesAsync(_acc, ScanSumsKernel, ScanGroupsKernel, ScanWriteKernel, SpecKernel,
+    internal Task BuildPipelinesAsync() => _serialMode ? KernelLoadBatch.BuildPipelinesAsync(_acc, ScanSumsKernel, ScanGroupsKernel, ScanWriteKernel, SerialKernel)
+        : KernelLoadBatch.BuildPipelinesAsync(_acc, ScanSumsKernel, ScanGroupsKernel, ScanWriteKernel, SpecKernel,
         GroupSpecKernel, WaveWalkKernel, ChunkStartKernel, ContributeKernel, CarryKernel, BlockStatusKernel, BlockWalkKernel, ApplyKernel);
 
     /// <summary>Compile the kernels.</summary>
     public Vp8BoolEncoderParallelGpu(Accelerator accelerator, int windowSymbols = 1 << 22, int blockBytes = DefaultBlockBytes)
+        : this(accelerator, windowSymbols, blockBytes, serial: false) { }
+
+    /// <summary>
+    /// <paramref name="serial"/>: one thread codes each window (<see cref="CodeWaveSeriallyAsync"/>, <see cref="SymbolCountAsync"/>) in place of the parallel range
+    /// pass and the carries, for the accelerators where those do not pay (<see cref="PaysOn"/>): the caller's symbol pass is the same.
+    /// </summary>
+    internal Vp8BoolEncoderParallelGpu(Accelerator accelerator, int windowSymbols, int blockBytes, bool serial)
     {
         using var kernelLoads = KernelLoadBatch.Scope(accelerator);
         _acc = accelerator ?? throw new ArgumentNullException(nameof(accelerator));
@@ -111,9 +124,15 @@ public sealed class Vp8BoolEncoderParallelGpu : IDisposable
         if (blockBytes <= 0) throw new ArgumentOutOfRangeException(nameof(blockBytes));
         _windowSymbols = windowSymbols;
         _blockBytes = blockBytes;
+        _serialMode = serial;
         _scanSums = _acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>>(ScanSumsKernel);
         _scanGroups = _acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>>(ScanGroupsKernel);
         _scanWrite = _acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>>(ScanWriteKernel);
+        if (serial)
+        {
+            _serial = _acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<ushort>, ArrayView<int>, ArrayView<byte>, ArrayView<long>, int, int, int, int>(SerialKernel);
+            return;
+        }
         _spec = _acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<ushort>, ArrayView<int>, ArrayView<int>, int>(SpecKernel);
         _groupSpec = _acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(GroupSpecKernel);
         _waveWalk = _acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(WaveWalkKernel);
@@ -180,7 +199,27 @@ public sealed class Vp8BoolEncoderParallelGpu : IDisposable
         _scanSums(groups, counts, segmentCount, _groupSums!.View);
         _scanGroups(1, _groupSums.View, groups, _state!.View);
         _scanWrite(groups, counts, segmentCount, _groupSums.View, _offsets!.View);
-        _accA!.View.SubView(0, _accCap).MemSetToZero();
+        if (!_serialMode) _accA!.View.SubView(0, _accCap).MemSetToZero();
+    }
+
+    /// <summary>Serial mode, after <see cref="Begin"/>: the stream's symbols (one int read back), so no launch is made for windows it does not reach.</summary>
+    internal async Task<int> SymbolCountAsync() => (await _state!.View.SubView(STotal, 1).CopyToHostAsync())[0];
+
+    /// <summary>
+    /// Serial mode, in place of <see cref="CodeWave"/> and <see cref="Finish"/>: wave <paramref name="wave"/> of a stream of <paramref name="total"/> symbols, by one
+    /// thread, straight into <paramref name="output"/>; the last wave (that of the symbol at <paramref name="total"/> - 1) ends the stream and writes its length.
+    /// </summary>
+    internal async Task CodeWaveSeriallyAsync(int wave, int total, ArrayView<byte> output, ArrayView<long> outLen, bool vp9, LaunchPacer pacer)
+    {
+        int start = checked(wave * _windowSymbols), end = (int)Math.Min(total, (long)start + _windowSymbols);
+        int from = start;
+        do
+        {
+            int to = Math.Min(end, from + SerialSymbols);
+            _serial(1, _window!.View, _state!.View, output, outLen, from, to, start, to < total ? 0 : vp9 ? 2 : 1);
+            await pacer.LaunchedAsync();
+            from = to;
+        } while (from < end);
     }
 
     /// <summary>Code wave <paramref name="wave"/> (the caller has written its symbols to <see cref="Window"/>). Queued, no wait.</summary>
@@ -217,10 +256,10 @@ public sealed class Vp8BoolEncoderParallelGpu : IDisposable
     private void Ensure(int segmentCount, int outputCapacity)
     {
         _state ??= _acc.Allocate1D<int>(StateInts);
-        if (_window == null)
+        _window ??= _acc.Allocate1D<ushort>(_windowSymbols);
+        if (_spec1 == null && !_serialMode)
         {
             int chunks = _windowSymbols / ChunkSymbols;
-            _window = _acc.Allocate1D<ushort>(_windowSymbols);
             _spec1 = _acc.Allocate1D<int>((long)chunks * 128);
             _spec2 = _acc.Allocate1D<int>((long)chunks / GroupChunks * 128);
             _groupStart = _acc.Allocate1D<int>((long)chunks / GroupChunks * 2);
@@ -233,6 +272,7 @@ public sealed class Vp8BoolEncoderParallelGpu : IDisposable
             _offsets = _acc.Allocate1D<int>(segmentCount);
             _groupSums = _acc.Allocate1D<int>((segmentCount + ScanGroup - 1) / ScanGroup);
         }
+        if (_serialMode) return;
         // the accumulator: every output byte + 4 (contributions reach one byte past a short output)
         int accNeeded = checked(outputCapacity + 4);
         if (accNeeded > _accAllocated)
@@ -285,6 +325,27 @@ public sealed class Vp8BoolEncoderParallelGpu : IDisposable
             offsets[i] = run;
             run += counts[i];
         }
+    }
+
+    // ---- serial mode ----
+
+    // One thread: symbols [from, to) of the stream, coded on from the state the launch before left; stop 1: the stream ends here, 2: with VP9's padding.
+    private static void SerialKernel(Index1D t, ArrayView<ushort> window, ArrayView<int> state, ArrayView<byte> output, ArrayView<long> outLen,
+        int from, int to, int windowStart, int stop)
+    {
+        var s = from == 0 ? Vp8BoolEncoderGpu.Init() : Vp8BoolEncoderGpu.Load(state, SSerial);
+        for (int i = from; i < to; i++)
+        {
+            int sym = window[i - windowStart];
+            Vp8BoolEncoderGpu.EncodeBool(ref s, output, sym & 1, sym >> 1);
+        }
+        if (stop != 0)
+        {
+            if (stop == 2) Vp8BoolEncoderGpu.StopVp9(ref s, output);
+            else Vp8BoolEncoderGpu.Stop(ref s, output);
+            outLen[0] = s.OutLen;
+        }
+        Vp8BoolEncoderGpu.Save(state, SSerial, ref s);
     }
 
     // ---- range pass ----

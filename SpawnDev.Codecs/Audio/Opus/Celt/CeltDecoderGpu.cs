@@ -40,6 +40,8 @@ public struct CeltFrameGeometry
     public int Downsample;
     /// <summary>1 to add the output into the PCM already there (a hybrid frame on top of SILK).</summary>
     public int Accum;
+    /// <summary>1 to take the phase inversion of stereo bands for none (libopus disable_inv).</summary>
+    public int DisableInv;
     /// <summary>Offset of the frame's interleaved int16 output in the PCM view.</summary>
     public int PcmAt;
 }
@@ -144,6 +146,7 @@ public sealed class CeltDecoderGpu : IDisposable
         _accelerator = accelerator;
         SampleRateHz = sampleRateHz;
         ChannelCount = channelCount;
+        PhaseInversionDisabled = channelCount == 1;   // libopus celt_decoder_init
         (_mode, _modeBuffer) = CeltModeGpu.Upload(accelerator);
         _pvqU = accelerator.Allocate1D(CeltPvqTables.Data);
         _state = accelerator.Allocate1D<int>(StateInts);
@@ -199,6 +202,8 @@ public sealed class CeltDecoderGpu : IDisposable
     public int SampleRateHz { get; }
     /// <summary>Output channels.</summary>
     public int ChannelCount { get; }
+    /// <summary>libopus OPUS_SET_PHASE_INVERSION_DISABLED (<see cref="OpusDecoderGpu.PhaseInversionDisabled"/>).</summary>
+    public bool PhaseInversionDisabled { get; set; }
     /// <summary>48 kHz / <see cref="SampleRateHz"/>.</summary>
     public int Downsample { get; }
     /// <summary>The decoder state view (layout: the <c>*At</c> and <c>S*</c> constants); for tests and the Opus layer. A new
@@ -237,6 +242,7 @@ public sealed class CeltDecoderGpu : IDisposable
         {
             PacketStart = packetStart, PacketLength = packetLength, InitEc = ec is null ? 1 : 0, Start = startBand, End = endBand,
             C = streamChannels, CC = ChannelCount, LM = lm, Downsample = Downsample, Accum = accum ? 1 : 0, PcmAt = pcmAt,
+            DisableInv = PhaseInversionDisabled ? 1 : 0,
         };
         var ecView = ec ?? _ownEc.View;
         var k = Launchers;
@@ -292,6 +298,13 @@ public sealed class CeltDecoderGpu : IDisposable
         await WarmUpAsync();   // a pending state reset first (a new decoder reports 0, as libopus does)
         var s =await _state.View.SubView(ScalarsAt + SRng, 1).CopyToHostAsync();
         return (uint)s[0];
+    }
+
+    /// <summary>The pitch period of the last frame's postfilter, in samples at 48 kHz (libopus OPUS_GET_PITCH for the CELT layer).</summary>
+    internal async Task<int> GetPitchAsync()
+    {
+        await WarmUpAsync();
+        return (await _state.View.SubView(ScalarsAt + SPostfilterPeriod, 1).CopyToHostAsync())[0];
     }
 
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
@@ -455,7 +468,7 @@ public sealed class CeltDecoderGpu : IDisposable
         CeltQuantBandsGpu.QuantAllBandsDecode(m, start, end, w, WXAt, C == 2 ? WXAt + N : -1, WNormAt, w, WMasksAt, w, WPulsesAt,
             isTransient != 0 ? 1 << LM : 0, w[ws + WSpread], w[ws + WDualStereo], w[ws + WIntensity], w, WTfResAt,
             len * (8 << 3) - anti_collapse_rsv, w[ws + WBalance], ref dec, pkt, at, storage, LM, w[ws + WCodedBands], ref seed,
-            w, WQuantScratchAt, pvqU, 0, g.CC == 1 ? 1 : 0);   // libopus disable_inv = (channels == 1)
+            w, WQuantScratchAt, pvqU, 0, g.DisableInv);
         int anti_collapse_on = 0;
         if (anti_collapse_rsv > 0)
             anti_collapse_on = (int)OpusRangeDecoderGpu.DecodeBits(ref dec, pkt, at, storage, 1);

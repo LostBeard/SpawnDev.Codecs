@@ -112,10 +112,12 @@ internal static class Vp8lBoxGpu
     /// Position i (1 .. pixCount - 1): cand[2i] = the scan of window_offsets from (0, 0), cand[2i + 1] = the scan of
     /// window_offsets_new from (0, 0), each (offset &lt;&lt; MAX_LENGTH_BITS) | length (0 when no match). When bestOl already
     /// holds a maximal match at a window offset (libwebp's "do not recompute"), cand[2i] = that match and cand[2i + 1] = -1.
+    /// A launch does the positions from <paramref name="first"/> on.
     /// </summary>
-    public static void BoxSearchKernel(Index1D i, ArrayView<int> argb, ArrayView<int> job, ArrayView<int> bestOl, ArrayView<int> counts,
-        ArrayView<int> win, ArrayView<int> cand)
+    public static void BoxSearchKernel(Index1D i0, ArrayView<int> argb, ArrayView<int> job, ArrayView<int> bestOl, ArrayView<int> counts,
+        ArrayView<int> win, ArrayView<int> cand, int first)
     {
+        int i = first + i0;
         int pixCount = job[Vp8lJob.W] * job[Vp8lJob.H];
         if (i < 1 || i >= pixCount) return;
         int windowOffsetsSize = win[WSize], windowOffsetsNewSize = win[WNewSize];

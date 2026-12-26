@@ -207,9 +207,9 @@ public abstract partial class CodecsTestBase
             int interVideo = blocks.Sum(b => b.Length), keyVideo = keySamples.Sum(s => s.Length);
             True(interVideo < keyVideo, $"video with inter frames {interVideo} B, key frames only {keyVideo} B");
             // An inter frame against the same frame coded as a key frame at the same quantizer: within 2.5 dB. Inter
-            // frames drop coefficients under 100/128 of a step (Vp9EncoderGpu.InterZbinQ7: a third fewer bytes at equal
-            // PSNR on real clips), so at the same quantizer they sit a little under a key frame: measured here at most
-            // 1.6 dB (frame 5: 39.0 vs 40.6 dB), with round to nearest 1.0 dB. The floor above (38 dB) is the tight guard.
+            // frames leave out more of what is not worth its bits (Vp9EncoderGpu.InterLambdaDivisor), so at the same quantizer
+            // they sit a little under a key frame: measured here at most 1.6 dB (frame 5: 39.0 vs 40.6 dB). The floor above
+            // (38 dB) is the tight guard.
             var loadedKeys = await new WebMVideoLoaderGpu(acc).LoadAsync(
                 await enc.EncodeAsync(frames, w, h, 24, 1, null, new VideoFileEncodeOptions { Container = VideoContainer.WebM, KeyFrameInterval = 1 }));
             Equal(n, loadedKeys.Frames.Count);

@@ -15,7 +15,8 @@
 // for a frame with a transparent colour index, else Source). DecodeFrameAsync(k) returns the FULL canvas (logical
 // screen size) as it looks while frame k is displayed; DecodeAsync is DecodeFrameAsync(0). Frames 0..k are
 // LZW-decoded (in parallel, in batches that bound memory) and composited on the accelerator; random access
-// therefore costs O(k) per call. ReadLoopCountAsync returns the NETSCAPE loop count.
+// therefore costs O(k) per call. DecodeFramesAsync goes through the animation once and hands each wanted frame's canvas
+// to a callback. ReadLoopCountAsync returns the NETSCAPE loop count.
 //
 // No GPU launch grows with the input: the block scan and the LZW decode are chains of bounded, resumable launches
 // (GifKernels.ScanChunk steps / GifKernels.LzwBudget work units each); the host launches an upper bound of steps
@@ -32,7 +33,7 @@
 // frame without a colour table, invalid LZW minimum code size, a frame larger than its LZW data can describe, and
 // per frame: invalid LZW code, LZW data that ends early (end code or data exhausted). Structural errors surface
 // from the scan, so they are detected for the whole file; LZW errors surface when the frame is decoded
-// (DecodeFrameAsync(k) checks frames 0..k).
+// (DecodeFrameAsync(k) checks frames 0..k; DecodeFramesAsync gives the frames before a damaged one).
 
 using System.Runtime.Versioning;
 using ILGPU;
@@ -463,6 +464,53 @@ public sealed class GifDecoderGpu : IDisposable
         return info;
     }
 
+    /// <summary>
+    /// Decode every frame of a GIF on the accelerator in one pass, the way a player does: the canvas is drawn once, frame after frame, and after each frame
+    /// <paramref name="want"/> accepts, the work is synchronized and <paramref name="onFrame"/> is awaited while <paramref name="canvas"/> holds the FULL CANVAS
+    /// as it looks while that frame is displayed: the same pixels as
+    /// <see cref="DecodeFrameAsync(ArrayView1D{byte, Stride1D.Dense}, int, int, ArrayView1D{byte, Stride1D.Dense}, PixelFormat)"/> gives, which decodes frames
+    /// 0..k on every call.
+    /// </summary>
+    /// <param name="file">The GIF file bytes (may be longer than <paramref name="fileLength"/>).</param>
+    /// <param name="fileLength">Number of valid bytes in <paramref name="file"/>.</param>
+    /// <param name="canvas">The working canvas and the output: at least <see cref="ImageInfo.GetPixelBufferSize"/> bytes.</param>
+    /// <param name="onFrame">
+    /// Called for each wanted frame, in order, with that frame's rectangle / duration / disposal / blend. Read the canvas (copy it, queue kernels on it) but do
+    /// not write it: the next frame is drawn on it. Do not call this decoder from the callback.
+    /// </param>
+    /// <param name="want">
+    /// Which frame indexes reach <paramref name="onFrame"/> (null: every frame); a pure predicate, it may be asked more than once per index. Frames after the
+    /// last wanted one are not decoded.
+    /// </param>
+    /// <param name="format">Pixel layout to produce.</param>
+    /// <param name="cancellationToken">Checked before each frame.</param>
+    /// <returns>The facts about the image.</returns>
+    /// <exception cref="ImageDecodeException">The file is corrupt, truncated or uses an unsupported feature. The frames before a damaged one have been given.</exception>
+    public async Task<ImageInfo> DecodeFramesAsync(
+        ArrayView1D<byte, Stride1D.Dense> file, int fileLength, ArrayView1D<byte, Stride1D.Dense> canvas,
+        Func<ImageFrameInfo, Task> onFrame, Func<int, bool>? want = null, PixelFormat format = PixelFormat.Rgba8,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(onFrame);
+        var layout = await ScanAsync(file, fileLength);
+        return await DecodeFramesCoreAsync(file, layout, canvas, onFrame, want, format, cancellationToken);
+    }
+
+    private async Task<ImageInfo> DecodeFramesCoreAsync(
+        ArrayView1D<byte, Stride1D.Dense> file, Layout layout, ArrayView1D<byte, Stride1D.Dense> canvas,
+        Func<ImageFrameInfo, Task> onFrame, Func<int, bool>? want, PixelFormat format, CancellationToken cancellationToken)
+    {
+        var info = ToInfo(layout);
+        long outBytes = info.GetPixelBufferSize(format);
+        if (canvas.Length < outBytes)
+            throw new ArgumentException($"canvas must hold {outBytes} bytes for {info.Width}x{info.Height} {format}.", nameof(canvas));
+        int last = layout.FrameCount - 1;
+        if (want is not null)
+            while (last >= 0 && !want(last)) last--;
+        if (last >= 0) await RunPipelineAsync(file, layout, last, canvas, format, onFrame, want, cancellationToken);
+        return info;
+    }
+
     private static void CheckFrameIndex(Layout layout, int frameIndex)
     {
         if (frameIndex < 0 || frameIndex >= layout.FrameCount)
@@ -479,9 +527,14 @@ public sealed class GifDecoderGpu : IDisposable
         return info;
     }
 
+    /// <summary>
+    /// Decode and draw frames 0..<paramref name="target"/>. Without <paramref name="onFrame"/>, <paramref name="output"/> has the last canvas at the end; with it,
+    /// it has each wanted frame's canvas while the callback runs.
+    /// </summary>
     private async Task RunPipelineAsync(
         ArrayView1D<byte, Stride1D.Dense> file, Layout layout, int target,
-        ArrayView1D<byte, Stride1D.Dense> output, PixelFormat format)
+        ArrayView1D<byte, Stride1D.Dense> output, PixelFormat format,
+        Func<ImageFrameInfo, Task>? onFrame = null, Func<int, bool>? want = null, CancellationToken cancellationToken = default)
     {
         int cw = layout.Width, ch = layout.Height;
         int pixels = cw * ch;
@@ -520,6 +573,7 @@ public sealed class GifDecoderGpu : IDisposable
         var planner = new Planner(layout, Compositing == GifCompositing.Pillow);
         foreach (var (first, count, _) in batches)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var plan = new int[count * GifKernels.PlanStride];
             long offset = 0;
             long lzwSteps = 1;
@@ -544,44 +598,56 @@ public sealed class GifDecoderGpu : IDisposable
             await _accelerator.SynchronizeAsync();
 
             var status = await _plan.View.SubView(0, plan.Length).CopyToHostAsync();
-            for (int j = 0; j < count; j++)
+            ImageDecodeException? damage = null;
+            int good = count;   // frames of the batch before a damaged one
+            for (int j = 0; j < count && damage == null; j++)
             {
                 int frame = first + j;
                 int s = status[j * GifKernels.PlanStride + 2];
                 int produced = status[j * GifKernels.PlanStride + 3];
                 long expected = (long)layout.Frames[frame].Width * layout.Frames[frame].Height;
-                if (s == GifKernels.LzwBadCode)
-                    throw new ImageDecodeException(ImageFormat.Gif, $"frame {frame}: invalid LZW code (not in the code table) after {produced} of {expected} pixels");
-                if (s == GifKernels.LzwEarlyEnd)
-                    throw new ImageDecodeException(ImageFormat.Gif, $"frame {frame}: LZW end code after {produced} of {expected} pixels");
-                if (s == GifKernels.LzwDataEnded)
-                    throw new ImageDecodeException(ImageFormat.Gif, $"frame {frame}: LZW data ends after {produced} of {expected} pixels");
+                string? fault = s == GifKernels.LzwBadCode ? "invalid LZW code (not in the code table)"
+                    : s == GifKernels.LzwEarlyEnd ? "LZW end code"
+                    : s == GifKernels.LzwDataEnded ? "LZW data ends" : null;
+                if (fault == null) continue;
+                damage = new ImageDecodeException(ImageFormat.Gif, $"frame {frame}: {fault} after {produced} of {expected} pixels");
+                good = j;
             }
+            if (damage != null && onFrame == null) throw damage;
 
             // Plan and run this batch's compositing steps in frame order.
             planner.Steps.Clear();
             planner.Threads.Clear();
             long frameOffset = 0;
-            for (int j = 0; j < count; j++)
+            var stepsAfter = new int[good];   // steps of the batch up to and with frame j
+            for (int j = 0; j < good; j++)
             {
                 planner.PlanFrame(first + j, (int)frameOffset);
+                stepsAfter[j] = planner.StepCount;
                 frameOffset += (long)layout.Frames[first + j].Width * layout.Frames[first + j].Height;
             }
             var stepInts = planner.Steps.ToArray();
-            if (stepInts.Length > 0)
+            if (stepInts.Length > 0) _steps.View.SubView(0, stepInts.Length).CopyFromCPU(ref stepInts[0], stepInts.Length);
+            var compositePacer = new LaunchPacer(_accelerator);
+            for (int j = 0, s = 0; j < good; j++)
             {
-                _steps.View.SubView(0, stepInts.Length).CopyFromCPU(ref stepInts[0], stepInts.Length);
-                var compositePacer = new LaunchPacer(_accelerator);
-                for (int s = 0; s < planner.StepCount; s++)
+                cancellationToken.ThrowIfCancellationRequested();
+                for (; s < stepsAfter[j]; s++)
                 {
                     _kernels.Composite(file, _meta.View, _steps.View, indices, canvas, saved, s, planner.Threads[s]);
                     await compositePacer.LaunchedAsync();
                 }
+                if (onFrame == null || (want != null && !want(first + j))) continue;
+                if (format == PixelFormat.Rgba16) _pixel.Widen(canvas, output, pixels * 4);
+                await _accelerator.SynchronizeAsync();
+                await onFrame(layout.Frames[first + j]);
             }
             // The next batch overwrites the steps and the index buffer: let these kernels finish first.
             await _accelerator.SynchronizeAsync();
+            if (damage != null) throw damage;
         }
 
+        if (onFrame != null) return;
         if (format == PixelFormat.Rgba16) _pixel.Widen(canvas, output, pixels * 4);
         await _accelerator.SynchronizeAsync();
     }
@@ -633,6 +699,29 @@ public sealed class GifDecoderGpu : IDisposable
         var info = await DecodeToStageAsync(file.Length, frameIndex, format);
         var pixels = await DeviceTransfer.DownloadAsync(_stageOut.View, info.GetPixelBufferSize(format));
         return new DecodedImage(info, pixels, format);
+    }
+
+    /// <summary>
+    /// Decode the frames of a managed GIF file in one pass (see
+    /// <see cref="DecodeFramesAsync(ArrayView1D{byte, Stride1D.Dense}, int, ArrayView1D{byte, Stride1D.Dense}, Func{ImageFrameInfo, Task}, Func{int, bool}?, PixelFormat, CancellationToken)"/>):
+    /// each wanted frame's full canvas comes to <paramref name="onFrame"/> as a managed array (one readback per wanted frame). In a browser prefer the
+    /// <see cref="TypedArray"/> overload.
+    /// </summary>
+    public async Task<ImageInfo> DecodeFramesAsync(
+        ReadOnlyMemory<byte> file, Func<ImageFrameInfo, DecodedImage, Task> onFrame,
+        Func<int, bool>? want = null, PixelFormat format = PixelFormat.Rgba8, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(onFrame);
+        StageManaged(file);
+        var layout = await ScanAsync(_stageIn.View, file.Length);
+        var info = ToInfo(layout);
+        long bytes = info.GetPixelBufferSize(format);
+        _stageOut.Ensure(bytes);
+        return await DecodeFramesCoreAsync(_stageIn.View, layout, _stageOut.View, async frame =>
+        {
+            var pixels = await DeviceTransfer.DownloadAsync(_stageOut.View, bytes);
+            await onFrame(frame, new DecodedImage(info, pixels, format));
+        }, want, format, cancellationToken);
     }
 
     /// <summary>Not async: it holds a span.</summary>
@@ -688,6 +777,30 @@ public sealed class GifDecoderGpu : IDisposable
         var info = await DecodeToStageAsync(length, frameIndex, format);
         var pixels = await DeviceTransfer.DownloadUint8ArrayAsync(_stageOut.View, info.GetPixelBufferSize(format));
         return new DecodedImageJS(info, pixels, format);
+    }
+
+    /// <summary>
+    /// Decode the frames of a GIF held in a JS typed array in one pass (browser accelerators only; see
+    /// <see cref="DecodeFramesAsync(ArrayView1D{byte, Stride1D.Dense}, int, ArrayView1D{byte, Stride1D.Dense}, Func{ImageFrameInfo, Task}, Func{int, bool}?, PixelFormat, CancellationToken)"/>).
+    /// Each wanted frame's full canvas comes to <paramref name="onFrame"/> as a JS <see cref="Uint8Array"/>; none of it enters the .NET heap. The callback owns
+    /// (disposes) each <see cref="DecodedImageJS"/>.
+    /// </summary>
+    [SupportedOSPlatform("browser")]
+    public async Task<ImageInfo> DecodeFramesAsync(
+        TypedArray file, Func<ImageFrameInfo, DecodedImageJS, Task> onFrame,
+        Func<int, bool>? want = null, PixelFormat format = PixelFormat.Rgba8, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(onFrame);
+        int length = StageTyped(file);
+        var layout = await ScanAsync(_stageIn.View, length);
+        var info = ToInfo(layout);
+        long bytes = info.GetPixelBufferSize(format);
+        _stageOut.Ensure(bytes);
+        return await DecodeFramesCoreAsync(_stageIn.View, layout, _stageOut.View, async frame =>
+        {
+            var pixels = await DeviceTransfer.DownloadUint8ArrayAsync(_stageOut.View, bytes);
+            await onFrame(frame, new DecodedImageJS(info, pixels, format));
+        }, want, format, cancellationToken);
     }
 
     [SupportedOSPlatform("browser")]

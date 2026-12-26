@@ -47,7 +47,7 @@ internal static partial class Av1ParseKernels
     }
 
     /// <summary>av1_get_reference_mode_context.</summary>
-    private static int ReferenceModeCtx(ArrayView<int> mi, int a, int l)
+    internal static int ReferenceModeCtx(ArrayView<int> mi, int a, int l)
     {
         if (a >= 0 && l >= 0)
         {
@@ -66,7 +66,7 @@ internal static partial class Av1ParseKernels
     }
 
     /// <summary>av1_get_comp_reference_type_context.</summary>
-    private static int CompRefTypeCtx(ArrayView<int> mi, int a, int l)
+    internal static int CompRefTypeCtx(ArrayView<int> mi, int a, int l)
     {
         if (a >= 0 && l >= 0)
         {
@@ -239,7 +239,7 @@ internal static partial class Av1ParseKernels
     }
 
     /// <summary>av1_get_pred_context_switchable_interp.</summary>
-    private static int InterpCtx(ArrayView<int> mi, int a, int l, int rf0, int rf1, int dir)
+    internal static int InterpCtx(ArrayView<int> mi, int a, int l, int rf0, int rf1, int dir)
     {
         int ctx = (rf1 > 0 ? 4 : 0) + (dir & 1) * 8;   // INTER_FILTER_COMP_OFFSET 4, INTER_FILTER_DIR_OFFSET 8 (libaom filter.h)
         int leftType = 3, aboveType = 3;               // SWITCHABLE_FILTERS
@@ -247,12 +247,12 @@ internal static partial class Av1ParseKernels
             leftType = (mi[l + Av1Mi.InterpFilter] >> ((dir & 1) * 16)) & 0xFFFF;
         if (a >= 0 && (mi[a + Av1Mi.RefFrame] == rf0 || mi[a + Av1Mi.RefFrame1] == rf0))
             aboveType = (mi[a + Av1Mi.InterpFilter] >> ((dir & 1) * 16)) & 0xFFFF;
-        if (leftType == aboveType) ctx += leftType;
-        else if (leftType == 3) ctx += aboveType;
-        else if (aboveType == 3) ctx += leftType;
-        else ctx += 3;
-        return ctx;
+        return ctx + InterpTypes(leftType, aboveType);
     }
+
+    /// <summary>The part of <see cref="InterpCtx"/> that the filters to the left and above make (3: none): the one they agree on, else 3.</summary>
+    internal static int InterpTypes(int leftType, int aboveType)
+        => leftType == aboveType | aboveType == 3 ? leftType : leftType == 3 ? aboveType : 3;
 
     /// <summary>av1_count_overlappable_neighbors != 0 (the above row, then the left column, in libaom's steps).</summary>
     private static bool HasOverlappableNeighbor(ArrayView<int> st, int fm, ArrayView<int> mi, ArrayView<int> tab,
@@ -712,7 +712,7 @@ internal static partial class Av1ParseKernels
     }
 
     /// <summary>get_comp_index_context.</summary>
-    private static int CompIndexCtx(ArrayView<int> st, int fm, ArrayView<int> mi, int a, int l, int rf0, int rf1)
+    internal static int CompIndexCtx(ArrayView<int> st, int fm, ArrayView<int> mi, int a, int l, int rf0, int rf1)
     {
         int cur = st[fm + Av1FrameMeta.CurOrderHint];
         int bck = st[fm + Av1FrameMeta.RefOrderHint + rf0], fwd = st[fm + Av1FrameMeta.RefOrderHint + rf1];

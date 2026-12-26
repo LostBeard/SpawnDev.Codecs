@@ -55,7 +55,7 @@ internal static class Av1LoopRestoration
     }
 
     /// <summary>A sample as the stripe filter sees it (stripe boundary lines from the deblocked frame, the frame's edges replicated).</summary>
-    private static int S(ArrayView<int> src, ArrayView<int> deb, int at, int stride, int w, int h, int top, int bottom, int x, int y)
+    internal static int S(ArrayView<int> src, ArrayView<int> deb, int at, int stride, int w, int h, int top, int bottom, int x, int y)
     {
         x = x < 0 ? 0 : (x > w - 1 ? w - 1 : x);
         if (y < top)
@@ -128,67 +128,59 @@ internal static class Av1LoopRestoration
         b = (int)(((uint)(256 - a) * (uint)sum * (uint)tab[Av1Tables.OneByX + n - 1] + (1u << (SgrprojRecipBits - 1))) >> SgrprojRecipBits);
     }
 
+    /// <summary>
+    /// The sample at (x, y) with 4 more bits (SGRPROJ_RST_BITS), and what the two filters of parameter set <paramref name="ep"/> change it by
+    /// (0: the set has no such filter): <paramref name="f0"/> of selfguided_restoration_fast_internal (radius 2; A and B of the stripe's odd rows
+    /// only: i = -1, 1, 3, ...), <paramref name="f1"/> of selfguided_restoration_internal (radius 1; the 3x3 cross weighs 4, its corners 3). The
+    /// box sums have one call site: shader compilers inline every call.
+    /// </summary>
+    internal static int SgrFilters(ArrayView<int> src, ArrayView<int> deb, int at, int stride, int w, int h, int top, int bottom,
+        int x, int y, ArrayView<int> tab, int ep, int bd, out int f0, out int f1)
+    {
+        int dgd = S(src, deb, at, stride, w, h, top, bottom, x, y);
+        int u = dgd << SgrprojRstBits, odd = (y - top) & 1;
+        int d0 = 0, d1 = 0;
+        for (int pass = 0; pass < 2; pass++)
+        {
+            int r = tab[Av1Tables.SgrParams + ep * 4 + pass * 2], s = tab[Av1Tables.SgrParams + ep * 4 + pass * 2 + 1];
+            if (r > 0)
+            {
+                int a = 0, b = 0;
+                for (int dy = -1; dy <= 1; dy++)
+                    for (int dx = -1; dx <= 1; dx++)
+                    {
+                        int weight = pass == 0 ? (((odd + dy) & 1) == 0 ? 0 : dx == 0 ? 6 : 5) : (dx == 0 || dy == 0 ? 4 : 3);
+                        if (weight > 0)
+                        {
+                            AB(src, deb, at, stride, w, h, top, bottom, x + dx, y + dy, r, s, bd, tab, out int aa, out int bb);
+                            a += aa * weight;
+                            b += bb * weight;
+                        }
+                    }
+                int shift = SgrprojSgrBits + (pass == 0 && odd == 1 ? 4 : 5) - SgrprojRstBits;
+                int d = ((a * dgd + b + (1 << (shift - 1))) >> shift) - u;
+                if (pass == 0) d0 = d;
+                else d1 = d;
+            }
+        }
+        f0 = d0;
+        f1 = d1;
+        return u;
+    }
+
     private static int Sgr(ArrayView<int> src, ArrayView<int> deb, int at, int stride, int w, int h, int top, int bottom,
         int x, int y, ArrayView<int> st, ArrayView<int> tab, int unit, int bd)
     {
         int ep = st[unit + Av1LrUnit.Ep];
-        int r0 = tab[Av1Tables.SgrParams + ep * 4], s0 = tab[Av1Tables.SgrParams + ep * 4 + 1];
-        int r1 = tab[Av1Tables.SgrParams + ep * 4 + 2], s1 = tab[Av1Tables.SgrParams + ep * 4 + 3];
+        int r0 = tab[Av1Tables.SgrParams + ep * 4], r1 = tab[Av1Tables.SgrParams + ep * 4 + 2];
         int xqd0 = st[unit + Av1LrUnit.Xqd0], xqd1 = st[unit + Av1LrUnit.Xqd1];
         // av1_decode_xq
         int xq0, xq1;
         if (r0 == 0) { xq0 = 0; xq1 = (1 << SgrprojPrjBits) - xqd1; }
         else if (r1 == 0) { xq0 = xqd0; xq1 = 0; }
         else { xq0 = xqd0; xq1 = (1 << SgrprojPrjBits) - xq0 - xqd1; }
-        int dgd = S(src, deb, at, stride, w, h, top, bottom, x, y);
-        int u = dgd << SgrprojRstBits;
-        int v = u << SgrprojPrjBits;
-        if (r0 > 0)
-        {
-            // selfguided_restoration_fast_internal (r = 2): A / B on the odd rows of the stripe (i = -1, 1, 3, ...)
-            int i = y - top;
-            int a, bsum, nb;
-            if ((i & 1) == 0)
-            {
-                AB(src, deb, at, stride, w, h, top, bottom, x, y - 1, r0, s0, bd, tab, out int au, out int bu);
-                AB(src, deb, at, stride, w, h, top, bottom, x, y + 1, r0, s0, bd, tab, out int ad, out int bdn);
-                AB(src, deb, at, stride, w, h, top, bottom, x - 1, y - 1, r0, s0, bd, tab, out int aul, out int bul);
-                AB(src, deb, at, stride, w, h, top, bottom, x - 1, y + 1, r0, s0, bd, tab, out int adl, out int bdl);
-                AB(src, deb, at, stride, w, h, top, bottom, x + 1, y - 1, r0, s0, bd, tab, out int aur, out int bur);
-                AB(src, deb, at, stride, w, h, top, bottom, x + 1, y + 1, r0, s0, bd, tab, out int adr, out int bdr);
-                a = (au + ad) * 6 + (aul + adl + aur + adr) * 5;
-                bsum = (bu + bdn) * 6 + (bul + bdl + bur + bdr) * 5;
-                nb = 5;
-            }
-            else
-            {
-                AB(src, deb, at, stride, w, h, top, bottom, x, y, r0, s0, bd, tab, out int ac, out int bc);
-                AB(src, deb, at, stride, w, h, top, bottom, x - 1, y, r0, s0, bd, tab, out int al, out int bl);
-                AB(src, deb, at, stride, w, h, top, bottom, x + 1, y, r0, s0, bd, tab, out int ar, out int br);
-                a = ac * 6 + (al + ar) * 5;
-                bsum = bc * 6 + (bl + br) * 5;
-                nb = 4;
-            }
-            int shift = SgrprojSgrBits + nb - SgrprojRstBits;
-            int flt0 = (a * dgd + bsum + (1 << (shift - 1))) >> shift;
-            v += xq0 * (flt0 - u);
-        }
-        if (r1 > 0)
-        {
-            // selfguided_restoration_internal (r = 1): the 3x3 cross (4) and corners (3)
-            int a = 0, bsum = 0;
-            for (int dy = -1; dy <= 1; dy++)
-                for (int dx = -1; dx <= 1; dx++)
-                {
-                    AB(src, deb, at, stride, w, h, top, bottom, x + dx, y + dy, r1, s1, bd, tab, out int aa, out int bb);
-                    int wgt = (dx == 0 || dy == 0) ? 4 : 3;
-                    a += aa * wgt;
-                    bsum += bb * wgt;
-                }
-            int shift = SgrprojSgrBits + 5 - SgrprojRstBits;
-            int flt1 = (a * dgd + bsum + (1 << (shift - 1))) >> shift;
-            v += xq1 * (flt1 - u);
-        }
+        int u = SgrFilters(src, deb, at, stride, w, h, top, bottom, x, y, tab, ep, bd, out int f0, out int f1);
+        int v = (u << SgrprojPrjBits) + xq0 * f0 + xq1 * f1;
         int rs = SgrprojPrjBits + SgrprojRstBits;
         int wv = (short)((v + (1 << (rs - 1))) >> rs);
         int max = (1 << bd) - 1;

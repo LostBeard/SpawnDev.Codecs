@@ -37,6 +37,29 @@ public static class Av1ForwardQuantizerGpu
             coefs[coefBase + i] = RoundedDivide(coefs[coefBase + i], acQ);
     }
 
+    /// <summary>The dead zone that is none: round to nearest (<see cref="DeadZone"/>).</summary>
+    public const int RoundToNearest = 64 << 8 | 64;
+
+    /// <summary>
+    /// A dead zone for <see cref="QuantizeBlockDeadZone"/>, in 1/128 of a step: magnitudes below <paramref name="zbinQ7"/> become zero, the others are
+    /// rounded with <paramref name="roundQ7"/> (both below 256; 64 and 64: round to nearest, exactly <see cref="QuantizeBlock"/>).
+    /// </summary>
+    public static int DeadZone(int zbinQ7, int roundQ7) => zbinQ7 << 8 | roundQ7;
+
+    /// <summary>The level of a coefficient's magnitude at the step <paramref name="q"/>.</summary>
+    public static int LevelOf(int magnitude, int q, int deadZone)
+        => magnitude * 128 >= (deadZone >> 8) * q ? (magnitude + (((deadZone & 255) * q) >> 7)) / q : 0;
+
+    /// <summary><see cref="QuantizeBlock"/> with a dead zone (<see cref="DeadZone"/>).</summary>
+    public static void QuantizeBlockDeadZone(ArrayView<int> coefs, long coefBase, int coefsPerBlock, int dcQ, int acQ, int deadZone)
+    {
+        for (int i = 0; i < coefsPerBlock; i++)
+        {
+            int v = coefs[coefBase + i], level = LevelOf(v < 0 ? -v : v, i == 0 ? dcQ : acQ, deadZone);
+            coefs[coefBase + i] = v < 0 ? -level : level;
+        }
+    }
+
     /// <summary>
     /// Symmetric rounded division matching libaom's quantizer rounding.
     /// Rounds toward +infinity on positive inputs and toward

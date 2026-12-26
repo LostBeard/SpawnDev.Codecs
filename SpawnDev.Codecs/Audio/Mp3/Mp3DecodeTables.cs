@@ -10,10 +10,10 @@ namespace SpawnDev.Codecs.Audio.Mp3;
 internal static class Mp3DecodeTables
 {
     /// <summary>Offsets into <see cref="Floats"/>.</summary>
-    public const int FExpFrac = 0, FPow43 = 4, FPan = 149, FAa = 163, FTwid9 = 179, FTwid3 = 197, FMdctWindow = 203, FSec = 239, FWin = 263, FloatCount = 503;
+    public const int FExpFrac = 0, FPow43 = 4, FPan = 149, FAa = 163, FTwid9 = 179, FTwid3 = 197, FMdctWindow = 203, FSec = 239, FWin = 263, FStepL12 = 503, FloatCount = 557;
 
     /// <summary>Offsets into <see cref="Ints"/>.</summary>
-    public const int IScfLong = 0, IScfShort = 184, IScfMixed = 504, IScfPartitions = 824, IScfcDecode = 908, IMod = 924, IPreamp = 948, ITabs = 958, ITab32 = 3122, ITab33 = 3150, ITabIndex = 3166, ILinbits = 3198, IHalfRate = 3230, IntCount = 3320;
+    public const int IScfLong = 0, IScfShort = 184, IScfMixed = 504, IScfPartitions = 824, IScfcDecode = 908, IMod = 924, IPreamp = 948, ITabs = 958, ITab32 = 3122, ITab33 = 3150, ITabIndex = 3166, ILinbits = 3198, IHalfRate = 3230, IAllocL12 = 3320, IntCount = 3412;
 
     /// <summary>Float tables.</summary>
     public static readonly float[] Floats =
@@ -63,6 +63,11 @@ internal static class Mp3DecodeTables
         -4f, 7f, -85f, 125f, 189f, -83f, -1356f, 1759f, 605f, 814f, -9219f, 9959f, -5818f, 14548f, -59838f, 67629f,
         -4f, 7f, -91f, 117f, 177f, -106f, -1428f, 1698f, 402f, 545f, -9416f, 9916f, -7154f, 12980f, -61289f, 66494f,
         -5f, 6f, -97f, 111f, 163f, -127f, -1498f, 1634f, 185f, 288f, -9585f, 9838f, -8540f, 11455f, -62684f, 65290f,
+        // StepL12 [503..557)
+        9.53674316e-07f / 3f, 7.56931807e-07f / 3f, 6.00777173e-07f / 3f, 9.53674316e-07f / 7f, 7.56931807e-07f / 7f, 6.00777173e-07f / 7f, 9.53674316e-07f / 15f, 7.56931807e-07f / 15f, 6.00777173e-07f / 15f, 9.53674316e-07f / 31f, 7.56931807e-07f / 31f, 6.00777173e-07f / 31f, 9.53674316e-07f / 63f, 7.56931807e-07f / 63f, 6.00777173e-07f / 63f, 9.53674316e-07f / 127f,
+        7.56931807e-07f / 127f, 6.00777173e-07f / 127f, 9.53674316e-07f / 255f, 7.56931807e-07f / 255f, 6.00777173e-07f / 255f, 9.53674316e-07f / 511f, 7.56931807e-07f / 511f, 6.00777173e-07f / 511f, 9.53674316e-07f / 1023f, 7.56931807e-07f / 1023f, 6.00777173e-07f / 1023f, 9.53674316e-07f / 2047f, 7.56931807e-07f / 2047f, 6.00777173e-07f / 2047f, 9.53674316e-07f / 4095f, 7.56931807e-07f / 4095f,
+        6.00777173e-07f / 4095f, 9.53674316e-07f / 8191f, 7.56931807e-07f / 8191f, 6.00777173e-07f / 8191f, 9.53674316e-07f / 16383f, 7.56931807e-07f / 16383f, 6.00777173e-07f / 16383f, 9.53674316e-07f / 32767f, 7.56931807e-07f / 32767f, 6.00777173e-07f / 32767f, 9.53674316e-07f / 65535f, 7.56931807e-07f / 65535f, 6.00777173e-07f / 65535f, 9.53674316e-07f / 3f, 7.56931807e-07f / 3f, 6.00777173e-07f / 3f,
+        9.53674316e-07f / 5f, 7.56931807e-07f / 5f, 6.00777173e-07f / 5f, 9.53674316e-07f / 9f, 7.56931807e-07f / 9f, 6.00777173e-07f / 9f,
     };
 
     /// <summary>Int tables.</summary>
@@ -292,5 +297,12 @@ internal static class Mp3DecodeTables
         24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 0, 16, 24, 28,
         32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 0, 16, 32, 48, 64,
         80, 96, 112, 128, 144, 160, 176, 192, 208, 224,
+        // AllocL12 [3320..3412)
+        0, 17, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        0, 17, 18, 3, 19, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16,
+        0, 17, 18, 3, 19, 4, 5, 16, 0, 17, 18, 16, 0, 17, 18, 19,
+        4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 17, 18, 3,
+        19, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0, 2, 3, 4,
+        5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
     };
 }

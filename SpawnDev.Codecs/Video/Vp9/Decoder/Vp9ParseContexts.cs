@@ -29,6 +29,7 @@ internal static class Vp9Mi
     public const int IntraFrame = 0, LastFrame = 1, GoldenFrame = 2, AltrefFrame = 3, NoRefFrame = -1;
     public const int SwitchableFilters = 3;   // interp_filter value of intra blocks (no filter)
     public const int Block8x8 = 3;            // BLOCK_8X8
+    public const int Block16x16 = 6;          // BLOCK_16X16
 
     public static bool IsInter(ArrayView<int> mi, int b) => mi[b * Stride + Ref0] > IntraFrame;
     public static bool HasSecondRef(ArrayView<int> mi, int b) => mi[b * Stride + Ref1] > IntraFrame;

@@ -47,7 +47,7 @@ internal static class ExifTiff
             {
                 int magic = Tiff16(f, start + 2, little);
                 int ifd = Tiff32(f, start + 4, little);
-                bool ifdOk = (magic == 42) & (ifd >= 8) & (ifd + 2 <= length);
+                bool ifdOk = (magic == 42) & (ifd >= 8) & (ifd <= length - 2);   // (not ifd + 2: a file may say 0x7FFFFFFF)
                 if (ifdOk)
                 {
                     int count = Tiff16(f, start + ifd, little);

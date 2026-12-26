@@ -313,6 +313,8 @@ internal static partial class WebPLossyEncodeRowKernel
         RecordTokens(si, nzRow, x, coeffs, t, meta, tokens.SubView((long)row * cap, cap), mbRecs[rec + M.MbType] == 1);
         mbRecs[rec + M.MbTokens] = si[IRowTokens] - tokensBefore;
         mbRecs[rec + M.MbP0Bits] = (int)rd.H;
+        mbRecs[rec + M.MbDisto] = (int)rd.D;
+        mbRecs[rec + M.MbRate] = (int)rd.R;
 
         // ---- VP8IteratorSaveBoundary
         int o = c.OutBuf;

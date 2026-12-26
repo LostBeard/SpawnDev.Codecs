@@ -9,7 +9,7 @@
 //
 // What the writer emits (spec sec 5.5.1, simplified):
 //   seq_profile                    f(3)
-//   still_picture = 0              f(1)
+//   still_picture                  f(1)
 //   reduced_still_picture_header=0 f(1)
 //   timing_info_present_flag = 0   f(1)
 //   initial_display_delay_present_flag = 0    f(1)
@@ -162,6 +162,15 @@ public sealed record Av1SequenceHeaderConfig
     /// <summary>film_grain_params_present flag.</summary>
     public bool FilmGrainParamsPresent { get; init; }
 
+    /// <summary>still_picture: the stream is one frame, a picture (AVIF).</summary>
+    public bool StillPicture { get; init; }
+
+    /// <summary>Spatial layers, 1 to 4. With more than one there is an operating point for each number of them, the one with all first.</summary>
+    public int SpatialLayers { get; init; } = 1;
+
+    /// <summary>Temporal layers, 1 to 8: with more than one, an operating point for each number of them too.</summary>
+    public int TemporalLayers { get; init; } = 1;
+
     /// <summary>
     /// Build a writer config from a parsed <see cref="Av1SequenceHeader"/>.
     /// Round-trip helper: parse(SH) -> ToConfig -> EmitPayload should
@@ -208,6 +217,7 @@ public sealed record Av1SequenceHeaderConfig
             ChromaSamplePosition = sh.ChromaSamplePosition,
             SeparateUvDeltas = sh.SeparateUvDeltas,
             FilmGrainParamsPresent = sh.FilmGrainParamsPresent,
+            StillPicture = sh.StillPicture,
         };
     }
 }
@@ -227,16 +237,23 @@ public static class Av1SequenceHeaderWriter
 
         var bw = new Av1BitWriter();
         bw.WriteBits(cfg.SeqProfile, 3);
-        bw.WriteFlag(false); // still_picture
+        bw.WriteFlag(cfg.StillPicture);
         bw.WriteFlag(false); // reduced_still_picture_header
 
         bw.WriteFlag(false); // timing_info_present_flag
         bw.WriteFlag(false); // initial_display_delay_present_flag
-        bw.WriteBits(0, 5);  // operating_points_cnt_minus_1
-
-        bw.WriteBits(0, 12); // operating_point_idc[0]
-        bw.WriteBits(cfg.SeqLevelIdx0, 5);
-        if (cfg.SeqLevelIdx0 > 7) bw.WriteBits(cfg.SeqTier0, 1); // seq_tier[0]; inferred 0 for the levels below 4.0
+        if (cfg.SpatialLayers is < 1 or > 4) throw new ArgumentOutOfRangeException(nameof(cfg), "SpatialLayers is 1..4.");
+        if (cfg.TemporalLayers is < 1 or > 8) throw new ArgumentOutOfRangeException(nameof(cfg), "TemporalLayers is 1..8.");
+        int points = cfg.SpatialLayers * cfg.TemporalLayers;
+        bw.WriteBits(points - 1, 5);  // operating_points_cnt_minus_1
+        for (int point = 0; point < points; point++)
+        {
+            // operating_point_idc: the spatial layers it has (bits 8 and up) and the temporal ones, all first. The level of all of them is enough for fewer
+            int spatial = cfg.SpatialLayers - point / cfg.TemporalLayers, temporal = cfg.TemporalLayers - point % cfg.TemporalLayers;
+            bw.WriteBits(points == 1 ? 0 : ((1 << spatial) - 1) << 8 | ((1 << temporal) - 1), 12);
+            bw.WriteBits(cfg.SeqLevelIdx0, 5);
+            if (cfg.SeqLevelIdx0 > 7) bw.WriteBits(cfg.SeqTier0, 1); // seq_tier; inferred 0 for the levels below 4.0
+        }
 
         int wBits = MinBitsForValue(cfg.MaxFrameWidth - 1);
         int hBits = MinBitsForValue(cfg.MaxFrameHeight - 1);
@@ -313,6 +330,13 @@ public static class Av1SequenceHeaderWriter
             bw.WriteFlag(cfg.ColorRangeFull);
             // separate_uv_deltas is not emitted for monochrome.
         }
+        else if (cfg.ColorDescriptionPresent && (cfg.ColorPrimaries, cfg.TransferCharacteristics, cfg.MatrixCoefficients) == (1, 13, 0))
+        {
+            // sRGB's R, G and B: the codes say 4:4:4 in full range
+            if (!cfg.ColorRangeFull || cfg.SeqProfile == 0 || cfg.SeqProfile == 2 && (cfg.BitDepth != 12 || cfg.SubsamplingX != 0))
+                throw new ArgumentException("sRGB's colour codes with the identity matrix are for 4:4:4 in full range.", nameof(cfg));
+            bw.WriteFlag(cfg.SeparateUvDeltas);
+        }
         else
         {
             bw.WriteFlag(cfg.ColorRangeFull);
@@ -363,7 +387,7 @@ public static class Av1SequenceHeaderWriter
             throw new ArgumentException("seq_tier 1 needs seq_level_idx above 7 (level 4.0): below it the tier bit is not coded.", nameof(cfg));
     }
 
-    private static int MinBitsForValue(int value)
+    internal static int MinBitsForValue(int value)
     {
         if (value < 0) throw new ArgumentOutOfRangeException(nameof(value));
         if (value == 0) return 1;

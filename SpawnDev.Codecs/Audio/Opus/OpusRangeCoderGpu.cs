@@ -191,6 +191,25 @@ public static class OpusRangeEncoderGpu
         Normalize(ref state, buf, bufStart, storage);
     }
 
+    /// <summary>
+    /// <see cref="EncodeIcdf"/> of a symbol given by the values of its 8-bit table: <paramref name="low"/> is the symbol's own, <paramref name="high"/> the one before it, or 256 for the
+    /// first symbol.
+    /// </summary>
+    public static void EncodeIcdfValues(ref OpusRangeEncoderGpuState state, ArrayView<byte> buf, int bufStart, uint storage, uint high, uint low)
+    {
+        uint r = state.Rng >> 8;
+        if (high < 256u)
+        {
+            state.Val += state.Rng - r * high;
+            state.Rng = r * (high - low);
+        }
+        else
+        {
+            state.Rng -= r * low;
+        }
+        Normalize(ref state, buf, bufStart, storage);
+    }
+
     /// <summary>16-bit-entry variant of <see cref="EncodeIcdf"/>.</summary>
     public static void EncodeIcdf16(ref OpusRangeEncoderGpuState state, ArrayView<byte> buf, int bufStart, uint storage,
         int s, ArrayView<ushort> icdf, long icdfBase, int ftb)

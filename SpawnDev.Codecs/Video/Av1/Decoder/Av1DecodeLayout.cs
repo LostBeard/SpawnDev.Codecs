@@ -46,8 +46,8 @@ internal static class Av1FrameMeta
     public const int ContextUpdateTileId = 275;
     public const int Error = 276;            // first error any tile hit (Av1DecodeError)
     // Regions of the state buffer (int offsets), set by the host for the frame's size.
-    public const int PalettePoolAt = 277;    // 24 ints (8 Y, 8 U, 8 V colors) per 8x8 position: ((mi_row >> 1) * ((MiCols + 1) >> 1) + (mi_col >> 1))
-    public const int ColorMapAt = 278;       // 2 planes (Y, then the UV map), MiCols * 4 x MiRows * 4 ints each (pixel footprint)
+    public const int PalettePoolAt = 277;    // 24 ints (8 Y, 8 U, 8 V colors) per 8x8 position, where a block's is: Av1ParseKernels.PaletteAt
+    public const int ColorMapAt = 278;       // 2 planes (Y, then the UV map), an int per pixel, whole 64x64 areas each (Av1ParseKernels.ColorMapSide)
     public const int LrUnitsAt = 279;        // 3: per plane, Av1LrUnit records (LrUnitCols x LrUnitRows)
     public const int TileStateAt = 282;      // Av1TileState.Stride ints per tile
     public const int AboveAt = 283;          // above contexts (Av1Above), per tile column range by mi col
@@ -143,6 +143,8 @@ internal static class Av1Mi
     public const int SegPredicted = 27;      // seg_id_predicted
     public const int InterTxSize = 28;       // inter_tx_size: the (var-tx) transform size covering this 4x4
     public const int IntraBc = 29;           // use_intrabc (an intra-frame block copied from the frame itself; Mv0 = its DV)
+    public const int RefMvIdx = 30;          // the encoder's only: ref_mv_idx, which entry of the vector stack NEWMV / NEARMV take
+    public const int CdefCode = 31;          // the encoder's only: 1 + the CDEF strength index, on the block that codes it for its 64x64 unit; else 0
 }
 
 /// <summary>Per-tile parse state (int buffer, <see cref="Stride"/> per tile).</summary>

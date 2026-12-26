@@ -273,9 +273,9 @@ Console.WriteLine("Encoding Vorbis GPU...");
 {
     var pcm = new float[srcMonoBytes.Length / 2];
     for (int i = 0; i < pcm.Length; i++) pcm[i] = ((short)(srcMonoBytes[i * 2] | (srcMonoBytes[i * 2 + 1] << 8))) / 32768f;
-    using var enc = new VorbisAudioEncoderGpu(acc, new VorbisAudioEncoderOptions { SampleRateHz = 44100, Channels = 1 });
+    await OggVorbisEncoder.WarmUpAsync(acc, channels: 1);
     var sw = Stopwatch.StartNew();
-    var ogg = await enc.EncodeStreamAsync(pcm);
+    var ogg = await OggVorbisEncoder.EncodeAsync(acc, pcm, 44100, 1);
     sw.Stop();
     AddAudio($"Vorbis GPU ({backend})", sw.Elapsed.TotalMilliseconds, ogg.Length, seconds);
 }

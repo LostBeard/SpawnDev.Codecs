@@ -192,6 +192,21 @@ internal sealed class Vp8KeyFrameHeader
     /// <summary>The clamping type: true promises a decoder that no value of the pictures ever needs clamping to 0 .. 255. This encoder does not check that.</summary>
     public bool NoClampingNeeded { get; init; }
 
+    private static readonly (int Coded, int Shown)[] Scales = [(1, 1), (4, 5), (3, 5), (1, 2)];
+
+    /// <summary>The size to show <paramref name="coded"/> pixels at with a scale (0 .. 3).</summary>
+    internal static int Shown(int coded, int scale) => (int)((long)coded * Scales[scale].Shown / Scales[scale].Coded);
+
+    /// <summary>The header that asks for <paramref name="shown"/> of pictures of <paramref name="width"/> x <paramref name="height"/>, coded as large as libvpx's scaling modes make them;
+    /// null: they are as large, or VP8 has no such scale.</summary>
+    internal static Vp8KeyFrameHeader? For(int width, int height, (int Width, int Height)? shown)
+    {
+        static int Of(int coded, int full) => System.Array.FindIndex(Scales, s => ((long)full * s.Coded + s.Shown - 1) / s.Shown == coded);
+        if (shown is not var (w, h)) return null;
+        int across = Of(width, w), down = Of(height, h);
+        return across < 0 || down < 0 || across + down == 0 ? null : new() { HorizontalScale = across, VerticalScale = down };
+    }
+
     internal void Check()
     {
         if (HorizontalScale is < 0 or > 3 || VerticalScale is < 0 or > 3) throw new ArgumentOutOfRangeException(nameof(HorizontalScale), "A VP8 key frame's scales are 0 .. 3.");
@@ -267,6 +282,12 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     private int _codedSlot;        // the frame coded last, a reference or not
     private const int FrameSlots = 4;
     private int _sinceGolden;      // inter frames since golden was refreshed
+    /// <summary>Inter frames keep what <see cref="UndoFrame"/> needs (two small copies before each); off by default.</summary>
+    internal bool KeepUndo { get; set; }
+    // before the last inter frame: the probabilities with their flags and estimate, then the segment map sent last; and the fields. Null: nothing to undo
+    private MemoryBuffer1D<byte, Stride1D.Dense>? _undoBytes;
+    private (int Ref, int Golden, int Alt, int Coded, int SinceGolden, bool SegmentRestart, bool FilterRestart, bool ResetProbs)? _undo;
+    private const int UndoProbs = Vp8InterEncodeKernels.TablesTotal - Vp8InterEncodeKernels.ProbsAt;
     private bool _hasReference;
 
     /// <summary>Intra macroblocks in inter frames (V2a; on by default).</summary>
@@ -593,6 +614,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     {
         _refSlot = _goldenSlot = _altSlot = _codedSlot = slot;
         _sinceGolden = 0;
+        _undo = null;
     }
 
     /// <summary>A slot of _frames that holds no reference.</summary>
@@ -664,6 +686,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         _metaQ = -1;
         SetAllReferences(0);
         _hasReference = false;
+        ResetProbabilities();   // a new stream: also where another encoder makes its key frame
     }
 
     /// <summary>
@@ -745,6 +768,16 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     private async Task<int> EncodeInterAsync(ArrayView1D<byte, Stride1D.Dense> src, int qIndex, ArrayView1D<byte, Stride1D.Dense> output)
     {
         int w = _mbCols * 16, h = _mbRows * 16;
+        _undo = null;
+        (int, int, int, int, int, bool, bool, bool)? before = null;
+        if (KeepUndo)
+        {
+            int mbs = _mbCols * _mbRows;
+            _undoBytes ??= _acc.Allocate1D<byte>(UndoProbs + (long)mbs);
+            _copyBytes(new Index1D(UndoProbs), _tables.View, _undoBytes.View, Vp8InterEncodeKernels.ProbsAt, 0);
+            _copyBytes(new Index1D(mbs), _recs!.View, _undoBytes.View, mbs * Vp8MbRecord.Size, UndoProbs);
+            before = (_refSlot, _goldenSlot, _altSlot, _codedSlot, _sinceGolden, _segmentRestart, _filterRestart, _resetProbs);
+        }
 
         // motion search: the pyramid of source and reference luma (each level: source, then reference), coarse to fine
         EnsureSearchArgs(qIndex);
@@ -796,7 +829,23 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         if (frame.RefreshGolden) { _goldenSlot = curSlot; _sinceGolden = 0; }
         if (frame.RefreshAltRef) _altSlot = curSlot;
         if (frame.RefreshLast) _refSlot = curSlot;
+        _undo = before;
         return length;
+    }
+
+    /// <summary>
+    /// Forgets the last inter frame (<see cref="KeepUndo"/>): the next one is coded from the references, the probabilities and the segment map that one
+    /// was coded from. Once per frame; not for a key frame, which can be coded again as it is.
+    /// </summary>
+    internal void UndoFrame()
+    {
+        if (_undo is not { } undo) throw new InvalidOperationException("No inter frame to undo (KeepUndo).");
+        _undo = null;
+        // the frame's own slot was free: what the references hold is untouched
+        (_refSlot, _goldenSlot, _altSlot, _codedSlot, _sinceGolden, _segmentRestart, _filterRestart, _resetProbs) = undo;
+        int mbs = _mbCols * _mbRows;
+        _copyBytes(new Index1D(UndoProbs), _undoBytes!.View, _tables.View, 0, Vp8InterEncodeKernels.ProbsAt);
+        _copyBytes(new Index1D(mbs), _undoBytes.View, _recs!.View, UndoProbs, mbs * Vp8MbRecord.Size);
     }
 
     /// <summary>Each macroblock's segment into its record: the caller's map, or one by the activity of the source <paramref name="src"/>; the header's segment fields.</summary>
@@ -1213,8 +1262,8 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
 
     private void Release()
     {
-        _segmentMap?.Dispose(); _activity?.Dispose();
-        _segmentMap = null; _activity = null;
+        _segmentMap?.Dispose(); _activity?.Dispose(); _undoBytes?.Dispose();
+        _segmentMap = null; _activity = null; _undoBytes = null;
         _recs?.Dispose(); _mvs?.Dispose(); _fullMvs?.Dispose(); _scratch?.Dispose(); _out?.Dispose();
         _coeffs?.Dispose(); _decisions?.Dispose(); _trial?.Dispose(); _lfMeta?.Dispose(); _sums?.Dispose(); _costs?.Dispose(); _q?.Dispose(); _cands?.Dispose();
         _coeffs = null; _decisions = null; _trial = null; _lfMeta = null; _sums = null; _costs = null; _q = null; _cands = null;

@@ -27,27 +27,31 @@ internal static class Vp9EArg
 {
     /// <summary>
     /// vp9_mv_class_tree tokens, per class (11): the path's bits (first decision in the highest bit) and its length,
-    /// built on the host from the decoder's tree (<see cref="BuildClassTokens"/>).
+    /// built on the host from the decoder's tree (<see cref="BuildTokens"/>).
     /// </summary>
     public const int ClassTok = Vp9PArg.Count;
     /// <summary>Log2 of the frame's tile columns (Vp9TileGrid): a leaf's left neighbour and MV candidates stay in its tile.</summary>
     public const int TileLog2Cols = ClassTok + 22;
-    public const int Count = TileLog2Cols + 1;
+    /// <summary>1: tx_mode is TX_MODE_SELECT, blocks code their transform size.</summary>
+    public const int TxModeSelect = TileLog2Cols + 1;
+    /// <summary>1: reference_mode is REFERENCE_MODE_SELECT, blocks say whether they have two references. Then the one all those have, and the two that can be the other one.</summary>
+    public const int Compound = TxModeSelect + 1, CompoundAlways = Compound + 1, CompoundOther = Compound + 2;
+    public const int Count = Compound + 4;
 
-    /// <summary>(bits, length) of every leaf of the tree at <paramref name="treeAt"/> in <see cref="Vp9T.Packed"/>.</summary>
-    public static void BuildClassTokens(int[] a)
+    /// <summary>(bits, length) of every leaf of the tree at <paramref name="treeAt"/> in <see cref="Vp9T.Packed"/>, at <paramref name="tokens"/> + 2 * leaf.</summary>
+    public static void BuildTokens(int[] a, int treeAt, int tokens)
     {
         var t = Vp9T.Packed;
         void Walk(int node, int bits, int len)
         {
             for (int bit = 0; bit < 2; bit++)
             {
-                int next = t[Vp9T.MvClassTree + node + bit];
+                int next = t[treeAt + node + bit];
                 int b = (bits << 1) | bit;
                 if (next <= 0)
                 {
-                    a[ClassTok + -next * 2] = b;
-                    a[ClassTok + -next * 2 + 1] = len + 1;
+                    a[tokens + -next * 2] = b;
+                    a[tokens + -next * 2 + 1] = len + 1;
                 }
                 else Walk(next, b, len + 1);
             }
@@ -90,7 +94,13 @@ internal static class Vp9InterEntropy
     /// <summary>The frame's symbol counts (the decoder's FRAME_COUNTS layout, <see cref="Vp9Cnt"/>, one tile column):
     /// kept in the state buffer, so the kernel binds no more buffers than before.</summary>
     public const int Counts = LeftPart + 8;
-    public const int StateInts = Counts + Vp9Cnt.Size;
+    /// <summary>The encoder's own counts: of every coefficient context (transform size, plane, inter, band, context) the tokens TWO .. CATEGORY6, 9 each.</summary>
+    public const int TokenCounts = Counts + Vp9Cnt.Size;
+    /// <summary>Coefficient contexts.</summary>
+    public const int TokenCells = 4 * 2 * 2 * 6 * 6;
+    /// <summary>The encoder's own counts: how many of the 1s counted as a vector component's last bit are not coded (a decoder takes it as 1): rows of class 0 and of the others, columns.</summary>
+    public const int ImpliedCounts = TokenCounts + TokenCells * 9;
+    public const int StateInts = ImpliedCounts + 4;
 
     private const int QueueLength = 80;
 

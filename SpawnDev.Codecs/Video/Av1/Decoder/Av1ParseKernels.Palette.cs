@@ -17,8 +17,26 @@ internal static partial class Av1ParseKernels
     public static int PaletteAt(ArrayView<int> st, int fm, int miRow, int miCol)
     {
         int cols8 = (st[fm + Av1FrameMeta.MiCols] + 1) >> 1;
-        return st[fm + Av1FrameMeta.PalettePoolAt] + ((miRow >> 1) * cols8 + (miCol >> 1)) * 24;
+        return st[fm + Av1FrameMeta.PalettePoolAt] + PalettePosition(cols8, miRow, miCol) * 24;
     }
+
+    /// <summary>
+    /// Which of the pool's palettes a block has, <paramref name="cols8"/> 8x8 positions to a row. Four 4x16 (16x4) blocks lie side by side in a 16x16 area, two of them in each
+    /// 8x8 column (row): the second of a pair takes the position below (to the right), which is theirs too. Every other block with a palette starts at an even row and column.
+    /// </summary>
+    internal static int PalettePosition(int cols8, int miRow, int miCol) => ((miRow >> 1) + (miCol & 1)) * cols8 + (miCol >> 1) + (miRow & 1);
+
+    /// <summary>
+    /// Pixels in a row (rows in a plane) of the color maps, for a frame of <paramref name="mi"/> 4x4 units: whole 64x64 areas. A block may lie over the right or the bottom edge by
+    /// almost half its size, and <see cref="ReadColorMap"/> writes all of it.
+    /// </summary>
+    internal static int ColorMapSide(int mi) => ((mi + 15) & ~15) * 4;
+
+    /// <summary>
+    /// Where a block's color map begins in its plane's, <paramref name="stride"/> pixels to a row. In a subsampled plane the last of the blocks that share a chroma block (4x16 at an
+    /// odd column, 16x4 at an odd row) has its palette: the map begins where the chroma block does.
+    /// </summary>
+    internal static int ColorMapOffset(int stride, int miRow, int miCol, int ssx, int ssy) => ((miRow >> ssy) * stride + (miCol >> ssx)) * 4;
 
     /// <summary>
     /// av1_get_palette_cache into loc[<paramref name="cacheAt"/> ..] (local, 16). <paramref name="aboveMi"/> / <paramref name="leftMi"/>:
@@ -33,6 +51,12 @@ internal static partial class Av1ParseKernels
         int aboveAt = 0, leftAt = 0;
         if (aboveN > 0) { int o = mi[aboveMi + Av1Mi.Origin]; aboveAt = PaletteAt(st, fm, o >> 16, o & 0xFFFF) + plane * 8; }
         if (leftN > 0) { int o = mi[leftMi + Av1Mi.Origin]; leftAt = PaletteAt(st, fm, o >> 16, o & 0xFFFF) + plane * 8; }
+        return MergePalettes(st, aboveAt, aboveN, leftAt, leftN, loc, cacheAt);
+    }
+
+    /// <summary>The colours of two palettes (ascending, in <paramref name="st"/>), each once and ascending, into loc[<paramref name="cacheAt"/> ..]; returns how many.</summary>
+    internal static int MergePalettes(ArrayView<int> st, int aboveAt, int aboveN, int leftAt, int leftN, ArrayView<int> loc, int cacheAt)
+    {
         int n = 0;
         while (aboveN > 0 && leftN > 0)
         {
@@ -54,7 +78,7 @@ internal static partial class Av1ParseKernels
         return n;
     }
 
-    private static int CeilLog2(int x)
+    internal static int CeilLog2(int x)
     {
         if (x < 2) return 0;
         int i = 1, p = 2;
@@ -211,7 +235,7 @@ internal static partial class Av1ParseKernels
     }
 
     /// <summary>av1_get_palette_color_index_context: the context, and the color order (local, 8) the symbol indexes.</summary>
-    private static int ColorIndexContext(ArrayView<int> st, int mapAt, int stride, int r, int c, int n, ArrayView<int> order, ArrayView<int> tab)
+    internal static int ColorIndexContext(ArrayView<int> st, int mapAt, int stride, int r, int c, int n, ArrayView<int> order, ArrayView<int> tab)
     {
         int n0 = c - 1 >= 0 ? st[mapAt + r * stride + c - 1] : -1;
         int n1 = (c - 1 >= 0 && r - 1 >= 0) ? st[mapAt + (r - 1) * stride + c - 1] : -1;

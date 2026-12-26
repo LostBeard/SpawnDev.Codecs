@@ -1,4 +1,7 @@
-# ComfyUI LoadVideo: YUV 4:2:0 (8-bit, limited range) -> RGB, derived as a black box
+# ComfyUI LoadVideo: YUV -> RGB, derived as a black box
+
+The first part is 4:2:0 with 8 bits, BT.601 and the limited range, against ComfyUI itself. "Every other format" below carries the rule to
+the other chroma formats, bit depths, matrices and the full range. `YuvToRgbGpu` implements all of it.
 
 ComfyUI (GPL-3) and FFmpeg (LGPL) were not read. Everything here was measured (2026-11-11) by running programs and
 comparing their outputs:
@@ -52,3 +55,44 @@ differs on about 0.6% of values).
 Validated (a Python model of exactly this) with zero mismatches against the oracle on 150+ random image sizes from
 1x1 to 1920x8 and 8x1080, odd and even, including the n < 4 cases. The accelerator kernel's tests compare against the
 108 ComfyUI reference frames directly.
+
+## Every other format
+
+Measured 2026-12-23 against ffmpeg 8.1 (`-vf scale=flags=bilinear,format=gbrp16le`; ComfyUI's PyAV has the same libswscale 9.5.102) with
+random samples over the whole range, at seven sizes for each of 4:2:0, 4:2:2, 4:4:0 and 4:4:4, 8, 10 and 12 bits, BT.601, BT.709, SMPTE
+240M, BT.2020 and FCC, limited and full range: no value differs. ComfyUI's own 10-bit file (24 frames, BT.709) agrees too.
+
+**Chroma formats.** The taps are the same rule for each axis. An axis with as many chroma as luma samples has inc = 65536, which puts
+every position just below an integer: each pixel gets its own sample, whole.
+
+**Bit depths.** Everything is brought to the scale of 8 bits as early as possible, and is the same from there on (d = bits a sample):
+
+```
+h(row)  = (wl * C[row][cl] + wr * C[row][cr]) >> (d - 5)     // 19 bits at every depth
+c17     = (wt * h(rowT) + wb * h(rowB)) >> 14                // 17 bits: 65536 = no colour
+yt      = (Y - black) * scale * 2^(17 - d) + 8192            // black = 16 * 2^(d - 8), scale = 9539; full range: 0 and 8192
+R       = clip((yt + (c17v - 65536) * rv) >> 14)             // G, B alike
+```
+
+Until 1.1.20 the 10-bit path kept two more fraction bits to the end. That gives the same values for pictures whose width and height are even
+(ComfyUI's own file is one), but with an odd width or height about a fifth of them were off by 1 or 2 of 65535.
+
+**Matrices.** With kr and kb the weights of red and blue in luma and kg = 1 - kr - kb:
+
+```
+f       = round(factor * 255 / 224 * 65536)                  // factor: 2(1 - kr), 2 kb (1 - kb) / kg, 2 kr (1 - kr) / kg, 2(1 - kb)
+f       = f * 224 / 255, cut off                             // full range only
+rv, bu  = (f + 4) >> 3;   gu, gv = (4 - f) >> 3
+```
+
+**Which matrix.** For VP9 and AV1 the one the frame or sequence header names, never the container's: ffmpeg converts a VP9 file whose
+header says BT.601 and whose WebM or MP4 says BT.709 by BT.601. A header that names none means BT.601. (The transfer characteristics are the
+other way round: VP9's headers have none, and ffprobe shows the container's.)
+
+**Where we do something else.** Both are swscale's own shortcuts, not colour rules:
+
+- Planes of G, B and R (matrix 0): swscale takes them through YUV and back, which costs up to 1/255 (white, 255, becomes 65283 of 65535).
+  `YuvToRgbGpu` gives each value over the largest, `value * (1f / 255f)` for 8 bits; saved again as `x * 255` without its fraction, as ComfyUI
+  saves a picture, every one of the 256 bytes comes back. (`value * 257 * (1f / 65535f)` would lose one step at 1, 2, 4, 8, 16, 32, 64 and 128.)
+- Pictures without chroma (AV1 monochrome): swscale takes any grey picture as full range, so black comes out as 16/255. We keep the range the
+  stream names.

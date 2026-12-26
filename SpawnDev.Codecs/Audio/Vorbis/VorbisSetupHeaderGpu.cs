@@ -58,10 +58,11 @@ public sealed record VorbisSetupHeaderFlat
     // ---- Floor 1 configs ----
 
     /// <summary>Per-floor 5 scalars: Partitions, Multiplier, RangeBits, XListLength, ClassCount.
+    /// A floor of type 0: minus the number of its books, Order, AmplitudeBits, 0, 0.
     /// Length = floors.Length * 5.</summary>
     public required int[] FloorScalars { get; init; }
 
-    /// <summary>Concat of PartitionClassList across all floors.</summary>
+    /// <summary>Concat of PartitionClassList across all floors (of a floor of type 0: its books).</summary>
     public required int[] FloorPartitionClassList { get; init; }
     /// <summary>Per-floor offset into FloorPartitionClassList.</summary>
     public required int[] FloorPartitionClassListOffsets { get; init; }
@@ -145,22 +146,23 @@ public static class VorbisSetupHeaderGpu
     public static VorbisSetupHeaderFlat Build(VorbisSetupHeader setup)
     {
         ArgumentNullException.ThrowIfNull(setup);
+        var floors = Array.ConvertAll(setup.Floors, f => f is VorbisFloor0Config floor0 ? Rows(floor0) : (VorbisFloor1Config)f);
         return new VorbisSetupHeaderFlat
         {
             // Floors
-            FloorScalars = BuildFloorScalars(setup.Floors),
-            FloorPartitionClassList = ConcatInt(setup.Floors, f => f.PartitionClassList),
-            FloorPartitionClassListOffsets = OffsetsInt(setup.Floors, f => f.PartitionClassList.Length),
-            FloorClassDimensions = ConcatInt(setup.Floors, f => f.ClassDimensions),
-            FloorClassDimensionsOffsets = OffsetsInt(setup.Floors, f => f.ClassDimensions.Length),
-            FloorClassSubclasses = ConcatInt(setup.Floors, f => f.ClassSubclasses),
-            FloorClassSubclassesOffsets = OffsetsInt(setup.Floors, f => f.ClassSubclasses.Length),
-            FloorClassMasterbooks = ConcatInt(setup.Floors, f => f.ClassMasterbooks),
-            FloorClassMasterbooksOffsets = OffsetsInt(setup.Floors, f => f.ClassMasterbooks.Length),
-            FloorClassSubclassBooks = FlattenSubclassBooks(setup.Floors),
-            FloorClassSubclassBooksOffsets = SubclassBooksOffsets(setup.Floors),
-            FloorXList = ConcatInt(setup.Floors, f => f.XList),
-            FloorXListOffsets = OffsetsInt(setup.Floors, f => f.XList.Length),
+            FloorScalars = BuildFloorScalars(floors),
+            FloorPartitionClassList = ConcatInt(floors, f => f.PartitionClassList),
+            FloorPartitionClassListOffsets = OffsetsInt(floors, f => f.PartitionClassList.Length),
+            FloorClassDimensions = ConcatInt(floors, f => f.ClassDimensions),
+            FloorClassDimensionsOffsets = OffsetsInt(floors, f => f.ClassDimensions.Length),
+            FloorClassSubclasses = ConcatInt(floors, f => f.ClassSubclasses),
+            FloorClassSubclassesOffsets = OffsetsInt(floors, f => f.ClassSubclasses.Length),
+            FloorClassMasterbooks = ConcatInt(floors, f => f.ClassMasterbooks),
+            FloorClassMasterbooksOffsets = OffsetsInt(floors, f => f.ClassMasterbooks.Length),
+            FloorClassSubclassBooks = FlattenSubclassBooks(floors),
+            FloorClassSubclassBooksOffsets = SubclassBooksOffsets(floors),
+            FloorXList = ConcatInt(floors, f => f.XList),
+            FloorXListOffsets = OffsetsInt(floors, f => f.XList.Length),
 
             // Residues
             ResidueScalars = BuildResidueScalars(setup.Residues),
@@ -182,6 +184,13 @@ public static class VorbisSetupHeaderGpu
             ModeMappings = setup.Modes.Select(m => m.Mapping).ToArray(),
         };
     }
+
+    /// <summary>The rows of a floor of type 0 in the tables of floor 1: it has no classes and no posts.</summary>
+    private static VorbisFloor1Config Rows(VorbisFloor0Config f) => new()
+    {
+        Partitions = -f.Books.Length, PartitionClassList = f.Books, Multiplier = f.Order, RangeBits = f.AmplitudeBits,
+        ClassDimensions = [], ClassSubclasses = [], ClassMasterbooks = [], ClassSubclassBooks = [], XList = [],
+    };
 
     private static int[] BuildFloorScalars(VorbisFloor1Config[] floors)
     {

@@ -54,8 +54,21 @@ public sealed class Vp9VideoFrameJS : IDisposable
 /// <param name="SubsamplingX">1 for 4:2:0 / 4:2:2.</param>
 /// <param name="SubsamplingY">1 for 4:2:0.</param>
 /// <param name="BitDepth">8 (profiles 0 and 1), 10 or 12 (profiles 2 and 3: 16-bit little-endian samples).</param>
-public readonly record struct Vp9PictureFormat(int Width, int Height, int SubsamplingX, int SubsamplingY, int BitDepth = 8)
+/// <param name="ColorSpace">What the samples are, by the stream's headers. <see cref="Vp9ColorSpace.Srgb"/>: the planes are G, B and R.</param>
+/// <param name="FullRange">color_range: full-range samples (0..255) rather than studio range (16..235).</param>
+public readonly record struct Vp9PictureFormat(int Width, int Height, int SubsamplingX, int SubsamplingY, int BitDepth = 8,
+    Vp9ColorSpace ColorSpace = Vp9ColorSpace.Unknown, bool FullRange = false)
 {
+    /// <summary><see cref="ColorSpace"/> as matrix_coefficients (ISO 23091-4 / H.273: 0 G, B, R; 1 BT.709; 2 unspecified; 6 BT.601; 7 SMPTE 240M; 9 BT.2020).</summary>
+    public int MatrixCoefficients => ColorSpace switch
+    {
+        Vp9ColorSpace.Srgb => 0,
+        Vp9ColorSpace.Bt709 => 1,
+        Vp9ColorSpace.Bt601 or Vp9ColorSpace.Smpte170 => 6,
+        Vp9ColorSpace.Smpte240 => 7,
+        Vp9ColorSpace.Bt2020 => 9,
+        _ => 2,
+    };
     /// <summary>Bytes per sample: 1 at 8 bits, 2 at 10 and 12 bits (little endian).</summary>
     public int BytesPerSample => BitDepth > 8 ? 2 : 1;
     /// <summary>Chroma plane width ((Width + SubsamplingX) &gt;&gt; SubsamplingX).</summary>
@@ -82,6 +95,7 @@ public sealed class Vp9DecoderGpu : IDisposable
     internal Vp9DecodePipeline Pipeline => _pipe;
     private Vp9DecodePipeline? _alphaPipe;   // the WebM alpha stream (a second VP9 stream)
     private MemoryBuffer1D<byte, Stride1D.Dense>? _packet;
+    private MemoryBuffer1D<byte, Stride1D.Dense>? _out;   // DecodePacketOnDeviceAsync's picture
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, long, long, long, int>? _pack;   // loaded by the first decode
 
     /// <summary>A decoder on <paramref name="accelerator"/>. Compiles no kernels: they load (awaited) with the first packet.</summary>
@@ -161,6 +175,25 @@ public sealed class Vp9DecoderGpu : IDisposable
     }
 
     /// <summary>
+    /// Decode one packet; its picture (tight planar Y, U, V) stays on the accelerator in a buffer of the decoder's, as large as it has to be, which the next packet overwrites.
+    /// Null when the packet shows nothing.
+    /// </summary>
+    internal async Task<(Vp9PictureFormat Format, ArrayView1D<byte, Stride1D.Dense> Planes)?> DecodePacketOnDeviceAsync(ReadOnlyMemory<byte> packet)
+    {
+        int show = await DecodePacketCoreAsync(_pipe, packet);
+        if (show < 0) return null;
+        var format = Format(_pipe, show);
+        if (_out == null || _out.Length < format.PlanarBytes)
+        {
+            if (_out != null) await _acc.SynchronizeAsync();   // nothing queued may still read the smaller one
+            _out?.Dispose();
+            _out = _acc.Allocate1D<byte>(format.PlanarBytes);
+        }
+        Pack(_pipe, show, _out.View);
+        return (format, _out.View);
+    }
+
+    /// <summary>
     /// Decode one packet held in a JS typed array (browser accelerators only). The compressed packet is read into .NET
     /// for the host's metadata parse (frame headers, superframe index, tile sizes); the decoded picture comes back as a
     /// JS <see cref="Uint8Array"/> and never enters the .NET heap. The caller disposes the result. Returns null when the
@@ -219,7 +252,8 @@ public sealed class Vp9DecoderGpu : IDisposable
     private static Vp9PictureFormat Format(Vp9DecodePipeline pipe, int buffer)
     {
         var l = pipe.Frames.Layout(buffer);
-        return new Vp9PictureFormat(l.Width, l.Height, l.SsX, l.SsY, l.BitDepth);
+        var (space, fullRange) = pipe.Frames.Colour(buffer);
+        return new Vp9PictureFormat(l.Width, l.Height, l.SsX, l.SsY, l.BitDepth, space, fullRange);
     }
 
     private void Pack(Vp9DecodePipeline pipe, int buffer, ArrayView<byte> dst)
@@ -237,5 +271,6 @@ public sealed class Vp9DecoderGpu : IDisposable
         _pipe.Dispose();
         _alphaPipe?.Dispose();
         _packet?.Dispose();
+        _out?.Dispose();
     }
 }

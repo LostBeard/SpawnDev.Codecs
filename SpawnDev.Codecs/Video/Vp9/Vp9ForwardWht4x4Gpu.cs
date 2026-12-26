@@ -34,46 +34,29 @@ public static class Vp9ForwardWht4x4Gpu
         ArrayView<short> input, long inBase, int rowStrideShorts,
         ArrayView<int> output, long outBase)
     {
-        // Pass 1: 4 rows -> output (column-major write).
-        for (int i = 0; i < 4; i++)
-        {
-            long a1 = input[inBase + i + 0 * rowStrideShorts];
-            long b1 = input[inBase + i + 1 * rowStrideShorts];
-            long c1 = input[inBase + i + 2 * rowStrideShorts];
-            long d1 = input[inBase + i + 3 * rowStrideShorts];
+        for (int i = 0; i < 16; i++) output[outBase + i] = input[inBase + (i >> 2) * rowStrideShorts + (i & 3)];
+        TransformInPlace(output.SubView(outBase, 16), 0);
+    }
 
-            a1 += b1;
-            d1 = d1 - c1;
-            long e1 = (a1 - d1) >> 1;
-            b1 = e1 - b1;
-            c1 = e1 - c1;
-            a1 -= c1;
-            d1 += b1;
-            output[outBase + i + 0]  = (int)a1;
-            output[outBase + i + 4]  = (int)c1;
-            output[outBase + i + 8]  = (int)d1;
-            output[outBase + i + 12] = (int)b1;
-        }
-
-        // Pass 2: 4 rows of intermediate -> final (* UnitQuantFactor).
-        for (int i = 0; i < 4; i++)
-        {
-            long a1 = output[outBase + i * 4 + 0];
-            long b1 = output[outBase + i * 4 + 1];
-            long c1 = output[outBase + i * 4 + 2];
-            long d1 = output[outBase + i * 4 + 3];
-
-            a1 += b1;
-            d1 -= c1;
-            long e1 = (a1 - d1) >> 1;
-            b1 = e1 - b1;
-            c1 = e1 - c1;
-            a1 -= c1;
-            d1 += b1;
-            output[outBase + i * 4 + 0] = (int)(a1 * UnitQuantFactor);
-            output[outBase + i * 4 + 1] = (int)(c1 * UnitQuantFactor);
-            output[outBase + i * 4 + 2] = (int)(d1 * UnitQuantFactor);
-            output[outBase + i * 4 + 3] = (int)(b1 * UnitQuantFactor);
-        }
+    /// <summary>The same for the 16 values at <paramref name="at"/> (raster 4x4, at most 16 bits each): their coefficients take their place.</summary>
+    internal static void TransformInPlace(ArrayView<int> block, int at)
+    {
+        for (int pass = 0; pass < 2; pass++)   // the columns, then the rows
+            for (int i = 0; i < 4; i++)
+            {
+                int p = at + (pass == 0 ? i : i * 4), step = pass == 0 ? 4 : 1, scale = pass == 0 ? 1 : UnitQuantFactor;
+                int a1 = block[p], b1 = block[p + step], c1 = block[p + 2 * step], d1 = block[p + 3 * step];
+                a1 += b1;
+                d1 -= c1;
+                int e1 = (a1 - d1) >> 1;
+                b1 = e1 - b1;
+                c1 = e1 - c1;
+                a1 -= c1;
+                d1 += b1;
+                block[p] = a1 * scale;
+                block[p + step] = c1 * scale;
+                block[p + 2 * step] = d1 * scale;
+                block[p + 3 * step] = b1 * scale;
+            }
     }
 }

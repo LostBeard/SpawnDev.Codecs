@@ -48,6 +48,18 @@ public sealed record MatroskaTrack
     /// <summary>Video/PixelHeight, or null.</summary>
     public ulong? PixelHeight { get; init; }
 
+    /// <summary>Video/DisplayWidth, or null: the width to show the picture at, in <see cref="DisplayUnit"/>.</summary>
+    public ulong? DisplayWidth { get; init; }
+
+    /// <summary>Video/DisplayHeight, or null.</summary>
+    public ulong? DisplayHeight { get; init; }
+
+    /// <summary>Video/DisplayUnit, or null (0: pixels, 1: centimetres, 2: inches, 3: only the aspect ratio).</summary>
+    public ulong? DisplayUnit { get; init; }
+
+    /// <summary>Video/Projection/ProjectionPoseRoll, or null: degrees the picture is to be turned counterclockwise.</summary>
+    public double? PoseRoll { get; init; }
+
     /// <summary>Video/AlphaMode (1 = the BlockAdditional of each block carries an alpha picture), or null.</summary>
     public ulong? AlphaMode { get; init; }
 

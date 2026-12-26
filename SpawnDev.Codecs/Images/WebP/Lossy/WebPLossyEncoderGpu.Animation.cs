@@ -23,7 +23,7 @@ public sealed partial class WebPLossyEncoderGpu
     /// <summary>A frame of the animation: this encoder's still file (loop filter off when blended, as libwebp).</summary>
     private AnimFrameEncoder FrameEncoder(WebPLossyEncodeOptions o) => async (rgba, width, height, blend, file) =>
     {
-        var config = blend ? o with { FilterStrength = 0 } : o;
+        var config = blend ? o with { FilterStrength = 0, AutoFilter = false } : o;
         var (simpleLength, alphaLength) = await EncodeToScratchAsync(rgba, width, height, config);
         int length = FileLength(simpleLength, alphaLength);
         var view = await file.EnsureDrainedAsync(length);

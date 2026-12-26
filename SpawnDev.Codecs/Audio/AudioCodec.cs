@@ -3,17 +3,19 @@
 namespace SpawnDev.Codecs.Audio;
 
 /// <summary>
-/// Identifies which audio codec an <see cref="IAudioDecoder"/> (or future
-/// <c>IAudioEncoder</c>, once Phase 1b lands) implements. New codecs extend this enum as they ship.
+/// An audio codec: of an <see cref="IAudioDecoder"/>, or of the sound that <see cref="SpawnDev.Codecs.Video.VideoFileEncoderGpu"/> writes.
 /// </summary>
 public enum AudioCodec
 {
-    /// <summary>Opus (RFC 6716). Phase 1.</summary>
+    /// <summary>Opus (RFC 6716).</summary>
     Opus,
 
-    /// <summary>FLAC (lossless). Later phase.</summary>
+    /// <summary>FLAC (lossless).</summary>
     Flac,
 
-    /// <summary>Vorbis (open alternative to AAC). Later phase.</summary>
-    Vorbis
+    /// <summary>Vorbis.</summary>
+    Vorbis,
+
+    /// <summary>MP3 (MPEG audio layer III; the loaders also play layers II and I, MP2 and MP1).</summary>
+    Mp3
 }

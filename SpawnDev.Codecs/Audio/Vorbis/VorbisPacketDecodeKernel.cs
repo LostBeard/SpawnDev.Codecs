@@ -28,6 +28,7 @@
 //   - Read back the small header + floorOk flags (the decision bits the post-spectrum chain needs).
 
 using ILGPU;
+using ILGPU.Algorithms;
 
 namespace SpawnDev.Codecs.Audio.Vorbis;
 
@@ -167,7 +168,7 @@ public static class VorbisPacketDecodeKernel
     /// Section 0 [0..5)         : packet header (ModeNumber, BlockSize, IsLongBlock, PreviousWindowLong, NextWindowLong)
     /// Section 1 [5..5+ch)      : floorOk per channel
     /// Section 2 [5+ch..5+2ch)  : floorIndex per channel
-    /// Section 3 [5+2ch..5+2ch+ch*maxXList) : floor posteriors per channel (channel-major)
+    /// Section 3 [5+2ch..5+2ch+ch*maxXList) : floor posteriors per channel (channel-major); for a floor of type 0 see <see cref="Floor0Step"/>
     /// Section 4 [last 1 int]   : err flag (last position = 5+2ch + ch*maxXList)
     /// </summary>
     public const int PacketHeaderOffset = 0;
@@ -187,6 +188,9 @@ public static class VorbisPacketDecodeKernel
 
     /// <summary>Phases.</summary>
     public const int PhaseStart = 0, PhaseFloors = 1, PhaseSubmap = 2, PhaseResidue = 3, PhaseDone = 4;
+
+    /// <summary>The next channel's floor has type 0: <see cref="Floor0Step"/> goes on.</summary>
+    public const int PhaseFloor0 = 5;
 
     /// <summary>Compute the required <c>allIntOut</c> length for the given configuration.</summary>
     public static long ComputeAllIntOutLength(int channels, int maxXListLength)
@@ -277,7 +281,8 @@ public static class VorbisPacketDecodeKernel
             // the per-(floor, class) offsets, starting at the floor's first class (the class counts of the earlier
             // floors = its ClassDimensions offset).
             int scbFlat = setupInts[VorbisPacketDecodeSetup.TFloorClassSubclassBooks];
-            // At least one floor per launch: every launch makes progress whatever the budget.
+            // At least one floor per launch: every launch makes progress whatever the budget. A floor of type 0 ends the launch:
+            // Floor0Step, which only streams with such floors launch, reads it.
             bool go = ch < channels;
             while (go)
             {
@@ -287,24 +292,31 @@ public static class VorbisPacketDecodeKernel
                 allIntOut[floorIndexBase + ch] = floorIdx;
                 int fs = setupInts[VorbisPacketDecodeSetup.TFloorScalars] + floorIdx * 5;
                 int xListLen = setupInts[fs + 3];
-                int firstClass = setupInts[setupInts[VorbisPacketDecodeSetup.TFloorClassDimensionsOffsets] + floorIdx];
-                int scbOffsets = setupInts[VorbisPacketDecodeSetup.TFloorClassSubclassBooksOffsets] + firstClass;
-                int yLen = VorbisFloor1DecoderGpu.Decode(
-                    ref r, packet,
-                    setupInts[fs + 0], setupInts[fs + 1], xListLen,
-                    setupInts, Table(setupInts, VorbisPacketDecodeSetup.TFloorPartitionClassList, VorbisPacketDecodeSetup.TFloorPartitionClassListOffsets, floorIdx),
-                    setupInts, Table(setupInts, VorbisPacketDecodeSetup.TFloorClassDimensions, VorbisPacketDecodeSetup.TFloorClassDimensionsOffsets, floorIdx),
-                    setupInts, Table(setupInts, VorbisPacketDecodeSetup.TFloorClassSubclasses, VorbisPacketDecodeSetup.TFloorClassSubclassesOffsets, floorIdx),
-                    setupInts, Table(setupInts, VorbisPacketDecodeSetup.TFloorClassMasterbooks, VorbisPacketDecodeSetup.TFloorClassMasterbooksOffsets, floorIdx),
-                    setupInts, scbFlat,
-                    setupInts, scbOffsets,
-                    setupInts, setupInts,
-                    setupInts, setupInts[VorbisPacketDecodeSetup.TCodebookParams],
-                    allIntOut, posteriorsBase + (long)ch * sc.MaxXListLength);
-                allIntOut[floorOkBase + ch] = yLen > 0 ? 1 : 0;
-                work += 1 + xListLen + (r.BytePos * 8 + r.BitPos - bitsBefore);
-                ch++;
-                go = (ch < channels) & (work < StepBudget);
+                if (setupInts[fs + 0] < 0)
+                {
+                    phase = PhaseFloor0;
+                }
+                else
+                {
+                    int firstClass = setupInts[setupInts[VorbisPacketDecodeSetup.TFloorClassDimensionsOffsets] + floorIdx];
+                    int scbOffsets = setupInts[VorbisPacketDecodeSetup.TFloorClassSubclassBooksOffsets] + firstClass;
+                    int yLen = VorbisFloor1DecoderGpu.Decode(
+                        ref r, packet,
+                        setupInts[fs + 0], setupInts[fs + 1], xListLen,
+                        setupInts, Table(setupInts, VorbisPacketDecodeSetup.TFloorPartitionClassList, VorbisPacketDecodeSetup.TFloorPartitionClassListOffsets, floorIdx),
+                        setupInts, Table(setupInts, VorbisPacketDecodeSetup.TFloorClassDimensions, VorbisPacketDecodeSetup.TFloorClassDimensionsOffsets, floorIdx),
+                        setupInts, Table(setupInts, VorbisPacketDecodeSetup.TFloorClassSubclasses, VorbisPacketDecodeSetup.TFloorClassSubclassesOffsets, floorIdx),
+                        setupInts, Table(setupInts, VorbisPacketDecodeSetup.TFloorClassMasterbooks, VorbisPacketDecodeSetup.TFloorClassMasterbooksOffsets, floorIdx),
+                        setupInts, scbFlat,
+                        setupInts, scbOffsets,
+                        setupInts, setupInts,
+                        setupInts, setupInts[VorbisPacketDecodeSetup.TCodebookParams],
+                        allIntOut, posteriorsBase + (long)ch * sc.MaxXListLength);
+                    allIntOut[floorOkBase + ch] = yLen > 0 ? 1 : 0;
+                    work += 1 + xListLen + (r.BytePos * 8 + r.BitPos - bitsBefore);
+                    ch++;
+                }
+                go = (ch < channels) & (work < StepBudget) & (phase == PhaseFloors);
             }
             state[SCh] = ch;
             if (ch >= channels)
@@ -335,7 +347,7 @@ public static class VorbisPacketDecodeKernel
         }
 
         // ---- Per-submap residue decode ----
-        bool more = (phase != PhaseDone) & (phase != PhaseFloors) & (work < StepBudget);
+        bool more = (phase != PhaseDone) & (phase != PhaseFloors) & (phase != PhaseFloor0) & (work < StepBudget);
         while (more)
         {
             int s = state[SSub];
@@ -418,6 +430,203 @@ public static class VorbisPacketDecodeKernel
         state[SPhase] = phase;
         state[SBytePos] = r.BytePos;
         state[SBitPos] = r.BitPos;
+    }
+
+    /// <summary>
+    /// Reads the floors of type 0 (Vorbis I sec 6.2.2) from the channel on where <see cref="Step"/> stopped. A used floor leaves
+    /// in the channel's part of <paramref name="allIntOut"/> (section 3) twice the cosines of its line spectral frequencies and,
+    /// behind them, its amplitude as a part of 1, all as the bits of floats. Does nothing in any other phase.
+    /// </summary>
+    /// <param name="_">Dispatch index (unused; single thread).</param>
+    /// <param name="packet">Encoded audio packet bytes.</param>
+    /// <param name="setupInts">The int pool of <see cref="VorbisPacketDecodeSetup"/>.</param>
+    /// <param name="setupDoubles">The double pool of <see cref="VorbisPacketDecodeSetup"/>.</param>
+    /// <param name="allIntOut">Combined int output buffer.</param>
+    /// <param name="entryVec">[max codebook dimensions] scratch for one vector.</param>
+    /// <param name="state">The resumable state, shared with <see cref="Step"/>.</param>
+    /// <param name="sc">Stream scalars.</param>
+    public static void Floor0Step(
+        Index1D _,
+        ArrayView<byte> packet,
+        ArrayView<int> setupInts,
+        ArrayView<double> setupDoubles,
+        ArrayView<int> allIntOut,
+        ArrayView<float> entryVec,
+        ArrayView<int> state,
+        VorbisPacketDecodeScalars sc)
+    {
+        int phase = state[SPhase];
+        if (phase == PhaseFloor0)
+        {
+            int channels = sc.Channels;
+            long floorOkBase = PacketHeaderLength;
+            long floorIndexBase = floorOkBase + channels;
+            var r = VorbisBitReaderGpu.Init((int)packet.Length);
+            r.BytePos = state[SBytePos];
+            r.BitPos = state[SBitPos];
+            int mappingIdx = setupInts[setupInts[VorbisPacketDecodeSetup.TModeMappings] + allIntOut[PacketHeaderOffset]];
+            int muxBase = setupInts[VorbisPacketDecodeSetup.TMappingMux]
+                + setupInts[setupInts[VorbisPacketDecodeSetup.TMappingMuxOffsets] + mappingIdx];
+            int submapBase = setupInts[setupInts[VorbisPacketDecodeSetup.TMappingSubmapOffsets] + mappingIdx];
+            int ch = state[SCh];
+            int work = 0;
+            while ((ch < channels) & (phase == PhaseFloor0) & (work < StepBudget))
+            {
+                int floorIdx = setupInts[setupInts[VorbisPacketDecodeSetup.TMappingFloors] + submapBase + setupInts[muxBase + ch]];
+                int fs = setupInts[VorbisPacketDecodeSetup.TFloorScalars] + floorIdx * 5;
+                int books = -setupInts[fs + 0];
+                if (books <= 0)
+                {
+                    phase = PhaseFloors;
+                }
+                else
+                {
+                    allIntOut[floorIndexBase + ch] = floorIdx;
+                    int order = setupInts[fs + 1];
+                    long at = floorIndexBase + channels + (long)ch * sc.MaxXListLength;
+                    int bookBits = 0;
+                    for (int v = books; v > 0; v >>= 1) bookBits++;
+
+                    // The amplitude; of more than 32 bits the upper 32 are enough. A packet that ends here has no floor.
+                    int bits = setupInts[fs + 2];
+                    int skipped = bits > 32 ? bits - 32 : 0;
+                    bits -= skipped;
+                    uint amplitude = 0;
+                    int number = books;
+                    if (VorbisBitReaderGpu.BitsRemaining(in r) >= skipped + bits)
+                    {
+                        int first = r.BitPos + skipped;
+                        r.BytePos += first >> 3;
+                        r.BitPos = first & 7;
+                        amplitude = VorbisBitReaderGpu.ReadBits(ref r, packet, bits);
+                    }
+                    else
+                    {
+                        r.BytePos = r.Length;
+                        r.BitPos = 0;
+                    }
+                    if (amplitude != 0)
+                    {
+                        if (VorbisBitReaderGpu.BitsRemaining(in r) >= bookBits)
+                        {
+                            number = (int)VorbisBitReaderGpu.ReadBits(ref r, packet, bookBits);
+                        }
+                        else
+                        {
+                            r.BytePos = r.Length;
+                            r.BitPos = 0;
+                        }
+                    }
+
+                    // The frequencies, each vector counting from the last value of the one before.
+                    int got = 0;
+                    if (number < books)
+                    {
+                        int book = setupInts[Table(setupInts, VorbisPacketDecodeSetup.TFloorPartitionClassList, VorbisPacketDecodeSetup.TFloorPartitionClassListOffsets, floorIdx) + number];
+                        int dims = setupInts[setupInts[VorbisPacketDecodeSetup.TCodebookDimensions] + book];
+                        float last = 0f;
+                        bool reading = true;
+                        while (reading)
+                        {
+                            int entry = DecodeEntry(ref r, packet, setupInts, book);
+                            if (entry < 0)
+                            {
+                                reading = false;
+                            }
+                            else
+                            {
+                                VorbisCodebookVectorLookupGpu.LookupVector(
+                                    setupInts,
+                                    setupInts[VorbisPacketDecodeSetup.TAllMultiplicands] + setupInts[setupInts[VorbisPacketDecodeSetup.TMultOffsets] + book],
+                                    setupInts[setupInts[VorbisPacketDecodeSetup.TMultLengths] + book],
+                                    entry,
+                                    setupInts[setupInts[VorbisPacketDecodeSetup.TCodebookEntries] + book],
+                                    dims,
+                                    setupInts[setupInts[VorbisPacketDecodeSetup.TCodebookLookupTypes] + book],
+                                    setupInts[setupInts[VorbisPacketDecodeSetup.TCodebookQuantvals] + book],
+                                    setupDoubles[book], setupDoubles[sc.CodebookCount + book],
+                                    setupInts[setupInts[VorbisPacketDecodeSetup.TCodebookSequenceP] + book],
+                                    entryVec, 0);
+                                int take = dims < order - got ? dims : order - got;
+                                float frequency = 0f;
+                                for (int d = 0; d < take; d++)
+                                {
+                                    frequency = entryVec[d] + last;
+                                    allIntOut[at + got + d] = (int)Interop.FloatAsInt(TwoCos(frequency));
+                                }
+                                last = frequency;
+                                got += take;
+                                reading = got < order;
+                            }
+                            work += dims + 16;
+                        }
+                    }
+                    uint most = bits >= 32 ? 0xFFFFFFFFu : (1u << bits) - 1u;
+                    if (got >= order) allIntOut[at + order] = (int)Interop.FloatAsInt((float)amplitude / (float)most);
+                    allIntOut[floorOkBase + ch] = got >= order ? 1 : 0;
+                    work += 16;
+                    ch++;
+                }
+            }
+            if (ch >= channels) phase = PhaseFloors;
+            state[SPhase] = phase;
+            state[SCh] = ch;
+            state[SBytePos] = r.BytePos;
+            state[SBitPos] = r.BitPos;
+        }
+    }
+
+    /// <summary>2 * cos(x), right to a float's last bits. (Shader languages promise no more than about 11 bits for their own.)</summary>
+    private static float TwoCos(float x)
+    {
+        float a = x < 0f ? -x : x;
+        if (a > 100000f) a = 0f;
+        int half = (int)(a * 0.318309886f + 0.5f);
+        // a - half * pi, pi being 3.14159274 - 0.0000000874
+        float r = a - half * 3.14159274f + half * 8.74227766e-8f;
+        float s = r * r;
+        float c = 2f - s * (1f - s * (1f / 12f - s * (1f / 360f - s * (1f / 20160f - s * (1f / 1814400f - s * (1f / 239500800f))))));
+        return (half & 1) != 0 ? -c : c;
+    }
+
+    /// <summary>
+    /// The curve of a floor of type 0 (Vorbis I sec 6.2.3), one thread per bin: the envelope 1 / |A| of the filter whose line
+    /// spectral frequencies the packet has, at the bin's place on the Bark scale.
+    /// </summary>
+    /// <param name="bin">The bin of the spectrum.</param>
+    /// <param name="floor">The channel's part of <see cref="Floor0Step"/>'s output.</param>
+    /// <param name="places">Twice the cosines of the bins' places, see <see cref="VorbisFloor0Config.Places"/>.</param>
+    /// <param name="curve">[half block] the curve.</param>
+    /// <param name="firstPlace">First of <paramref name="places"/> for this floor and block size.</param>
+    /// <param name="order">Number of frequencies.</param>
+    /// <param name="decibels">The amplitude's range.</param>
+    public static void Floor0Curve(
+        Index1D bin, ArrayView<int> floor, ArrayView<float> places, ArrayView<float> curve,
+        int firstPlace, int order, float decibels)
+    {
+        float w = places[firstPlace + bin];
+        float p = 0.5f, q = 0.5f;
+        for (int j = 1; j < order; j += 2)
+        {
+            q *= w - Interop.IntAsFloat((uint)floor[j - 1]);
+            p *= w - Interop.IntAsFloat((uint)floor[j]);
+        }
+        if ((order & 1) != 0)
+        {
+            q *= w - Interop.IntAsFloat((uint)floor[order - 1]);
+            q = q * q;
+            p = p * p * (4f - w * w);
+        }
+        else
+        {
+            q = q * q * (2f + w);
+            p = p * p * (2f - w);
+        }
+        float sum = p + q;
+        if (sum < 1e-30f) sum = 1e-30f;
+        float level = Interop.IntAsFloat((uint)floor[order]) * decibels / XMath.Sqrt(sum) - decibels;
+        if (level > 700f) level = 700f; // (louder than any float sample; an infinite floor would make a silent residue NaN)
+        curve[bin] = XMath.Exp(level * 0.11512925f);
     }
 
     /// <summary>Start of the per-floor slice of table <paramref name="table"/> (offsets in <paramref name="offsets"/>).</summary>

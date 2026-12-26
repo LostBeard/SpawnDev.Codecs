@@ -11,7 +11,7 @@
 //      the tokens over the matches: token n is written after the match at position p &gt;= n was read, and later reads
 //      are at positions after p.
 // The walk counts the literal/length and distance frequencies and the extra bits as ParseStep does when asked (the
-// DEFLATE plan reads them; the GDeflate plan counts its merged tokens itself).
+// DEFLATE plan reads them).
 
 using ILGPU;
 
@@ -208,6 +208,30 @@ public static partial class DeflateGpu
             extraBits += LengthExtraBits(length) + DistExtraBits(dist);
         }
     }
+
+    /// <summary>
+    /// Level 4 (Huffman only) without a parse: thread <paramref name="k"/> (0 .. blockSize - 1) stores byte k as its
+    /// literal token; thread 0 marks the block parsed. The tokens are the ones <see cref="ParseStep"/> writes.
+    /// </summary>
+    public static void LiteralTokensThread(ArrayView<byte> data, int start, int len, int k, ArrayView<int> s, int sb, int blockSize)
+    {
+        int tokAt = sb + HashSize + blockSize;
+        int st = tokAt + blockSize + StateOff;
+        if (k < len) s[tokAt + k] = data[start + k];
+        if ((k == 0) & (s[st + StPhase] == PhaseParse))
+        {
+            s[st + StPos] = len;
+            s[st + StTokens] = len;
+            s[st + StPhase] = PhaseParsed;
+        }
+    }
+
+    /// <summary>RFC 1951 fixed literal/length code length.</summary>
+    internal static int FixedLitLength(int sym) => sym < 144 ? 8 : sym < 256 ? 9 : sym < 280 ? 7 : 8;
+
+    /// <summary>RFC 1951 fixed literal/length code (most significant bit first).</summary>
+    internal static int FixedLitCode(int sym) =>
+        sym < 144 ? 0x30 + sym : sym < 256 ? 0x190 + (sym - 144) : sym < 280 ? sym - 256 : 0xC0 + (sym - 280);
 
     /// <summary>Shared ints <see cref="CountBlockLanes"/> needs: literal/length and distance counts, the extra bits.</summary>
     public const int CountSharedInts = 286 + 30 + 1;

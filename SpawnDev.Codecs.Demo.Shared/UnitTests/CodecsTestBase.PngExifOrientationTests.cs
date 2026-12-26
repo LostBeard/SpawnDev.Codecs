@@ -43,6 +43,14 @@ public abstract partial class CodecsTestBase
             await Check("eXIf with a bad magic", WithChunk(plain, "eXIf", BadMagic(Tiff(true, 6, true)), false), 1);
             await Check("eXIf truncated", WithChunk(plain, "eXIf", Tiff(false, 6, true)[..10], false), 1);
             await Check("eXIf orientation 9 (invalid)", WithChunk(plain, "eXIf", Tiff(true, 9, true), false), 1);
+            // an offset to the first IFD that is not in the block: at its end, past an int with what is added to it, negative
+            foreach (int offset in new[] { 9, 41, 1 << 20, 0x7FFFFFF0, 0x7FFFFFFD, 0x7FFFFFFE, int.MaxValue, int.MinValue, -1 })
+                foreach (bool little in new[] { true, false })
+                {
+                    byte[] far = Tiff(little, 6, true);
+                    for (int k = 0; k < 4; k++) far[4 + k] = (byte)(offset >> (little ? 8 * k : 24 - 8 * k));
+                    await Check($"eXIf with its IFD at {offset} {(little ? "II" : "MM")}", WithChunk(plain, "eXIf", far, false), 1);
+                }
             // a writer that kept JPEG's APP1 prefix: tolerated (the shared parser skips "Exif\0\0")
             var prefixed = new byte[] { (byte)'E', (byte)'x', (byte)'i', (byte)'f', 0, 0 }.Concat(Tiff(true, 3, true)).ToArray();
             await Check("eXIf with an Exif\\0\\0 prefix", WithChunk(plain, "eXIf", prefixed, false), 3);

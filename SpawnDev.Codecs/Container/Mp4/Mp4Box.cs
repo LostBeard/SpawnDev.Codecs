@@ -53,8 +53,7 @@ public static class Mp4BoxReader
             result.Add(box);
             if (box.Size <= 0)
                 break; // "rest of file" box - we've consumed everything we can reasonably enumerate.
-            offset = (int)(offset + box.Size);
-            if (offset < 0) break; // overflow guard
+            offset += (int)box.Size;   // (it ends within the data)
         }
         return result;
     }
@@ -65,30 +64,41 @@ public static class Mp4BoxReader
     /// </summary>
     public static Mp4Box ReadBoxAt(ReadOnlySpan<byte> data, int offset)
     {
-        if (offset + 8 > data.Length)
+        return ReadBoxAt(data, offset, data.Length, 0);
+    }
+
+    // Real files have about ten.
+    private const int MostLevels = 64;
+
+    /// <summary>A box that lies before <paramref name="end"/>, where the one around it ends: one that reached further would be read again behind that, and those in it twice as often.</summary>
+    private static Mp4Box ReadBoxAt(ReadOnlySpan<byte> data, int offset, int end, int level)
+    {
+        if (offset > end - 8)
             throw new InvalidDataException($"MP4 box header truncated at offset {offset}.");
+        if (level >= MostLevels)
+            throw new InvalidDataException($"MP4 boxes in boxes, {MostLevels} deep, at offset {offset}.");
         long size = ReadUInt32Be(data.Slice(offset, 4));
         string type = System.Text.Encoding.ASCII.GetString(data.Slice(offset + 4, 4));
         int headerSize = 8;
         if (size == 1)
         {
             // 64-bit extended size follows the 8-byte header.
-            if (offset + 16 > data.Length)
+            if (offset > end - 16)
                 throw new InvalidDataException($"MP4 64-bit size field truncated at offset {offset}.");
             size = ReadInt64Be(data.Slice(offset + 8, 8));
             headerSize = 16;
         }
         else if (size == 0)
         {
-            // Extends to end of file.
-            size = data.Length - offset;
+            // Extends to end of file, or of the box around it.
+            size = end - offset;
         }
         if (size < headerSize)
             throw new InvalidDataException(
                 $"MP4 box size {size} at offset {offset} smaller than header {headerSize}.");
-        if (offset + size > data.Length)
+        if (size > end - offset)   // (not offset + size > end: 64-bit sizes near 2^63 would pass)
             throw new InvalidDataException(
-                $"MP4 box '{type}' at offset {offset} size {size} extends past buffer length {data.Length}.");
+                $"MP4 box '{type}' at offset {offset} size {size} extends past the end at {end}.");
 
         IReadOnlyList<Mp4Box>? children = null;
         if (ContainerBoxes.Contains(type))
@@ -98,7 +108,7 @@ public static class Mp4BoxReader
             var childList = new List<Mp4Box>();
             while (childOffset < childEnd)
             {
-                var child = ReadBoxAt(data, childOffset);
+                var child = ReadBoxAt(data, childOffset, childEnd, level + 1);
                 childList.Add(child);
                 if (child.Size <= 0) break;
                 childOffset += (int)child.Size;

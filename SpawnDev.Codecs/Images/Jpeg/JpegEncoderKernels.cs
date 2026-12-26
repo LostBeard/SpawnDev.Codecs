@@ -16,7 +16,8 @@
 //   5. Assemble     (1 thread / scratch byte)  with restart markers: copies the segments (+ RSTn) into the output.
 //
 // The arithmetic mirrors libjpeg-turbo so the produced file is byte-identical to Pillow's for the same input,
-// quality, subsampling and restart interval.
+// quality, subsampling and restart interval. JpegWideEncoderKernels has the first two stages for all other inputs, colours,
+// precisions and sampling factors.
 
 using ILGPU;
 using ILGPU.Runtime;
@@ -26,7 +27,7 @@ namespace SpawnDev.Codecs.Images.Jpeg;
 /// <summary>Slot indices of the encoder metadata block (host-written, read by the encode kernels).</summary>
 internal static class JpegEncMeta
 {
-    public const int Size = 1024;
+    public const int Size = Scans + MaxScans * ScanStride + 64;
     public const int Width = 0;
     public const int Height = 1;
     public const int NumComps = 2;
@@ -51,13 +52,32 @@ internal static class JpegEncMeta
     public const int OutBound = 17;
     /// <summary>Output offset of the current scan's entropy-coded data.</summary>
     public const int ScanDataStart = 18;
+
+    // ---- JpegWideEncoderKernels ----
+    /// <summary>Bytes of an input channel, 1 or 2.</summary>
+    public const int InputBytes = 19;
+    /// <summary>The input's value for full brightness; the same as <see cref="MaxSample"/> when it holds the file's samples.</summary>
+    public const int InputMax = 20;
+    /// <summary>2^precision - 1 of the file.</summary>
+    public const int MaxSample = 21;
+    /// <summary>Smoothing, 0 to 100.</summary>
+    public const int Smoothing = 22;
+    /// <summary>1 = the input is CMY, to be inverted before the conversion to YCbCr.</summary>
+    public const int InvertRgb = 23;
+    /// <summary>4 slots, for each component: 0 = the input's channel of the same number, 1 = Y, 2 = Cb, 3 = Cr.</summary>
+    public const int Conversion = 24;
+
+    /// <summary>32-bit words of a scan's codes (JpegBitPackerKernels).</summary>
+    public const int ScanWords = 28;
+    /// <summary>1 = the scan has runs of blocks that are too long for the kernels with many threads (JpegParallelEncoderKernels).</summary>
+    public const int LongRuns = 29;
+
     /// <summary>First slot of the scan table (<see cref="ScanStride"/> ints per scan, at most <see cref="MaxScans"/>).</summary>
     public const int Scans = 256;
     public const int ScanStride = 32;
-    public const int MaxScans = 16;
+    public const int MaxScans = 100;
     public const int SKind = 0;          // 0 sequential (optimized baseline), 1 DC first, 2 DC refine, 3 AC first, 4 AC refine
     public const int SNs = 1;
-    public const int SComp = 2;          // 3 slots: frame component indices
     public const int SSs = 5;
     public const int SSe = 6;
     public const int SAh = 7;
@@ -72,6 +92,9 @@ internal static class JpegEncMeta
     public const int SDht = 17;          // 4 slots: Huffman table slot indices (0 DC0, 1 DC1, 2 AC0, 3 AC1) in DHT order
     public const int SBlocksPerMcu = 21;
     public const int SBand = 22;         // Se - Ss + 1
+    public const int SRestart = 23;      // MCUs of a restart segment (0 = no restart markers)
+    public const int SComp = 24;         // 4 slots: frame component indices
+    public const int SBlockBytes = 28;   // the most bytes a block can take in this scan
 
     /// <summary>Ints per Huffman table in the optimized-table buffer.</summary>
     public const int TabStride = 2048;
@@ -95,7 +118,7 @@ internal static class JpegEncMeta
     public const int CPlaneOffset = 5;
     public const int CPlaneStride = 6;
     public const int CBlockPrefix = 7;
-    public const int CQuant = 8;       // 0 or 1: which divisor table
+    public const int CQuant = 8;       // which divisor table (0 or 1; JpegWideEncoderKernels: 0 to 3)
     public const int CDcTbl = 9;       // 0 luminance, 1 chrominance
     public const int CAcTbl = 10;
     public const int CHf = 11;         // horizontal downsample factor
@@ -108,10 +131,13 @@ internal static class JpegEncMeta
     public const int KQuant1 = 64;
     public const int KUnZigzag = 128;
     public const int KHuff = 192;      // 4 tables x 256: DC lum, DC chr, AC lum, AC chr; value = code | size << 16
-    public const int KSize = 192 + 4 * 256;
+    public const int KQuantAll = KHuff + 4 * 256;          // the four divisor tables
+    public const int KArith = KQuantAll + 4 * 64;          // states of the arithmetic coder (JpegMeta.ArithStates), see JpegArithmeticKernels
+    public const int KConditioning = KArith + JpegMeta.ArithStates;   // for tables 0 and 1: L | U << 4 | Kx << 8
+    public const int KSize = KConditioning + 2;
 
     /// <summary>Ints of per-segment encoder state.</summary>
-    public const int StateStride = 16;
+    public const int StateStride = 24;
 }
 
 /// <summary>Bit-writer state of one restart segment.</summary>
@@ -123,6 +149,7 @@ internal struct JpegBitWriter
     public int Pred0;
     public int Pred1;
     public int Pred2;
+    public int Pred3;
     public int Err;
 }
 
@@ -136,8 +163,8 @@ public sealed class JpegEncoderKernels : IDisposable
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>> _assemble = null!;
 
     private readonly Accelerator _accelerator;
-    // The kernels above load lazily (EnsureKernelsAsync, awaited loads): the constructor compiles nothing.
-    private Task? _kernelsLoad;
+    // The kernels above load lazily (awaited loads): the constructor compiles nothing.
+    private Task? _transformLoad, _coderLoad, _assembleLoad;
 
     /// <summary>Bind to <paramref name="accelerator"/>. Compiles nothing: await <see cref="EnsureKernelsAsync"/> before the first launch.</summary>
     public JpegEncoderKernels(Accelerator accelerator)
@@ -147,25 +174,35 @@ public sealed class JpegEncoderKernels : IDisposable
     }
 
     /// <summary>Load the kernels once (awaited loads: each compile yields to the browser's event loop first).</summary>
-    public Task EnsureKernelsAsync()
-    {
-        if (_kernelsLoad == null || _kernelsLoad.IsFaulted || _kernelsLoad.IsCanceled) _kernelsLoad = KernelLoadBatch.RunAsync(_accelerator, LoadKernelsAsync);
-        return _kernelsLoad;
-    }
+    public Task EnsureKernelsAsync() => KernelLoadBatch.TogetherAsync(_accelerator, EnsureTransformAsync, EnsureCoderAsync, EnsureAssembleAsync);
 
-    private async Task LoadKernelsAsync()
+    /// <summary>Load the kernels from pixels to coefficients, once.</summary>
+    internal Task EnsureTransformAsync()
     {
         var a = _accelerator;
-        // started together: the browser builds their pipelines side by side
-        await KernelLoadBatch.TogetherAsync(a,
+        return KernelLoadBatch.Once(ref _transformLoad, a,
             async () => _prep = await a.LoadAutoGroupedStreamKernelAsync<
                 Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>>(PrepKernel),
             async () => _fdct = await a.LoadAutoGroupedStreamKernelAsync<
-                Index1D, ArrayView<byte>, ArrayView<short>, ArrayView<int>, ArrayView<int>>(FdctQuantKernel),
+                Index1D, ArrayView<byte>, ArrayView<short>, ArrayView<int>, ArrayView<int>>(FdctQuantKernel));
+    }
+
+    /// <summary>Load the kernels that code a scan with one thread a restart segment, once.</summary>
+    internal Task EnsureCoderAsync()
+    {
+        var a = _accelerator;
+        return KernelLoadBatch.Once(ref _coderLoad, a,
             async () => _entropy = await a.LoadAutoGroupedStreamKernelAsync<
                 Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(EntropyKernel),
             async () => _prefix = await a.LoadAutoGroupedStreamKernelAsync<
-                Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(PrefixKernel),
+                Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(PrefixKernel));
+    }
+
+    /// <summary>Load the kernel that puts such segments together, once.</summary>
+    internal Task EnsureAssembleAsync()
+    {
+        var a = _accelerator;
+        return KernelLoadBatch.Once(ref _assembleLoad, a,
             async () => _assemble = await a.LoadAutoGroupedStreamKernelAsync<
                 Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(AssembleKernel));
     }
@@ -268,7 +305,7 @@ public sealed class JpegEncoderKernels : IDisposable
     // 2. Forward DCT (jfdctint.c, CONST_BITS = 13, PASS1_BITS = 2) + quantization (jcdctmgr.c)
     // =================================================================================================================
 
-    private struct Fdct8
+    internal struct Fdct8
     {
         public int V0, V1, V2, V3, V4, V5, V6, V7;
     }
@@ -330,7 +367,7 @@ public sealed class JpegEncoderKernels : IDisposable
         return o;
     }
 
-    private static int Pick(Fdct8 s, int c)
+    internal static int Pick(Fdct8 s, int c)
     {
         int v = s.V0;
         if (c == 1) v = s.V1;
@@ -344,7 +381,7 @@ public sealed class JpegEncoderKernels : IDisposable
     }
 
     /// <summary>jcdctmgr.c quantization: round half away from zero of value / divisor.</summary>
-    private static int Quantize(int value, int divisor)
+    internal static int Quantize(int value, int divisor)
     {
         int t = value;
         if (t < 0)
@@ -442,6 +479,7 @@ public sealed class JpegEncoderKernels : IDisposable
         int p = st.Pred0;
         if (k == 1) p = st.Pred1;
         if (k == 2) p = st.Pred2;
+        if (k == 3) p = st.Pred3;
         return p;
     }
 
@@ -450,6 +488,7 @@ public sealed class JpegEncoderKernels : IDisposable
         if (k == 0) st.Pred0 = v;
         if (k == 1) st.Pred1 = v;
         if (k == 2) st.Pred2 = v;
+        if (k == 3) st.Pred3 = v;
     }
 
     private static int BitLength(int v)
@@ -556,6 +595,7 @@ public sealed class JpegEncoderKernels : IDisposable
             st.Pred2 = state[sbase + 5];
             st.Err = state[sbase + 6];
             mcu = state[sbase + 7];
+            st.Pred3 = state[sbase + 8];
         }
 
         int stop = mcu + budget;
@@ -627,6 +667,7 @@ public sealed class JpegEncoderKernels : IDisposable
         state[sbase + 5] = st.Pred2;
         state[sbase + 6] = st.Err;
         state[sbase + 7] = mcu;
+        state[sbase + 8] = st.Pred3;
         state[sbase + 9] = st.Pos;       // length of the segment's bytes once complete
     }
 

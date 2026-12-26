@@ -130,17 +130,7 @@ public sealed class Vp9TileParserGpu : IDisposable
         a[Vp9PArg.AllowHp] = h.AllowHighPrecisionMv ? 1 : 0;
         a[Vp9PArg.UsePrevMvs] = h.UsePrevFrameMvs && prevBuffer >= 0 ? 1 : 0;
         a[Vp9PArg.Lossless] = h.Lossless ? 1 : 0;
-        var seg = h.Segmentation;
-        a[Vp9PArg.SegEnabled] = seg.Enabled ? 1 : 0;
-        a[Vp9PArg.SegUpdateMap] = seg.UpdateMap ? 1 : 0;
-        a[Vp9PArg.SegTemporal] = seg.TemporalUpdate ? 1 : 0;
-        for (int i = 0; i < 7; i++) a[Vp9PArg.SegTree + i] = seg.TreeProbs[i];
-        for (int i = 0; i < 3; i++) a[Vp9PArg.SegPred + i] = seg.PredProbs[i];
-        for (int s = 0; s < 8; s++)
-        {
-            a[Vp9PArg.SegMask + s] = seg.FeatureMask[s];
-            for (int f = 0; f < 4; f++) a[Vp9PArg.SegData + s * 4 + f] = seg.FeatureData[s, f];
-        }
+        Vp9PArg.SetSegments(a, h.Segmentation);
         for (int i = 0; i < 4; i++) a[Vp9PArg.SignBias + i] = h.SignBias[i];
         for (int s = 0; s < 8; s++)
             for (int k = 0; k < 4; k++) a[Vp9PArg.Dequant + s * 4 + k] = h.Dequant[Math.Min(s, h.Dequant.GetLength(0) - 1), k];

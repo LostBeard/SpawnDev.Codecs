@@ -14,6 +14,7 @@
 		<Description>CPU reference implementations of the codecs that ship in SpawnDev.Codecs. Used for bit-exact verification of the GPU pairs and for development reference. Pulls in external pure-managed codec libraries (e.g. Concentus for Opus) which is why this project exists separately - SpawnDev.Codecs itself ships with ZERO external dependencies (only SpawnDev.* + Microsoft framework packages). Consumers who need only the GPU pairs reference SpawnDev.Codecs alone; consumers who want CPU references too reference both.</Description>
 		<PackageProjectUrl>https://github.com/LostBeard/SpawnDev.Codecs</PackageProjectUrl>
 		<PackageReadmeFile>README.md</PackageReadmeFile>
+		<PackageIcon>icon-128.png</PackageIcon>
 		<PackageLicenseFile>LICENSE.txt</PackageLicenseFile>
 		<RepositoryUrl>https://github.com/LostBeard/SpawnDev.Codecs.git</RepositoryUrl>
 		<RepositoryType>git</RepositoryType>
@@ -27,6 +28,7 @@
 
 	<ItemGroup>
 		<None Include="..\LICENSE.txt" Pack="true" PackagePath="\" />
+		<None Include="..\SpawnDev.Codecs\Assets\icon-128.png" Pack="true" PackagePath="\" />
 		<None Include="..\README.md" Pack="true" PackagePath="\" />
 	</ItemGroup>
 

@@ -9,10 +9,12 @@
 //   - TypedArray  : browser. JS bytes in via CopyFromJS, JS Uint8Array pixels out; nothing enters the .NET heap.
 //   - ReadOnlyMemory<byte> : managed. Desktop and small inputs; pixels come back as byte[].
 //
-// Supported: BITMAPCOREHEADER (OS/2 1.x), BITMAPINFOHEADER and the V2 / V3 / V4 / V5 headers; 1, 4, 8 bit palette
-// images (palettes shorter than 2^bpp allowed: out-of-range indices are opaque black); 16 bit (RGB555, RGB565,
-// any BI_BITFIELDS layout); 24 bit; 32 bit (BI_RGB and BI_BITFIELDS / BI_ALPHABITFIELDS, any contiguous masks);
-// RLE4 and RLE8; bottom-up and top-down (negative height) files; rows padded to 4 bytes.
+// Supported: BITMAPCOREHEADER (OS/2 1.x), OS/2 2.x headers of 16 to 64 bytes, BITMAPINFOHEADER and the V2 / V3 / V4 / V5
+// headers; 1, 2, 4, 8 bit palette images (palettes shorter than 2^bpp allowed: out-of-range indices are opaque black);
+// 16 bit (RGB555, RGB565, any BI_BITFIELDS layout); 24 bit; 32 bit (BI_RGB and BI_BITFIELDS / BI_ALPHABITFIELDS, any
+// contiguous masks); 64 bit (fixed-point linear light, as GDI+ writes it); RLE4, RLE8 and OS/2's RLE24 and Huffman coding;
+// JPEG and PNG files inside a BMP (BI_JPEG, BI_PNG); bottom-up and top-down (negative height) files; rows padded to 4 bytes.
+// Of an array of bitmaps ("BA", OS/2) the first is decoded.
 //
 // Conventions (documented choices):
 //   * Channels narrower than 8 bits expand by bit replication ((v << 3) | (v >> 2) for 5 bits); 16 bit data
@@ -20,9 +22,11 @@
 //   * Alpha: a 32-bit BI_RGB image carries alpha in its 4th byte, and so does any image whose BITFIELDS masks
 //     include an alpha mask. If every alpha value of such an image is 0 the image is treated as opaque (the file
 //     comes from a writer that stores padding there; browsers do the same). Images with no alpha channel are opaque.
-//   * RLE pixels not covered by the stream (skipped by delta / end-of-line codes) are transparent black.
-//   * Not supported (specific ImageDecodeException): BI_JPEG, BI_PNG, OS/2 2.x headers and Huffman / RLE24
-//     compression, bit depths other than 1/4/8/16/24/32.
+//   * RLE and Huffman pixels not covered by the stream (skipped by delta / end-of-line codes) are transparent black.
+//   * A palette that would reach into the pixel data ends there.
+//   * An embedded JPEG or PNG is the picture as that file has it: its size and its first row at the top, whatever the BMP's
+//     header says of them (writers do not agree on the sign of the height).
+//   * Colour profiles are not applied: ReadMetadataAsync returns them.
 
 using System.Runtime.Versioning;
 using ILGPU;
@@ -31,6 +35,13 @@ using SpawnDev.ILGPU;
 using SpawnDev.SpawnJS.JSObjects;
 
 namespace SpawnDev.Codecs.Images.Bmp;
+
+/// <summary>What a BMP file says beside its pixels.</summary>
+/// <param name="IccProfile">The colour profile in a V5 header's file; null: none.</param>
+/// <param name="LinkedProfile">The name of a profile's file, for a V5 header that only points to one; null: none. (Take care: the name is the writer's, not yours.)</param>
+/// <param name="DotsPerInchX">Horizontal resolution; 0: not said.</param>
+/// <param name="DotsPerInchY">Vertical resolution; 0: not said.</param>
+public sealed record BmpMetadata(byte[]? IccProfile, string? LinkedProfile, double DotsPerInchX, double DotsPerInchY);
 
 /// <summary>BMP decoder running on an ILGPU accelerator.</summary>
 /// <remarks>Not thread-safe: one in-flight call per instance (the metadata block and staging buffers are shared).</remarks>
@@ -44,6 +55,9 @@ public sealed class BmpDecoderGpu : IDisposable
     private readonly StageBuffer<byte> _stageOut;
     private readonly StageBuffer<byte> _canvas;
     private readonly StageBuffer<int> _alphaA, _alphaB;
+    private readonly StageBuffer<byte> _inner;      // the JPEG or PNG file of a BI_JPEG / BI_PNG image
+    private Jpeg.JpegDecoderGpu? _jpeg;
+    private Png.PngDecoderGpu? _png;
     private readonly bool _canRle;
 
     /// <summary>A decoder bound to <paramref name="accelerator"/>. Compiles no kernels (see <see cref="WarmUpAsync"/>).</summary>
@@ -59,7 +73,8 @@ public sealed class BmpDecoderGpu : IDisposable
         _canvas = new StageBuffer<byte>(accelerator);
         _alphaA = new StageBuffer<int>(accelerator);
         _alphaB = new StageBuffer<int>(accelerator);
-        // RLE4 / RLE8 is a sequential run stream decoded by one thread that writes every pixel it draws: scatter stores,
+        _inner = new StageBuffer<byte>(accelerator);
+        // RLE and Huffman are sequential streams decoded by one thread that writes every pixel it draws: scatter stores,
         // which WebGL (Transform Feedback: a thread stores only its own slot) does not have.
         _canRle = accelerator.Device.Satisfies(new AcceleratorRequirements { RequiresScatterStores = true });
     }
@@ -71,12 +86,18 @@ public sealed class BmpDecoderGpu : IDisposable
     private sealed class Layout
     {
         public int Width, Height, Bpp, Compression, HeaderSize;
-        public bool TopDown, IsRle, HasAlphaChannel;
-        public int StreamBytes;   // RLE: from the pixel data's offset to the end of the file
+        public bool TopDown, HasAlphaChannel;
+        public int RleBits;       // RLE: bits of a pixel in the stream (4, 8, 24); 0: not RLE
+        public bool IsHuffman;
+        public bool IsStream => RleBits > 0 || IsHuffman;
+        public int Offset;        // of the pixel data
+        public int StreamBytes;   // a stream or an embedded file: from the pixel data's offset to its end
+        public ImageFormat Embedded = ImageFormat.Unknown;   // Jpeg or Png: the pixel data is such a file
+        public int ChannelBits = 8;   // of the widest channel
         public readonly int[] HostSlots = new int[BmpMeta.Size - BmpMeta.HostWrittenStart];
 
         public ImageInfo ToInfo() => new(
-            ImageFormat.Bmp, Width, Height, HasAlphaChannel || IsRle, Bpp <= 8 ? Bpp : 8);
+            ImageFormat.Bmp, Width, Height, HasAlphaChannel || IsStream, Bpp <= 8 ? Bpp : Math.Clamp(ChannelBits, 8, 16));
     }
 
     private static string DescribeScanError(int[] m) => (BmpError)m[BmpMeta.Error] switch
@@ -117,6 +138,7 @@ public sealed class BmpDecoderGpu : IDisposable
         long absHeight = Math.Abs((long)rawHeight);
         l.Bpp = m[BmpMeta.Bpp];
         l.Compression = m[BmpMeta.Compression];
+        l.Offset = (int)Math.Min(offBits, int.MaxValue);
 
         if (l.Width <= 0 || absHeight <= 0 || absHeight > int.MaxValue)
             throw new ImageDecodeException(ImageFormat.Bmp, $"invalid image size {l.Width}x{rawHeight}");
@@ -128,51 +150,73 @@ public sealed class BmpDecoderGpu : IDisposable
 
         int bpp = l.Bpp;
         int comp = l.Compression;
+        // Sizes that only OS/2 2.x has (its 40 bytes are the same as Windows', but for what 3 and 4 mean).
+        bool os2 = l.HeaderSize is >= 16 and < 40 or > 40 and <= 64 and not (52 or 56);
+        int head = m[BmpMeta.DataHead];
+        bool jpeg = (head & 0xFFFFFF) == 0xFFD8FF, png = head == 0x474E5089;
         switch (comp)
         {
             case 0:
-                if (bpp is not (1 or 4 or 8 or 16 or 24 or 32))
+                if (bpp is not (1 or 2 or 4 or 8 or 16 or 24 or 32 or 64))
                     throw new ImageDecodeException(ImageFormat.Bmp, $"unsupported bit depth {bpp}");
                 break;
             case 1:
                 if (bpp != 8) throw new ImageDecodeException(ImageFormat.Bmp, $"RLE8 compression with {bpp} bits per pixel");
-                l.IsRle = true;
+                l.RleBits = 8;
                 break;
             case 2:
                 if (bpp != 4) throw new ImageDecodeException(ImageFormat.Bmp, $"RLE4 compression with {bpp} bits per pixel");
-                l.IsRle = true;
+                l.RleBits = 4;
+                break;
+            case 3 when bpp == 1 || os2:
+                if (bpp != 1) throw new ImageDecodeException(ImageFormat.Bmp, $"Huffman compression with {bpp} bits per pixel");
+                l.IsHuffman = true;
                 break;
             case 3:
             case 6:
                 if (bpp is not (16 or 32))
                     throw new ImageDecodeException(ImageFormat.Bmp, $"BITFIELDS compression with {bpp} bits per pixel (only 16 and 32 are valid)");
                 break;
+            case 4 when os2 || (l.HeaderSize == 40 && bpp == 24 && !jpeg):
+                if (bpp != 24) throw new ImageDecodeException(ImageFormat.Bmp, $"RLE24 compression with {bpp} bits per pixel");
+                l.RleBits = 24;
+                break;
             case 4:
-                throw new ImageDecodeException(ImageFormat.Bmp, "unsupported compression BI_JPEG");
+                if (!jpeg) throw new ImageDecodeException(ImageFormat.Bmp, "BI_JPEG compression without a JPEG file");
+                l.Embedded = ImageFormat.Jpeg;
+                break;
             case 5:
-                throw new ImageDecodeException(ImageFormat.Bmp, "unsupported compression BI_PNG");
+                if (!png) throw new ImageDecodeException(ImageFormat.Bmp, "BI_PNG compression without a PNG file");
+                l.Embedded = ImageFormat.Png;
+                break;
             default:
                 throw new ImageDecodeException(ImageFormat.Bmp, $"unsupported compression {comp}");
         }
-        if (l.IsRle && l.TopDown)
-            throw new ImageDecodeException(ImageFormat.Bmp, "RLE bitmaps cannot be top-down");
+        if (l.IsStream && l.TopDown)
+            throw new ImageDecodeException(ImageFormat.Bmp, $"{(l.IsHuffman ? "Huffman" : "RLE")} bitmaps cannot be top-down");
 
-        if (offBits < 14 + (long)l.HeaderSize)
+        if (offBits < m[BmpMeta.PaletteOffset])
             throw new ImageDecodeException(ImageFormat.Bmp, $"pixel data offset {offBits} lies inside the headers");
 
         // Palette.
         int entrySize = l.HeaderSize == 12 ? 3 : 4;
         int palCount = 0;
+        if (l.Embedded != ImageFormat.Unknown)
+        {
+            if (offBits >= fileLength) throw new ImageDecodeException(ImageFormat.Bmp, $"file is truncated (pixel data offset {offBits}, file is {fileLength} bytes)");
+            long size = (uint)m[BmpMeta.ImageSize], left = fileLength - offBits;
+            l.StreamBytes = (int)(size == 0 || size > left ? left : size);
+            return l;
+        }
         if (bpp <= 8)
         {
             long max = 1L << bpp;
             long clr = (uint)m[BmpMeta.ClrUsed];
             palCount = (int)(clr == 0 || clr > max ? max : clr);
-            long palEnd = (long)m[BmpMeta.PaletteOffset] + (long)palCount * entrySize;
-            if (palEnd > fileLength)
+            // It ends where the pixels begin: some writers leave the full number in a file with fewer colours, or a senseless one.
+            palCount = (int)Math.Clamp((offBits - m[BmpMeta.PaletteOffset]) / entrySize, 0, palCount);
+            if ((long)m[BmpMeta.PaletteOffset] + (long)palCount * entrySize > fileLength)
                 throw new ImageDecodeException(ImageFormat.Bmp, "file is truncated (ends inside the palette)");
-            if (palEnd > offBits)
-                throw new ImageDecodeException(ImageFormat.Bmp, "palette overlaps the pixel data");
         }
         if (offBits >= fileLength)
             throw new ImageDecodeException(ImageFormat.Bmp, $"file is truncated (pixel data offset {offBits}, file is {fileLength} bytes)");
@@ -187,21 +231,22 @@ public sealed class BmpDecoderGpu : IDisposable
         {
             maskR = 0x00FF0000; maskG = 0x0000FF00; maskB = 0x000000FF; maskA = 0xFF000000;
         }
-        else if (bpp >= 16 && comp != 0)
+        else if (bpp is 16 or 32 && comp != 0)
         {
             maskR = (uint)m[BmpMeta.MaskR]; maskG = (uint)m[BmpMeta.MaskG];
             maskB = (uint)m[BmpMeta.MaskB]; maskA = (uint)m[BmpMeta.MaskA];
-            if (maskR == 0 || maskG == 0 || maskB == 0)
-                throw new ImageDecodeException(ImageFormat.Bmp, "BITFIELDS image with a zero red, green or blue mask");
+            if ((maskR | maskG | maskB) == 0)
+                throw new ImageDecodeException(ImageFormat.Bmp, "BITFIELDS image without a red, green or blue mask");
         }
         var (shR, bitsR) = ParseMask(maskR, "red", bpp);
         var (shG, bitsG) = ParseMask(maskG, "green", bpp);
         var (shB, bitsB) = ParseMask(maskB, "blue", bpp);
         var (shA, bitsA) = ParseMask(maskA, "alpha", bpp);
-        l.HasAlphaChannel = bitsA > 0;
+        l.HasAlphaChannel = bitsA > 0 || bpp == 64;
+        l.ChannelBits = bpp == 64 ? 16 : Math.Max(Math.Max(bitsR, bitsG), Math.Max(bitsB, bitsA));
 
         // Pixel data must lie inside the file.
-        if (!l.IsRle)
+        if (!l.IsStream)
         {
             long stride = (((long)l.Width * bpp + 31) / 32) * 4;
             long needed = stride * l.Height;
@@ -213,7 +258,9 @@ public sealed class BmpDecoderGpu : IDisposable
         else
         {
             l.StreamBytes = (int)(fileLength - offBits);
-            SetSlot(l, BmpMeta.RlePos, (int)offBits);   // the RLE kernel's state: its first instruction, column 0 of the bottom row
+            SetSlot(l, BmpMeta.RlePos, (int)offBits);   // the kernels' state: the stream's first byte, column 0 of the bottom row
+            SetSlot(l, BmpMeta.RleBits, l.RleBits);
+            SetSlot(l, BmpMeta.RleWraps, os2 ? 1 : 0);
         }
         SetSlot(l, BmpMeta.TopDown, l.TopDown ? 1 : 0);
         SetSlot(l, BmpMeta.PaletteCount, palCount);
@@ -273,10 +320,42 @@ public sealed class BmpDecoderGpu : IDisposable
     /// pixels are decoded). Use the result to size the output buffer for
     /// <see cref="DecodeAsync(ArrayView1D{byte, Stride1D.Dense}, int, ArrayView1D{byte, Stride1D.Dense}, PixelFormat)"/>.
     /// </summary>
-    public async Task<ImageInfo> ReadInfoAsync(ArrayView1D<byte, Stride1D.Dense> file, int fileLength)
+    public async Task<ImageInfo> ReadInfoAsync(ArrayView1D<byte, Stride1D.Dense> file, int fileLength) =>
+        (await OpenAsync(file, fileLength)).Info;
+
+    /// <summary>The layout and the facts of a file; an embedded JPEG or PNG file is in <see cref="_inner"/> then, and the facts are those of that picture.</summary>
+    private async Task<(Layout Layout, ImageInfo Info)> OpenAsync(ArrayView1D<byte, Stride1D.Dense> file, int fileLength)
     {
-        var meta = await ScanAsync(file, fileLength);
-        return ComputeLayout(meta).ToInfo();
+        var layout = ComputeLayout(await ScanAsync(file, fileLength));
+        if (layout.Embedded == ImageFormat.Unknown) return (layout, layout.ToInfo());
+        var inner = _inner.Ensure((layout.StreamBytes + 3) & ~3);
+        await _kernels.ExtractAsync(file, inner, layout.Offset, layout.StreamBytes);
+        var info = layout.Embedded == ImageFormat.Jpeg
+            ? await (_jpeg ??= new Jpeg.JpegDecoderGpu(_accelerator)).ReadInfoAsync(inner, layout.StreamBytes)
+            : await (_png ??= new Png.PngDecoderGpu(_accelerator)).ReadInfoAsync(inner, layout.StreamBytes);
+        return (layout, info with { Format = ImageFormat.Bmp, FrameCount = 1 });
+    }
+
+    /// <summary>
+    /// The colour profile and the resolution of a BMP on the accelerator. (Those of an embedded JPEG or PNG file are its own: this is what the BMP's header says.)
+    /// </summary>
+    public async Task<BmpMetadata> ReadMetadataAsync(ArrayView1D<byte, Stride1D.Dense> file, int fileLength)
+    {
+        var m = await ScanAsync(file, fileLength);
+        if ((BmpError)m[BmpMeta.Error] != BmpError.None) throw new ImageDecodeException(ImageFormat.Bmp, DescribeScanError(m));
+        const int embedded = 0x4D424544, linked = 0x4C494E4B;   // 'MBED', 'LINK'
+        byte[]? icc = null;
+        string? name = null;
+        int kind = m[BmpMeta.ColorSpaceType], offset = m[BmpMeta.ProfileOffset], size = m[BmpMeta.ProfileSize];
+        if (kind is embedded or linked && offset > 0 && size > 0 && size <= fileLength - offset)
+        {
+            var copy = _inner.Ensure((size + 3) & ~3);
+            await _kernels.ExtractAsync(file, copy, offset, size);
+            byte[] data = await DeviceTransfer.DownloadAsync(copy, size);   // a small blob: metadata
+            if (kind == embedded) icc = data;
+            else name = System.Text.Encoding.Latin1.GetString(data).TrimEnd('\0');
+        }
+        return new BmpMetadata(icc, name, Math.Max(0, m[BmpMeta.PixelsPerMetreX]) * 0.0254, Math.Max(0, m[BmpMeta.PixelsPerMetreY]) * 0.0254);
     }
 
     /// <summary>
@@ -286,16 +365,14 @@ public sealed class BmpDecoderGpu : IDisposable
     /// <param name="file">The BMP file bytes (may be longer than <paramref name="fileLength"/>).</param>
     /// <param name="fileLength">Number of valid bytes in <paramref name="file"/>.</param>
     /// <param name="output">Receives the tightly packed pixels; at least <see cref="ImageInfo.GetPixelBufferSize"/> bytes.</param>
-    /// <param name="format">Pixel layout to produce (Rgba16 widens each 8-bit sample v to v * 257).</param>
+    /// <param name="format">Pixel layout to produce (Rgba16 widens each 8-bit sample v to v * 257; channels of more than 8 bits keep up to 16).</param>
     /// <returns>The facts about the image.</returns>
     /// <exception cref="ImageDecodeException">The file is corrupt, truncated or uses an unsupported feature.</exception>
     public async Task<ImageInfo> DecodeAsync(
         ArrayView1D<byte, Stride1D.Dense> file, int fileLength,
         ArrayView1D<byte, Stride1D.Dense> output, PixelFormat format = PixelFormat.Rgba8)
     {
-        var meta = await ScanAsync(file, fileLength);
-        var layout = ComputeLayout(meta);
-        var info = layout.ToInfo();
+        var (layout, info) = await OpenAsync(file, fileLength);
         long outBytes = info.GetPixelBufferSize(format);
         if (output.Length < outBytes)
             throw new ArgumentException($"output must hold {outBytes} bytes for {info.Width}x{info.Height} {format}.", nameof(output));
@@ -305,9 +382,7 @@ public sealed class BmpDecoderGpu : IDisposable
 
     private async Task<ImageInfo> DecodeToStageAsync(int fileLength, PixelFormat format)
     {
-        var meta = await ScanAsync(_stageIn.View, fileLength);
-        var layout = ComputeLayout(meta);
-        var info = layout.ToInfo();
+        var (layout, info) = await OpenAsync(_stageIn.View, fileLength);
         _stageOut.Ensure(info.GetPixelBufferSize(format));
         await RunPipelineAsync(_stageIn.View, layout, info, _stageOut.View, format);
         return info;
@@ -317,20 +392,32 @@ public sealed class BmpDecoderGpu : IDisposable
         ArrayView1D<byte, Stride1D.Dense> file, Layout layout, ImageInfo info,
         ArrayView1D<byte, Stride1D.Dense> output, PixelFormat format)
     {
+        if (layout.Embedded == ImageFormat.Jpeg)
+        {
+            await _jpeg!.DecodeAsync(_inner.View, layout.StreamBytes, output, format);
+            return;
+        }
+        if (layout.Embedded == ImageFormat.Png)
+        {
+            await _png!.DecodeAsync(_inner.View, layout.StreamBytes, output, format);
+            return;
+        }
         int pixels = info.Width * info.Height;
-        var canvas = format == PixelFormat.Rgba8 ? output : _canvas.Ensure((long)pixels * 4);
+        bool deep = layout.Bpp == 64 || (format == PixelFormat.Rgba16 && layout.ChannelBits > 8);
+        var canvas = format == PixelFormat.Rgba8 || deep ? output : _canvas.Ensure((long)pixels * 4);
 
         _meta.View.SubView(BmpMeta.HostWrittenStart, layout.HostSlots.Length)
              .CopyFromCPU(ref layout.HostSlots[0], layout.HostSlots.Length);
 
-        if (layout.IsRle)
+        if (layout.IsStream)
         {
             if (!_canRle)
                 throw new NotSupportedException(
-                    $"RLE-compressed BMP decoding needs scatter stores, which the {_accelerator.AcceleratorType} accelerator does not have.");
+                    $"{(layout.IsHuffman ? "Huffman" : "RLE")}-compressed BMP decoding needs scatter stores, which the {_accelerator.AcceleratorType} accelerator does not have.");
             // Pixels the stream never covers stay transparent black.
             canvas.SubView(0, (long)pixels * 4).MemSetToZero();
-            await _kernels.RleAsync(file, canvas, _meta.View, layout.StreamBytes, pixels);
+            if (layout.IsHuffman) await _kernels.HuffmanAsync(file, canvas, _meta.View, layout.StreamBytes, pixels);
+            else await _kernels.RleAsync(file, canvas, _meta.View, layout.StreamBytes, pixels);
         }
         else
         {
@@ -339,9 +426,10 @@ public sealed class BmpDecoderGpu : IDisposable
             var alphaB = _alphaB.Ensure(alphaInts);
             ArrayView<int> alphaSeen = alphaA.SubView(0, 1);
             if (layout.HasAlphaChannel) alphaSeen = _kernels.AlphaScan(file, _meta.View, alphaA, alphaB, pixels);
-            _kernels.Convert(file, canvas, _meta.View, alphaSeen, pixels);
+            if (deep) await _kernels.DeepAsync(file, output, _meta.View, alphaSeen, pixels, format == PixelFormat.Rgba16);
+            else _kernels.Convert(file, canvas, _meta.View, alphaSeen, pixels);
         }
-        if (format == PixelFormat.Rgba16) _pixel.Widen(canvas, output, pixels * 4);
+        if (format == PixelFormat.Rgba16 && !deep) _pixel.Widen(canvas, output, pixels * 4);
         await _accelerator.SynchronizeAsync();
 
         int status = (await _meta.View.SubView(BmpMeta.Error, 1).CopyToHostAsync())[0];
@@ -349,6 +437,10 @@ public sealed class BmpDecoderGpu : IDisposable
             throw new ImageDecodeException(ImageFormat.Bmp, "RLE data is truncated (ends inside an instruction)");
         if (status == (int)BmpError.RleOutOfBounds)
             throw new ImageDecodeException(ImageFormat.Bmp, "RLE data draws outside the image");
+        if (status == (int)BmpError.HuffmanTruncated)
+            throw new ImageDecodeException(ImageFormat.Bmp, "Huffman data is truncated (ends inside the image)");
+        if (status == (int)BmpError.HuffmanDamaged)
+            throw new ImageDecodeException(ImageFormat.Bmp, "Huffman data is damaged (a code that does not exist, or a row that is too long)");
     }
 
     // ------------------------------------------------------------------
@@ -360,6 +452,13 @@ public sealed class BmpDecoderGpu : IDisposable
     {
         StageManaged(file);
         return await ReadInfoAsync(_stageIn.View, file.Length);
+    }
+
+    /// <summary>The colour profile and the resolution of a managed BMP file.</summary>
+    public async Task<BmpMetadata> ReadMetadataAsync(ReadOnlyMemory<byte> file)
+    {
+        StageManaged(file);
+        return await ReadMetadataAsync(_stageIn.View, file.Length);
     }
 
     /// <summary>
@@ -397,6 +496,17 @@ public sealed class BmpDecoderGpu : IDisposable
         return await ReadInfoAsync(_stageIn.View, checked((int)length));
     }
 
+    /// <summary>The colour profile and the resolution of a BMP held in a JS typed array (browser accelerators only).</summary>
+    [SupportedOSPlatform("browser")]
+    public async Task<BmpMetadata> ReadMetadataAsync(TypedArray file)
+    {
+        ArgumentNullException.ThrowIfNull(file);
+        long length = file.ByteLength;
+        _stageIn.Ensure(length);
+        DeviceTransfer.Upload(_stageIn.View, file);
+        return await ReadMetadataAsync(_stageIn.View, checked((int)length));
+    }
+
     /// <summary>
     /// Decode a BMP held in a JS typed array (browser accelerators only). The bytes go to the GPU with
     /// <c>CopyFromJS</c> and the pixels come back as a JS <see cref="Uint8Array"/>; none of it enters the
@@ -426,5 +536,8 @@ public sealed class BmpDecoderGpu : IDisposable
         _canvas.Dispose();
         _alphaA.Dispose();
         _alphaB.Dispose();
+        _inner.Dispose();
+        _jpeg?.Dispose();
+        _png?.Dispose();
     }
 }

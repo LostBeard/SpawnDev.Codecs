@@ -21,7 +21,7 @@ public static class CeltMdctGpu
     private static int S_MUL(int a, int b) => MULT16_32_Q15(b, a);
 
     /// <summary>The output order of the FFT at MDCT <paramref name="shift"/> (libopus fft_state.bitrev).</summary>
-    private static int Bitrev(CeltModeGpu m, int shift, int i)
+    internal static int Bitrev(CeltModeGpu m, int shift, int i)
     {
         if (shift == 0) return m.FftBitrev480Of(i);
         if (shift == 1) return m.FftBitrev240Of(i);

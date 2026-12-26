@@ -134,7 +134,7 @@ public static partial class DeflateGpu
     }
 
     /// <summary>ORs the <paramref name="n"/> (at most 31) low bits of <paramref name="v"/> in at <paramref name="bit"/>, LSB first.</summary>
-    private static void OrWordBits(ArrayView<uint> words, long wordsAt, int bit, uint v, int n)
+    internal static void OrWordBits(ArrayView<uint> words, long wordsAt, int bit, uint v, int n)
     {
         if (n > 0)
         {

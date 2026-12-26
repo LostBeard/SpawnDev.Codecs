@@ -73,7 +73,8 @@ public sealed class VorbisAudioDecoder
         {
             int submap = mapping.Mux[ch];
             int floorIdx = mapping.SubmapFloor[submap];
-            var floorCfg = _setup.Floors[floorIdx];
+            var floorCfg = _setup.Floors[floorIdx] as VorbisFloor1Config
+                ?? throw new NotSupportedException("This reference decoder reads floors of type 1; libvorbis is the reference for type 0.");
             int[]? posterior = VorbisFloor1Decoder.Decode(ref bitReader, floorCfg, _huffmanDecoders);
             floorOk[ch] = posterior is not null;
             if (floorOk[ch])

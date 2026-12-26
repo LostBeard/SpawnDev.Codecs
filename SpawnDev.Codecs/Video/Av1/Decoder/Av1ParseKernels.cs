@@ -35,8 +35,8 @@ internal static class Av1Left
 /// The tools a parse kernel contains, as compile-time constants. A browser's graphics driver needs time that grows faster than
 /// the shader's control flow (Chrome, RTX 4070: basic blocks^1.6; 28 s for a parser with every tool), so common frames get
 /// smaller parsers, built in parallel, and the full one is built only for a stream that needs it. "Rare" = what neither
-/// ComfyUI's nor SVT-AV1's files signal: segmentation, loop filter deltas, screen content (palette, intrabc), filter intra,
-/// masked and distance-weighted compound, dual filters.
+/// ComfyUI's nor SVT-AV1's files signal: segmentation, loop filter deltas, screen content (palette, intrabc), masked and
+/// distance-weighted compound, dual filters. Filter intra is in every parser: two symbols, and this library's encoder codes it.
 /// </summary>
 internal interface IAv1ParseTools
 {
@@ -95,7 +95,7 @@ internal static partial class Av1ParseKernels
     /// <summary>The frame uses a tool only the full parser (<see cref="Av1AllTools"/>) reads.</summary>
     public static bool NeedsAllTools(int[] meta)
         => meta[Av1FrameMeta.SegEnabled] != 0 || meta[Av1FrameMeta.DeltaLfPresent] != 0
-        || meta[Av1FrameMeta.AllowScreenContentTools] != 0 || meta[Av1FrameMeta.AllowIntrabc] != 0 || meta[Av1FrameMeta.EnableFilterIntra] != 0
+        || meta[Av1FrameMeta.AllowScreenContentTools] != 0 || meta[Av1FrameMeta.AllowIntrabc] != 0
         || (meta[Av1FrameMeta.FrameIsIntra] == 0
             && (meta[Av1FrameMeta.EnableMaskedCompound] != 0 || meta[Av1FrameMeta.EnableDistWtd] != 0 || meta[Av1FrameMeta.EnableDualFilter] != 0));
 

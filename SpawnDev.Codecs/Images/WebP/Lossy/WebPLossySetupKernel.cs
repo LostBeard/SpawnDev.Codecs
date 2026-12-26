@@ -1,11 +1,16 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// Lossy WebP encoder, kernel 2 (ONE thread): what libwebp does between the analysis and the first macroblock of the token
-// loop - analysis_enc.c AssignSegments (k-means over the 256-bin susceptibility histogram, SetSegmentAlphas) or
-// ResetAllMBInfo for a single segment, then SetLoopParams: quant_enc.c VP8SetSegmentParams (quantizers from the host's
-// config-only power-law table, SetupFilterStrength with the RESET sharpness 0 as on libwebp's first pass, SimplifySegments,
-// SetupMatrices), frame_enc.c SetSegmentProbas, the default token probabilities (VP8DefaultProbas) and the level cost table
-// (VP8CalculateLevelCosts). Statement-level port of SpawnDev.Codecs.References' Vp8LossyEncoderReference.
+// Lossy WebP encoder, kernel 2 (two kernels, ONE thread each): what libwebp does between the analysis and the first macroblock
+// of a pass.
+//
+//   SetupKernel   once: analysis_enc.c AssignSegments (k-means over the 256-bin susceptibility histogram, SmoothSegmentMap,
+//                 SetSegmentAlphas) or ResetAllMBInfo for a single segment, the default token probabilities (VP8DefaultProbas).
+//   PassKernel    before every pass, SetLoopParams: quant_enc.c VP8SetSegmentParams (quantizers from the host's power-law table
+//                 of this pass's quality, SetupFilterStrength, SimplifySegments, SetupMatrices), frame_enc.c SetSegmentProbas
+//                 and ResetStats (VP8CalculateLevelCosts when the probabilities changed).
+//
+// What a pass leaves behind counts in the next one, as in libwebp: merged segments stay merged, the macroblocks keep their new
+// segment, and SetupFilterStrength works with the sharpness the PREVIOUS pass put in the header (0 in the first).
 
 using ILGPU;
 using ILGPU.Runtime;
@@ -65,8 +70,7 @@ internal static class WebPLossySetupKernel
 
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void SetupKernel(
-        Index1D _, ArrayView<int> mbRecs, ArrayView<int> meta, ArrayView<int> t, ArrayView<int> qTable,
-        ArrayView<int> coeffs, ArrayView<int> stats, ArrayView<int> levelCost)
+        Index1D _, ArrayView<int> mbRecs, ArrayView<int> meta, ArrayView<int> t, ArrayView<int> coeffs)
     {
         var alphas = LocalMemory.Allocate<int>(256);
         var map = LocalMemory.Allocate<int>(256);
@@ -78,7 +82,6 @@ internal static class WebPLossySetupKernel
         int mbW = meta[M.MbW], mbH = meta[M.MbH];
         int totalMb = mbW * mbH;
         int segmentsCfg = meta[M.SegmentsCfg];
-        int sns = meta[M.SnsStrength];
         int method = meta[M.Method];
 
         for (int f = 0; f < 4 * M.SegStride; ++f) meta[M.Seg + f] = 0;
@@ -88,7 +91,7 @@ internal static class WebPLossySetupKernel
 
         // ------------------------------------------------ VP8EncAnalyze tail
         int nb = segmentsCfg < 4 ? segmentsCfg : 4;
-        bool doSegments = (segmentsCfg > 1) | (method <= 1);
+        bool doSegments = (meta[M.EmulateJpegSize] != 0) | (segmentsCfg > 1) | (method <= 1);
         if (doSegments)
         {
             for (int a = 0; a < 256; ++a) { alphas[a] = 0; map[a] = 0; }
@@ -165,7 +168,8 @@ internal static class WebPLossySetupKernel
                 mbRecs[r + M.MbSegment] = map[a];
                 mbRecs[r + M.MbAlpha] = centers[map[a]];
             }
-            // SetSegmentAlphas (preprocessing & 1 smoothing is rejected on the host)
+            if ((nb > 1) & (meta[M.SmoothSegments] != 0)) SmoothSegmentMap(mbRecs, mbW, mbH, cnt);
+            // SetSegmentAlphas
             int mn = centers[0], mxv = centers[0];
             if (nb > 1)
                 for (int n = 0; n < nb; ++n) { if (mn > centers[n]) mn = centers[n]; if (mxv < centers[n]) mxv = centers[n]; }
@@ -194,8 +198,53 @@ internal static class WebPLossySetupKernel
             meta[M.UVAlpha] = 0;
         }
 
+        // ------------------------------------------------ InitVP8Encoder: ResetSegmentHeader, ResetFilterHeader, VP8DefaultProbas
+        meta[M.NumSegments] = segmentsCfg;
+        meta[M.FilterSharpness] = 0;
+        meta[M.UseSkipProba] = 0;
+        for (int i = 0; i < ProbaCount; ++i) coeffs[i] = t[T.CoeffsProba0 + i];
+        meta[M.ProbaDirty] = 1;
+    }
+
+    /// <summary>SmoothSegmentMap: an inner macroblock takes the segment that at least 5 of its 8 neighbours have.</summary>
+    private static void SmoothSegmentMap(ArrayView<int> mbRecs, int mbW, int mbH, ArrayView<int> cnt)
+    {
+        for (int y = 1; y < mbH - 1; ++y)
+            for (int x = 1; x < mbW - 1; ++x)
+            {
+                int r = (y * mbW + x) * M.MbStride;
+                for (int s = 0; s < 4; ++s) cnt[s] = 0;
+                for (int k = 0; k < 9; ++k)
+                    if (k != 4)
+                    {
+                        int s = mbRecs[r + ((k / 3 - 1) * mbW + k % 3 - 1) * M.MbStride + M.MbSegment];
+                        cnt[s] = cnt[s] + 1;
+                    }
+                int segment = mbRecs[r + M.MbSegment];
+                for (int s = 0; s < 4; ++s) if (cnt[s] >= 5) segment = s;   // (two segments cannot both have 5 of 8)
+                mbRecs[r + M.MbSmoothed] = segment;
+            }
+        for (int y = 1; y < mbH - 1; ++y)
+            for (int x = 1; x < mbW - 1; ++x)
+            {
+                int r = (y * mbW + x) * M.MbStride;
+                mbRecs[r + M.MbSegment] = mbRecs[r + M.MbSmoothed];
+            }
+    }
+
+    /// <summary>SetLoopParams for the pass whose settings are in meta[Pass ..] and whose quality <paramref name="qTable"/> was made for.</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    public static void PassKernel(
+        Index1D _, ArrayView<int> mbRecs, ArrayView<int> meta, ArrayView<int> t, ArrayView<int> qTable,
+        ArrayView<int> coeffs, ArrayView<int> stats, ArrayView<int> levelCost)
+    {
+        var cnt = LocalMemory.Allocate<int>(4);
+        int totalMb = meta[M.MbW] * meta[M.MbH];
+        int sns = meta[M.SnsStrength];
+        int method = meta[M.Method];
+
         // ------------------------------------------------ VP8SetSegmentParams
-        int numSegments = segmentsCfg;
+        int numSegments = meta[M.NumSegments];
         for (int i = 0; i < numSegments; ++i)
             meta[SegOff(i, M.SQuant)] = qTable[meta[SegOff(i, M.SAlpha)] + 127];
         int baseQuant = meta[SegOff(0, M.SQuant)];
@@ -209,13 +258,14 @@ internal static class WebPLossySetupKernel
         meta[M.DqY1Dc] = 0; meta[M.DqY2Dc] = 0; meta[M.DqY2Ac] = 0;
         meta[M.DqUVDc] = dqUvDc; meta[M.DqUVAc] = dqUvAc;
 
-        // SetupFilterStrength (first pass: filter_hdr.sharpness is still the reset value 0)
+        // SetupFilterStrength (filter_hdr.sharpness is still the previous pass's, 0 in the first)
         int level0 = 5 * meta[M.FilterStrength];
+        int sharpness = meta[M.FilterSharpness];
         for (int i = 0; i < 4; ++i)
         {
             int qstep = t[T.AcTable + Clip(meta[SegOff(i, M.SQuant)], 0, 127)] >> 2;
             int pos = qstep < 64 ? qstep : 63;
-            int baseStrength = t[T.LevelsFromDelta + 0 * 64 + pos];
+            int baseStrength = t[T.LevelsFromDelta + sharpness * 64 + pos];
             int f = baseStrength * level0 / (256 + meta[SegOff(i, M.SBeta)]);
             meta[SegOff(i, M.SFStrength)] = f < 2 ? 0 : (f > 63 ? 63 : f);
         }
@@ -313,12 +363,23 @@ internal static class WebPLossySetupKernel
             meta[M.SegmentHdrSize] = 0;
         }
 
-        // ------------------------------------------------ VP8DefaultProbas + ResetStats (VP8CalculateLevelCosts)
-        for (int i = 0; i < ProbaCount; ++i) { coeffs[i] = t[T.CoeffsProba0 + i]; stats[i] = 0; }
-        meta[M.UseSkipProba] = 0;
-        meta[M.NbSkip] = 0;
-        CalculateLevelCosts(coeffs, levelCost, t);
+        // ------------------------------------------------ ResetStats (VP8CalculateLevelCosts), ResetTokenStats, the pass's sums
+        if (meta[M.ProbaDirty] != 0) CalculateLevelCosts(coeffs, levelCost, t);
         meta[M.ProbaDirty] = 0;
+        if (meta[M.ResetStatistics] != 0)
+            for (int i = 0; i < ProbaCount; ++i) stats[i] = 0;
+        ClearSums(meta);
+    }
+
+    /// <summary>The sums a pass over the picture starts from: no tokens, no cost, no distortion.</summary>
+    internal static void ClearSums(ArrayView<int> meta)
+    {
+        meta[M.NbSkip] = 0;
+        meta[M.TokenCount] = 0;
+        meta[M.SizeP0Lo] = 0; meta[M.SizeP0Hi] = 0;
+        meta[M.DistoLo] = 0; meta[M.DistoHi] = 0;
+        meta[M.RateLo] = 0; meta[M.RateHi] = 0;
+        meta[M.CostLo] = 0; meta[M.CostHi] = 0;
     }
 
     /// <summary>libwebp's `n <= MAX_ALPHA && alphas[n] == 0` without reading past the histogram.</summary>

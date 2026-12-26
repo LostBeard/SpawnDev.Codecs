@@ -161,7 +161,8 @@ public static class CeltPrefilterGpu
     /// </summary>
     public static int RunPrefilter(CeltModeGpu m, ArrayView<int> v, int inAt, ArrayView<int> st, int prefilterMemAt, int inMemAt,
         int CC, int N, int prefilter_tapset, ref int pitch, ref int gain, ref int qgain, int enabled, int nbAvailableBytes,
-        ref int prefilterPeriod, int prefilterGain, int prefilterTapsetOld, int lossRate, ArrayView<int> w, int scratchAt)
+        ref int prefilterPeriod, int prefilterGain, int prefilterTapsetOld, int lossRate, ArrayView<int> w, int scratchAt,
+        int analysis, int pitchRatio)
     {
         int P = N + MaxPeriod;
         int pre = scratchAt;
@@ -195,6 +196,7 @@ public static class CeltPrefilterGpu
             gain1 = 0;
             pitch_index = MinPeriod;
         }
+        if (analysis != 0) gain1 = (SoftFloat.From(gain1) * new SoftFloat(pitchRatio)).Truncated();
         // Gain threshold for enabling the prefilter / postfilter
         int pf_threshold = 6554;   // QCONST16(.2f, 15)
         // Adjusting the threshold based on rate and continuity

@@ -279,7 +279,7 @@ internal static class Vp9ReconKernels
     }
 
     /// <summary>The first mi column of the tile column holding <paramref name="miCol"/> (libvpx tile->mi_col_start).</summary>
-    private static int TileColStart(int miCol, int miCols, int log2Cols)
+    internal static int TileColStart(int miCol, int miCols, int log2Cols)
     {
         int sbCols = (miCols + 7) >> 3, tiles = 1 << log2Cols;
         for (int t = tiles - 1; t >= 0; t--)

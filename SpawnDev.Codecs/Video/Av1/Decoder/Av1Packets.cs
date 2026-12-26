@@ -66,7 +66,7 @@ public static class Av1Packets
                 long header = 8;
                 if (size == 1) { size = (long)U64(d, at + 8); header = 16; }
                 else if (size == 0) size = end - at;
-                if (size < header || at + size > end) throw new InvalidDataException($"MP4: box '{type}' at {at} is truncated.");
+                if (size < header || size > end - at) throw new InvalidDataException($"MP4: box '{type}' at {at} is truncated.");
                 list.Add((type, at + header, at + size));
                 at += size;
             }

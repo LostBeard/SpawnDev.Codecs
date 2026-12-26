@@ -133,11 +133,12 @@ internal static class Vp8lBackwardRefsGpu
 
     /// <summary>
     /// VP8LHashChainFill pass 2's search at base_position = 1 + index (index &lt; size - 2): (distance &lt;&lt; 12) | length into
-    /// found[base_position]. One thread a position.
+    /// found[base_position]. One thread a position, from index = <paramref name="first"/> on.
     /// </summary>
-    public static void SearchKernel(Index1D index, ArrayView<int> argb, ArrayView<int> job, ArrayView<int> chain,
-        ArrayView<int> found, int quality, int lowEffort)
+    public static void SearchKernel(Index1D i, ArrayView<int> argb, ArrayView<int> job, ArrayView<int> chain,
+        ArrayView<int> found, int quality, int lowEffort, int first)
     {
+        int index = first + i;
         int xsize = job[Vp8lJob.W], size = xsize * job[Vp8lJob.H];
         if (index >= size - 2) return;
         int iterMax = MaxItersForQuality(quality);

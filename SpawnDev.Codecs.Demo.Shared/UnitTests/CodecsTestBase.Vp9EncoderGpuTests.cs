@@ -79,7 +79,10 @@ public abstract partial class CodecsTestBase
                         }
                         using var enc = new Vp9EncoderGpu(acc) { DebugMvs = mvs };
                         using var dec = new Vp9DecoderGpu(acc);
-                        int keyBytes = 0, interBytes = 0;
+                        // a picture that is not a multiple of 8 has blocks reaching into padding, where nothing may be coded: the same picture, its edges repeated to a
+                        // multiple of 8, must take about as many bytes
+                        using var padded = field == 5 && q == 30 && (w % 8 != 0 || h % 8 != 0) ? new Vp9EncoderGpu(acc) : null;
+                        int keyBytes = 0, interBytes = 0, paddedBytes = 0;
                         double worst = double.MaxValue;
                         for (int n = 0; n < frames; n++)
                         {
@@ -87,6 +90,19 @@ public abstract partial class CodecsTestBase
                             var (bytes, isKey) = await enc.EncodeFrameAsync(y, u, v, w, h, q);
                             if (isKey != (n == 0)) { failures.Add($"{tag} frame {n}: key = {isKey}"); break; }
                             if (isKey) keyBytes = bytes.Length; else interBytes += bytes.Length;
+                            if (padded != null)
+                            {
+                                int w8 = (w + 7) & ~7, h8 = (h + 7) & ~7;
+                                byte[] Extend(byte[] plane, int fromW, int fromH, int toW, int toH)
+                                {
+                                    var all = new byte[toW * toH];
+                                    for (int i = 0; i < all.Length; i++) all[i] = plane[Math.Min(i / toW, fromH - 1) * fromW + Math.Min(i % toW, fromW - 1)];
+                                    return all;
+                                }
+                                var (same, _) = await padded.EncodeFrameAsync(Extend(y, w, h, w8, h8), Extend(u, (w + 1) / 2, (h + 1) / 2, w8 / 2, h8 / 2),
+                                    Extend(v, (w + 1) / 2, (h + 1) / 2, w8 / 2, h8 / 2), w8, h8, q);
+                                if (!isKey) paddedBytes += same.Length;
+                            }
                             var recon = await enc.ReadReconAsync();
                             Vp9VideoFrame? shown;
                             try { shown = await dec.DecodePacketAsync(bytes); }
@@ -109,12 +125,10 @@ public abstract partial class CodecsTestBase
                             worst = Math.Min(worst, p);
                             if (p < floor) { failures.Add($"{tag} frame {n}: {p:F1} dB < {floor}"); break; }
                         }
-                        report.Add($"{tag}: key {keyBytes} B, inter avg {interBytes / (frames - 1)} B, worst {worst:F1} dB");
-                        // A picture that is not a multiple of 8 has leaves reaching into padding. Nothing may be coded
-                        // there: measured inter / key bytes 36% (80x50), 33% (70x50), 23% (200x9); with the zero
-                        // padded source coded against the prediction 66%, 72% and 101% (every frame, the same step).
-                        if (field == 5 && q == 30 && (w % 8 != 0 || h % 8 != 0) && interBytes / (frames - 1) * 2 > keyBytes)
-                            failures.Add($"{tag}: inter frames average {interBytes / (frames - 1)} B, the key frame {keyBytes} B: more than half (is the padding coded?)");
+                        report.Add($"{tag}: key {keyBytes} B, inter avg {interBytes / (frames - 1)} B{(padded == null ? "" : $" ({paddedBytes / (frames - 1)} with the edges repeated)")}, worst {worst:F1} dB");
+                        // with the zero padded source coded against the prediction the inter frames had twice the bytes and more
+                        if (padded != null && interBytes > paddedBytes * 1.25)
+                            failures.Add($"{tag}: inter frames average {interBytes / (frames - 1)} B, {paddedBytes / (frames - 1)} with the edges repeated: is the padding coded?");
                     }
             // all flat mid-gray: nothing but skipped blocks in the inter frames
             {
@@ -209,10 +223,9 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>
-    /// The inter frames' dead zone (Vp9EncoderGpu.InterZbinQ7 / InterRoundQ7, default 100 / 48) against round to nearest
-    /// (64 / 64) at the same quantizer: a moving picture with fresh noise in every frame, which round to nearest
-    /// re-codes frame after frame. The default must be clearly smaller at nearly the same picture. (The setting itself
-    /// was chosen on real clips at equal PSNR: DemoConsole vp9-encode-bench.)
+    /// Levels by what they cost (Vp9EncodeCost.Levels, the default) against levels rounded to nearest, whatever they cost (no lambda, 64 / 64), at the same quantizer: a moving
+    /// picture with fresh noise in every frame, which round to nearest re-codes frame after frame. The default must be clearly smaller at nearly the same picture. (The settings
+    /// themselves were chosen on real clips at equal PSNR: Bench_Vp9EncoderGpu_RateDistortionAgainstLibvpx.)
     /// </summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
     public async Task Vp9EncoderGpu_InterDeadZone_SmallerThanRoundToNearest()
@@ -228,7 +241,7 @@ public abstract partial class CodecsTestBase
             for (int pass = 0; pass < 2; pass++)
             {
                 using var enc = new Vp9EncoderGpu(acc);
-                if (pass == 1) { enc.InterZbinQ7 = 64; enc.InterRoundQ7 = 64; }   // round to nearest
+                if (pass == 1) { enc.InterLambdaDivisor = 0; enc.InterZbinQ7 = 64; enc.InterRoundQ7 = 64; }   // round to nearest
                 using var dec = new Vp9DecoderGpu(acc);
                 worstPer[pass] = double.MaxValue;
                 for (int n = 0; n < frames; n++)
@@ -255,10 +268,10 @@ public abstract partial class CodecsTestBase
                     worstPer[pass] = Math.Min(worstPer[pass], 10 * Math.Log10(65025 / Math.Max(se / y.Length, 1e-9)));
                 }
             }
-            Console.WriteLine($"{acc.AcceleratorType}: {w}x{h} q{q} inter bytes dead zone {bytesPer[0]}, round to nearest {bytesPer[1]} " +
+            Console.WriteLine($"{acc.AcceleratorType}: {w}x{h} q{q} inter bytes by cost {bytesPer[0]}, round to nearest {bytesPer[1]} " +
                 $"({100.0 * bytesPer[0] / Math.Max(bytesPer[1], 1):F0}%), worst Y {worstPer[0]:F2} / {worstPer[1]:F2} dB");
-            True(bytesPer[0] * 100 <= bytesPer[1] * DeadZoneMaxPercent, $"dead zone {bytesPer[0]} B, round to nearest {bytesPer[1]} B: expected at most {DeadZoneMaxPercent}%");
-            True(worstPer[0] >= worstPer[1] - DeadZoneMaxLossDb, $"dead zone worst Y {worstPer[0]:F2} dB, round to nearest {worstPer[1]:F2} dB: more than {DeadZoneMaxLossDb} dB lower");
+            True(bytesPer[0] * 100 <= bytesPer[1] * DeadZoneMaxPercent, $"by cost {bytesPer[0]} B, round to nearest {bytesPer[1]} B: expected at most {DeadZoneMaxPercent}%");
+            True(worstPer[0] >= worstPer[1] - DeadZoneMaxLossDb, $"by cost worst Y {worstPer[0]:F2} dB, round to nearest {worstPer[1]:F2} dB: more than {DeadZoneMaxLossDb} dB lower");
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
@@ -269,13 +282,13 @@ public abstract partial class CodecsTestBase
     private const double DeadZoneMaxLossDb = 3.0;
 
     /// <summary>
-    /// Backward adaptation (Vp9EncoderGpu.BackwardAdaptation, the default) against error resilient frames (every
+    /// Backward adaptation (the default) against error resilient frames (every
     /// frame coded with the default probabilities) on a clip long enough for the probabilities to settle: a moving,
-    /// noisy picture, 12 frames. Both streams decode to the encoder's reconstruction on every frame (a wrong count or
+    /// noisy picture, 12 frames; once with the encoder's choices off, once with all of them. Both streams decode to the encoder's reconstruction on every frame (a wrong count or
     /// probability anywhere desynchronizes the decoder within a frame); the inter frames' first byte says which
-    /// kind they are (error_resilient_mode is its lowest bit); the two reconstructions are the same pictures (the
-    /// entropy coding does not change them, only the MV candidates can change which mode codes an MV); and the
-    /// adapting stream is smaller.
+    /// kind they are (error_resilient_mode is its lowest bit); without choices, which use the frame's prices, the two
+    /// reconstructions are the same pictures (the entropy coding does not change them, only the MV candidates can change
+    /// which mode codes an MV); and the adapting stream is smaller. With the choices each stream has another quality, so there the squared error with lambda * bits is compared.
     /// </summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
     public async Task Vp9EncoderGpu_BackwardAdaptation_SmallerAndDecodes()
@@ -287,14 +300,22 @@ public abstract partial class CodecsTestBase
             var failures = new List<string>();
             var report = new List<string>();
             const int frames = 12, q = 40;
-            foreach (var (w, h) in new[] { (192, 128), (70, 50) })
+            foreach (var (w, h, tools) in new[] { (192, 128, false), (70, 50, false), (192, 128, true), (70, 50, true) })
             {
                 int cw = (w + 1) / 2, ch = (h + 1) / 2;
                 var bytesPer = new int[2];
+                var errorPer = new long[2];   // of the inter frames, squared, all planes
+                int lambdaDivisor = 1;
                 var recons = new List<byte[]>[] { new(), new() };
                 for (int pass = 0; pass < 2; pass++)
                 {
-                    using var enc = new Vp9EncoderGpu(acc) { BackwardAdaptation = pass == 0 };
+                    using var enc = new Vp9EncoderGpu(acc) { ErrorResilient = pass == 1 };
+                    if (!tools)
+                    {
+                        enc.TransformSizes = enc.SmallBlocks = enc.LargeBlocks = enc.LargeIntraBlocks = enc.ForwardUpdates = false;
+                        enc.InterLambdaDivisor = 0;
+                    }
+                    lambdaDivisor = enc.InterLambdaDivisor;
                     using var dec = new Vp9DecoderGpu(acc);
                     for (int n = 0; n < frames; n++)
                     {
@@ -321,9 +342,8 @@ public abstract partial class CodecsTestBase
                             break;
                         }
                         // The decoder's own state against the encoder's, after every frame: the four saved contexts
-                        // (the fifth slot is the frame's working copy: after a key frame a decoder has adapted it and,
-                        // refresh_frame_context being 0, thrown it away) and, for inter frames, every symbol count. A
-                        // count nobody's probabilities depend on yet (the corner block's implied SPLIT) shows only here.
+                        // (the fifth slot is the frame's working copy, which a decoder may adapt and throw away) and, for inter frames that adapt, every symbol count
+                        // (error resilient ones are counted for their headers' changes only, which a decoder need not do). A count nobody's probabilities depend on yet (the corner block's implied SPLIT) shows only here.
                         var encCtx = await enc.ReadContextsAsync();
                         var decCtx = await dec.Pipeline.Contexts.ReadContextsAsync();
                         int ctxAt = -1;
@@ -338,7 +358,7 @@ public abstract partial class CodecsTestBase
                         var encCounts = await enc.ReadCountsAsync();
                         var decCounts = await dec.Pipeline.Parser.ReadCountsAsync();
                         int cntAt = -1;
-                        for (int i = 0; i < encCounts.Length && cntAt < 0; i++) if (encCounts[i] != decCounts[i]) cntAt = i;
+                        for (int i = 0; pass == 0 && i < encCounts.Length && cntAt < 0; i++) if (encCounts[i] != decCounts[i]) cntAt = i;
                         if (cntAt >= 0)
                         {
                             failures.Add($"{w}x{h} pass {pass} frame {n}: symbol counts differ at {cntAt}: encoder {encCounts[cntAt]}, decoder {decCounts[cntAt]} " +
@@ -346,17 +366,29 @@ public abstract partial class CodecsTestBase
                             break;
                         }
                         bytesPer[pass] += bytes.Length;
+                        byte[] source = y.Concat(u).Concat(v).ToArray();
+                        for (int i = 0; i < source.Length; i++) errorPer[pass] += (recon[i] - source[i]) * (recon[i] - source[i]);
                         bool errorResilient = (bytes[0] & 1) != 0;
                         if (errorResilient != (pass == 1)) failures.Add($"{w}x{h} pass {pass} frame {n}: error_resilient_mode = {errorResilient}");
                     }
                 }
-                report.Add($"{w}x{h} q{q}: inter bytes adapting {bytesPer[0]}, error resilient {bytesPer[1]} ({100.0 * bytesPer[0] / Math.Max(bytesPer[1], 1):F1}%)");
+                report.Add($"{w}x{h} q{q}{(tools ? ", every choice" : "")}: inter bytes adapting {bytesPer[0]}, error resilient {bytesPer[1]} ({100.0 * bytesPer[0] / Math.Max(bytesPer[1], 1):F1}%)");
                 int same = 0;
                 for (int n = 0; n < Math.Min(recons[0].Count, recons[1].Count); n++) if (recons[0][n].AsSpan().SequenceEqual(recons[1][n])) same++;
                 report.Add($"{same}/{frames} reconstructions identical");
-                if (same != frames) failures.Add($"{w}x{h}: only {same} of {frames} reconstructions are the same with and without adaptation");
-                if (bytesPer[0] * 100 > bytesPer[1] * AdaptationMaxPercent)
+                if (!tools && same != frames) failures.Add($"{w}x{h}: only {same} of {frames} reconstructions are the same with and without adaptation");
+                if (!tools && bytesPer[0] * 100 > bytesPer[1] * AdaptationMaxPercent)
                     failures.Add($"{w}x{h}: adapting {bytesPer[0]} B, error resilient {bytesPer[1]} B: expected at most {AdaptationMaxPercent}%");
+                if (tools)
+                {
+                    // the encoder's own measure: a bit is worth step^2 / divisor in the transforms' scale, 64 times the pixels'
+                    double step = Vp9Dequantizer.AcQuant(q, 0), bit = step * step / lambdaDivisor / 64;
+                    double adapting = errorPer[0] + bit * 8 * bytesPer[0], resilient = errorPer[1] + bit * 8 * bytesPer[1];
+                    report.Add($"squared errors {errorPer[0]} and {errorPer[1]}, with the bytes' worth {100 * adapting / resilient:F1}%");
+                    // error resilient frames have the changes in their headers
+                    if (adapting > resilient)
+                        failures.Add($"{w}x{h}, every choice: adapting {bytesPer[0]} B with squared error {errorPer[0]}, error resilient {bytesPer[1]} B with {errorPer[1]}: {100 * adapting / resilient:F1}% of the cost, expected less");
+                }
             }
             Console.WriteLine($"{acc.AcceleratorType}: " + string.Join(" | ", report));
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(12)));
@@ -395,7 +427,9 @@ public abstract partial class CodecsTestBase
     /// leaves for every leaf whose block and reference block are inside the picture must be exactly that motion.
     /// One motion per part of the search: a few whole pixels (full size level), far motions in both directions (only
     /// the 1/4 size level reaches them), half-pel, quarter-pel; and a still picture with different noise in every
-    /// frame, where every MV must stay zero (the merge pass: a noise fit is not worth an MV in the stream).
+    /// frame, where every MV must stay zero (the merge pass: a noise fit is not worth an MV in the stream). Then motions in
+    /// eighths of a pixel, with HighPrecisionVectors: most leaves have exactly that motion (which of two neighbours is nearer
+    /// to a coded picture, and whether it is worth its bits, can differ here and there).
     /// </summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
     public async Task Vp9EncoderGpu_MotionSearch_FindsTheMotion()
@@ -407,14 +441,15 @@ public abstract partial class CodecsTestBase
             var failures = new List<string>();
             var report = new List<string>();
             const int frames = 3, q = 20;
-            var cases = new (double Mx, double My, int Noise)[] { (3, 2, 0), (-29, 22, 0), (26, -30, 0), (2.5, -1.5, 0), (-0.75, 4.25, 0), (0, 0, 3) };
+            var cases = new (double Mx, double My, int Noise)[] { (3, 2, 0), (-29, 22, 0), (26, -30, 0), (2.5, -1.5, 0), (-0.75, 4.25, 0), (0, 0, 3), (0.375, -0.625, 0), (-1.125, 2.25, 0) };
             foreach (var (w, h) in new[] { (192, 128), (176, 100) })
                 foreach (var (mx, my, noise) in cases)
                 {
                     string tag = $"{w}x{h} motion ({mx}, {my}){(noise > 0 ? $" noise {noise}" : "")}";
                     int cw = (w + 1) / 2, ch = (h + 1) / 2, cols = (w + 15) / 16, rows = (h + 15) / 16;
                     int expected = PackIntMv((int)Math.Round(-my * 8), (int)Math.Round(-mx * 8));
-                    using var enc = new Vp9EncoderGpu(acc);
+                    bool eighths = (expected & 0x10001) != 0;
+                    using var enc = new Vp9EncoderGpu(acc) { GoldenReferences = false, HighPrecisionVectors = eighths };   // the vectors are those since the frame before
                     using var still = new Vp9EncoderGpu(acc) { MotionSearch = false };   // the noise case's yardstick: zero motion
                     using var dec = new Vp9DecoderGpu(acc);
                     int interior = 0, exact = 0, interBytes = 0, stillBytes = 0;
@@ -475,7 +510,7 @@ public abstract partial class CodecsTestBase
                         if (interBytes * 100 > stillBytes * 101) failures.Add($"{tag}: the search's inter frames are {interBytes} B, zero motion's {stillBytes} B: more than 1% over");
                         continue;
                     }
-                    if (exact != interior)
+                    if (eighths ? exact * 100 < interior * 80 : exact != interior)   // 80: an expectation, not measured yet
                         failures.Add($"{tag}: {exact} of {interior} leaves have the motion (row {(short)(expected & 0xFFFF)}, col {expected >> 16}) / 8{firstWrong}");
                 }
             Console.WriteLine($"{acc.AcceleratorType}: " + string.Join(" | ", report));

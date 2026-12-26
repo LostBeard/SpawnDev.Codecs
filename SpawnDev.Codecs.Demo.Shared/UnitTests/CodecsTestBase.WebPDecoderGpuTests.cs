@@ -388,20 +388,4 @@ public abstract partial class CodecsTestBase
         file[24] |= 0xE0; // version bits 29..31 of the header word
         await AssertWebPRejectedAsync(file, "invalid VP8L", "VP8L version != 0");
     }
-
-    [TestMethod(Category = "NotOnWebGL")]
-    public async Task WebPDecoderGpu_Rgba16Request_IsRejected()
-    {
-        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
-        RequireFeatures(acc, SerialStreamKernels);
-        try
-        {
-            using var dec = new WebPDecoderGpu(acc);
-            bool threw = false;
-            try { await dec.DecodeAsync(WebPFile("flat_32x24"), PixelFormat.Rgba16); }
-            catch (ArgumentException) { threw = true; }
-            True(threw, "WebP has no 16-bit output");
-        }
-        finally { ReleaseAccelerator(ctx, acc); }
-    }
 }

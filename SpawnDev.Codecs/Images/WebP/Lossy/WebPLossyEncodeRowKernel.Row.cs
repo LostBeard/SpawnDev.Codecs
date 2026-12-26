@@ -185,22 +185,25 @@ internal static partial class WebPLossyEncodeRowKernel
         bool hasChanged = false;
         for (int i = lane; i < WebPLossySetupKernel.ProbaCount; i += lanes)
         {
-            uint s = (uint)stats[i];
-            int nb = (int)(s & 0xffff);
-            int total = (int)((s >> 16) & 0xffff);
-            int updateProba = t[T.CoeffsUpdateProba + i];
-            int oldP = t[T.CoeffsProba0 + i];
-            int newP = nb != 0 ? 255 - nb * 255 / total : 255;
-            int oldCost = nb * BitCost(t, 1, oldP) + (total - nb) * BitCost(t, 0, oldP) + BitCost(t, 0, updateProba);
-            int newCost = nb * BitCost(t, 1, newP) + (total - nb) * BitCost(t, 0, newP) + BitCost(t, 1, updateProba) + 8 * 256;
-            bool useNew = oldCost > newCost;
-            if (useNew)
-            {
-                coeffs[i] = newP;
-                if (newP != oldP) hasChanged = true;
-            }
-            else coeffs[i] = oldP;
+            FinalizeTokenProba(i, coeffs, stats, t);
+            if (coeffs[i] != t[T.CoeffsProba0 + i]) hasChanged = true;
         }
         return hasChanged;
+    }
+
+    /// <summary>Probability <paramref name="i"/> of <see cref="FinalizeTokenProbas"/>: the new one when it pays, else the default; true when it is a new one.</summary>
+    public static bool FinalizeTokenProba(int i, ArrayView<int> coeffs, ArrayView<int> stats, ArrayView<int> t)
+    {
+        uint s = (uint)stats[i];
+        int nb = (int)(s & 0xffff);
+        int total = (int)((s >> 16) & 0xffff);
+        int updateProba = t[T.CoeffsUpdateProba + i];
+        int oldP = t[T.CoeffsProba0 + i];
+        int newP = nb != 0 ? 255 - nb * 255 / total : 255;
+        int oldCost = nb * BitCost(t, 1, oldP) + (total - nb) * BitCost(t, 0, oldP) + BitCost(t, 0, updateProba);
+        int newCost = nb * BitCost(t, 1, newP) + (total - nb) * BitCost(t, 0, newP) + BitCost(t, 1, updateProba) + 8 * 256;
+        bool useNew = oldCost > newCost;
+        coeffs[i] = useNew ? newP : oldP;
+        return useNew;
     }
 }

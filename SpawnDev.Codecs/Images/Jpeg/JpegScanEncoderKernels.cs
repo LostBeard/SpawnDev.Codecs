@@ -12,6 +12,8 @@
 //   6. Finish       segment offsets / running output position
 //   7. Assemble     (with restart markers) copies the segments into the output with RSTn markers
 //
+// Where a restart segment has many blocks, JpegParallelEncoderKernels takes over 2 and 5 to 7 with many threads: the same bytes. JpegEncoderGpu chooses.
+//
 // Progressive coding is jcphuff.c ported function by function: DC first / refine, AC first with EOB runs, AC
 // refinement with buffered correction bits. Coefficients are read from the zigzag-ordered block buffer produced by
 // the FDCT kernel, so "natural_order[k]" of libjpeg is simply k here.
@@ -29,8 +31,8 @@ internal struct PhuffState
     public int Pos;
     public uint Buf;
     public int Cnt;
-    public int Pred0, Pred1, Pred2;
-    public int Bit0, Bit1, Bit2;
+    public int Pred0, Pred1, Pred2, Pred3;
+    public int Bit0, Bit1, Bit2, Bit3;
     public int EobRun;
     public int Be;
     public int Err;
@@ -49,8 +51,8 @@ public sealed class JpegScanEncoderKernels : IDisposable
     private Action<Index1D, ArrayView<byte>, ArrayView<int>> _eoi = null!;
 
     private readonly Accelerator _accelerator;
-    // The kernels above load lazily (EnsureKernelsAsync, awaited loads): the constructor compiles nothing.
-    private Task? _kernelsLoad;
+    // The kernels above load lazily (awaited loads): the constructor compiles nothing.
+    private Task? _tablesLoad, _coderLoad;
 
     /// <summary>Bind to <paramref name="accelerator"/>. Compiles nothing: await <see cref="EnsureKernelsAsync"/> before the first launch.</summary>
     public JpegScanEncoderKernels(Accelerator accelerator)
@@ -60,21 +62,24 @@ public sealed class JpegScanEncoderKernels : IDisposable
     }
 
     /// <summary>Load the kernels once (awaited loads: each compile yields to the browser's event loop first).</summary>
-    public Task EnsureKernelsAsync()
-    {
-        if (_kernelsLoad == null || _kernelsLoad.IsFaulted || _kernelsLoad.IsCanceled) _kernelsLoad = KernelLoadBatch.RunAsync(_accelerator, LoadKernelsAsync);
-        return _kernelsLoad;
-    }
+    public Task EnsureKernelsAsync() => KernelLoadBatch.TogetherAsync(_accelerator, EnsureTablesAsync, EnsureCoderAsync);
 
-    private async Task LoadKernelsAsync()
+    /// <summary>Load the coder with one thread a restart segment, once.</summary>
+    internal Task EnsureCoderAsync()
     {
         var a = _accelerator;
-        // started together: the browser builds their pipelines side by side
-        await KernelLoadBatch.TogetherAsync(a,
-            async () => _clearHist = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(ClearHistKernel),
+        return KernelLoadBatch.Once(ref _coderLoad, a,
             async () => _scan = await a.LoadAutoGroupedStreamKernelAsync<
                 Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-                ArrayView<int>, ArrayView<byte>, int, int, int, int>(ScanKernel),
+                ArrayView<int>, ArrayView<byte>, int, int, int, int>(ScanKernel));
+    }
+
+    /// <summary>Load the kernels for tables, headers and the end of the file, once.</summary>
+    internal Task EnsureTablesAsync()
+    {
+        var a = _accelerator;
+        return KernelLoadBatch.Once(ref _tablesLoad, a,
+            async () => _clearHist = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(ClearHistKernel),
             async () => _gen = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(GenTablesKernel),
             async () => _place = await a.LoadAutoGroupedStreamKernelAsync<
                 Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int>(PlaceKernel),
@@ -188,6 +193,7 @@ public sealed class JpegScanEncoderKernels : IDisposable
         int p = st.Pred0;
         if (k == 1) p = st.Pred1;
         if (k == 2) p = st.Pred2;
+        if (k == 3) p = st.Pred3;
         return p;
     }
 
@@ -196,6 +202,7 @@ public sealed class JpegScanEncoderKernels : IDisposable
         if (k == 0) st.Pred0 = v;
         if (k == 1) st.Pred1 = v;
         if (k == 2) st.Pred2 = v;
+        if (k == 3) st.Pred3 = v;
     }
 
     private static int GetBit(ref PhuffState st, int k)
@@ -203,6 +210,7 @@ public sealed class JpegScanEncoderKernels : IDisposable
         int p = st.Bit0;
         if (k == 1) p = st.Bit1;
         if (k == 2) p = st.Bit2;
+        if (k == 3) p = st.Bit3;
         return p;
     }
 
@@ -211,6 +219,7 @@ public sealed class JpegScanEncoderKernels : IDisposable
         if (k == 0) st.Bit0 = v;
         if (k == 1) st.Bit1 = v;
         if (k == 2) st.Bit2 = v;
+        if (k == 3) st.Bit3 = v;
     }
 
     private static int BitLength(int v)
@@ -450,7 +459,7 @@ public sealed class JpegScanEncoderKernels : IDisposable
         int al = meta[sb + JpegEncMeta.SAl];
         int total = meta[sb + JpegEncMeta.STotalMcus];
         int mcusX = meta[sb + JpegEncMeta.SMcusX];
-        int ri = meta[JpegEncMeta.RestartInterval];
+        int ri = meta[sb + JpegEncMeta.SRestart];
         int slot = meta[JpegEncMeta.SlotSize];
         int slotBase = meta[JpegEncMeta.DstBase] + seg * slot;
         int bb = seg * 1024;
@@ -477,22 +486,20 @@ public sealed class JpegScanEncoderKernels : IDisposable
             st.Pred2 = state[sbase + 5];
             st.Err = state[sbase + 6];
             mcu = state[sbase + 7];
+            st.Pred3 = state[sbase + 8];
             st.EobRun = state[sbase + 11];
             st.Be = state[sbase + 12];
             st.Bit0 = state[sbase + 13];
             st.Bit1 = state[sbase + 14];
             st.Bit2 = state[sbase + 15];
+            st.Bit3 = state[sbase + 16];
         }
 
         int stop = mcu + budget;
         if (stop > last) stop = last;
-        int mcuBytes = meta[sb + JpegEncMeta.SBlocksPerMcu] * (meta[sb + JpegEncMeta.SBand] * 7 + 48);
-        int acTableOfScan = 2;                                // AC scans: the single component's table
-        if (ns == 1)
-        {
-            int c0 = meta[sb + JpegEncMeta.SComp];
-            if (c0 != 0) acTableOfScan = 3;
-        }
+        int mcuBytes = meta[sb + JpegEncMeta.SBlocksPerMcu] * meta[sb + JpegEncMeta.SBlockBytes];
+        // AC scans: the single component's table
+        int acTableOfScan = 2 + meta[JpegEncMeta.Comp + meta[sb + JpegEncMeta.SComp] * JpegEncMeta.CompStride + JpegEncMeta.CAcTbl];
         bool go = (mcu < stop) & (st.Err == 0);
         while (go)
         {
@@ -518,8 +525,8 @@ public sealed class JpegScanEncoderKernels : IDisposable
                     int wib = meta[cb + JpegEncMeta.CWidthInBlocks];
                     int hib = meta[cb + JpegEncMeta.CHeightInBlocks];
                     int coefBase = meta[cb + JpegEncMeta.CCoefOffset];
-                    int dcT = ci == 0 ? 0 : 1;
-                    int acT = ci == 0 ? 2 : 3;
+                    int dcT = meta[cb + JpegEncMeta.CDcTbl];
+                    int acT = 2 + meta[cb + JpegEncMeta.CAcTbl];
                     for (int by = 0; by < v; by++)
                     {
                         for (int bx = 0; bx < h; bx++)
@@ -589,12 +596,14 @@ public sealed class JpegScanEncoderKernels : IDisposable
         state[sbase + 5] = st.Pred2;
         state[sbase + 6] = st.Err;
         state[sbase + 7] = mcu;
+        state[sbase + 8] = st.Pred3;
         state[sbase + 9] = st.Pos;
         state[sbase + 11] = st.EobRun;
         state[sbase + 12] = st.Be;
         state[sbase + 13] = st.Bit0;
         state[sbase + 14] = st.Bit1;
         state[sbase + 15] = st.Bit2;
+        state[sbase + 16] = st.Bit3;
     }
 
     // =================================================================================================================
@@ -804,7 +813,7 @@ public sealed class JpegScanEncoderKernels : IDisposable
         meta[JpegEncMeta.OutPos] = off;
     }
 
-    private static void EoiKernel(Index1D _, ArrayView<byte> output, ArrayView<int> meta)
+    internal static void EoiKernel(Index1D _, ArrayView<byte> output, ArrayView<int> meta)
     {
         int pos = meta[JpegEncMeta.OutPos];
         output[pos] = 0xFF;

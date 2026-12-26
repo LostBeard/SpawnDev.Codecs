@@ -256,7 +256,7 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
         // ---- regions of the state buffer ----
         int at = Av1FrameMeta.Size;
         m[Av1FrameMeta.PalettePoolAt] = at; at += ((miRows + 1) >> 1) * ((miCols + 1) >> 1) * 24;
-        m[Av1FrameMeta.ColorMapAt] = at; at += 2 * (miCols * 4) * (miRows * 4);
+        m[Av1FrameMeta.ColorMapAt] = at; at += 2 * Av1ParseKernels.ColorMapSide(miCols) * Av1ParseKernels.ColorMapSide(miRows);
         for (int p = 0; p < sh.NumPlanes; p++)
         {
             m[Av1FrameMeta.LrType + p] = fh.FrameRestorationType[p];
@@ -528,6 +528,9 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
         if (RelDist(sh, RefHint(7), cur) > 0 && refStamp >= 0 && Project(7, 0)) --refStamp;
         if (refStamp >= 0) Project(2, 2);
     }
+
+    /// <summary>A new stream begins: no slot holds a frame any more.</summary>
+    internal void ForgetReferences() => Array.Fill(_slotEntry, -1);
 
     /// <summary>
     /// show_existing_frame: the frame a slot holds back in the frame buffer (one device copy), so <see cref="FilmGrainAsync"/>,

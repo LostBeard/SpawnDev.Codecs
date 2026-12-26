@@ -209,11 +209,12 @@ public abstract partial class CodecsTestBase
         {
             using var enc = new BmpEncoderGpu(acc);
             var failures = new List<string>();
-            foreach (var format in new[] { BmpEncodeFormat.Bgra32, BmpEncodeFormat.Bgr24, BmpEncodeFormat.Indexed8 })
+            foreach (var options in Enum.GetValues<BmpEncodeFormat>().Select(f => new BmpEncodeOptions { Format = f, IccProfile = [1, 2, 3] })
+                .Append(new BmpEncodeOptions { Format = BmpEncodeFormat.Indexed8, Compressed = true }).Append(new BmpEncodeOptions { Format = BmpEncodeFormat.Indexed4, Compressed = true, IccProfile = [4, 5] }))
             {
-                var options = new BmpEncodeOptions { Format = format };
+                string format = options.Format + (options.Compressed ? ", compressed" : "");
                 int w = 21, h = 6;
-                var rgba = MakeRgba(w, h, 77, format == BmpEncodeFormat.Indexed8 ? 40 : 0);
+                var rgba = MakeRgba(w, h, 77, options.Format switch { BmpEncodeFormat.Indexed8 => 40, BmpEncodeFormat.Indexed4 => 15, BmpEncodeFormat.Indexed1 => 2, _ => 0 });
                 var managed = await enc.EncodeAsync(rgba, w, h, options);
 
                 using var dIn = acc.Allocate1D<byte>(rgba.Length + 5);

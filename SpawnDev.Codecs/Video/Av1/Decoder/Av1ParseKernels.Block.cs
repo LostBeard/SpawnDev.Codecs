@@ -184,7 +184,7 @@ internal static partial class Av1ParseKernels
 
         // filter intra (av1_filter_intra_allowed)
         int filterIntra = 0;
-        if (rare && !useIntrabc && st[fm + Av1FrameMeta.EnableFilterIntra] != 0 && yMode == DcPred && (pal & 0xFF) == 0
+        if (!useIntrabc && st[fm + Av1FrameMeta.EnableFilterIntra] != 0 && yMode == DcPred && (pal & 0xFF) == 0
             && T(tab, Av1Tables.BlockSizeWide, bsize) <= 32 && T(tab, Av1Tables.BlockSizeHigh, bsize) <= 32)
         {
             if (Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.FilterIntraCdfs + bsize * 3, upd) != 0)
@@ -432,9 +432,9 @@ internal static partial class Av1ParseKernels
         int sub8x = plane > 0 && pw < 4 ? 1 : 0, sub8y = plane > 0 && ph < 4 ? 1 : 0;
         int width = pw + 2 * sub8x, height = ph + 2 * sub8y;
         int rows = (blockRows >> ssy) + 2 * sub8y, cols = (blockCols >> ssx) + 2 * sub8x;
-        int mapStride = st[fm + Av1FrameMeta.MiCols] * 4;
-        int planeArea = mapStride * st[fm + Av1FrameMeta.MiRows] * 4;
-        int mapAt = st[fm + Av1FrameMeta.ColorMapAt] + plane * planeArea + ((miRow * 4) >> ssy) * mapStride + ((miCol * 4) >> ssx);
+        int mapStride = ColorMapSide(st[fm + Av1FrameMeta.MiCols]);
+        int planeArea = mapStride * ColorMapSide(st[fm + Av1FrameMeta.MiRows]);
+        int mapAt = st[fm + Av1FrameMeta.ColorMapAt] + plane * planeArea + ColorMapOffset(mapStride, miRow, miCol, ssx, ssy);
         ReadColorMap(ref r, d, ctx, cx, upd, tab, st, mapAt, mapStride, plane, n, width, height, rows, cols, loc.SubView(LOrder, 16));
     }
 

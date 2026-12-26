@@ -1,6 +1,6 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt). See NOTICE.md for upstream attributions.
 //
-// MP3 (MPEG-1 / 2 / 2.5 Layer III) decoder on the accelerator (port of minimp3, CC0 / public domain,
+// MPEG audio decoder on the accelerator: MP3 (MPEG-1 / 2 / 2.5 Layer III), MP2 and MP1 (Layers II and I) (port of minimp3, CC0 / public domain,
 // github.com/lieff/minimp3): float output as minimp3 built with MINIMP3_FLOAT_OUTPUT gives it (sample / 32768, not
 // clipped), bit for bit on clean streams (see Mp3DecodeKernels). ComfyUI's Load Audio decodes MP3 through PyAV / FFmpeg's
 // own decoder (not ported, LGPL); the tests report how close the two are.
@@ -12,7 +12,7 @@
 // LAME-format extension, its encoder delay + 529 samples are dropped at the start and its padding - 529 at the end of the
 // frames decoded (FFmpeg's convention; Mp3EncoderGpu writes its files for it). The Info frame is not audio.
 // A damaged or missing frame comes out as zero lines (silence after the previous frame's overlap) and keeps its time.
-// Layer I / II streams are not decoded (NotSupportedException).
+// Layers I and II have kernels of their own from the frames to the subbands' samples (they load with the first such file) and share the walk and the synthesis.
 
 using ILGPU;
 using ILGPU.Runtime;
@@ -21,9 +21,11 @@ using K = SpawnDev.Codecs.Audio.Mp3.Mp3DecodeKernels;
 
 namespace SpawnDev.Codecs.Audio.Mp3;
 
-/// <summary>A decoded MP3 stream.</summary>
+/// <summary>A decoded MP3, MP2 or MP1 stream.</summary>
 public sealed record Mp3DecodeResult
 {
+    /// <summary>The layer of MPEG audio: 3 (MP3), 2 (MP2) or 1 (MP1).</summary>
+    public required int Layer { get; init; }
     /// <summary>Sample rate in Hz.</summary>
     public required int SampleRateHz { get; init; }
     /// <summary>Channel count (1 or 2).</summary>
@@ -48,7 +50,7 @@ public sealed record Mp3DecodeResult
     public IReadOnlyList<KeyValuePair<string, string>> Tags { get; init; } = Array.Empty<KeyValuePair<string, string>>();
 }
 
-/// <summary>MP3 decoder on the accelerator (port of minimp3, CC0; see the file header).</summary>
+/// <summary>Decoder of MP3 and of the other two layers of MPEG audio, MP2 and MP1, on the accelerator (port of minimp3, CC0; see the file header).</summary>
 public sealed class Mp3DecoderGpu : IDisposable
 {
     /// <summary>Diagnostics only: receives the first batch's intermediate buffers (name, values) when set.</summary>
@@ -69,6 +71,10 @@ public sealed class Mp3DecoderGpu : IDisposable
     private Action<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<int>, int> _dct = null!;
     private Action<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<int>, long, long, long, int, long> _synth = null!;
 
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _layer12Info = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<float>, ArrayView<float>, ArrayView<int>, int, int> _layer12Samples = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, int> _layer12Lost = null!;
+
     /// <summary>Walker steps per launch, launches between meta reads.</summary>
     private const int WalkBudget = 1 << 14, WalkLaunchesPerRead = 8;
     /// <summary>Frames per launch of the per-frame stages and of the reservoir pass; frames per batch of the decode.</summary>
@@ -77,7 +83,7 @@ public sealed class Mp3DecoderGpu : IDisposable
     private const int ThreadChunk = 1 << 20;
 
     // Kernels load lazily (EnsureKernelsAsync, awaited by every entry point): the constructor compiles nothing.
-    private Task? _kernelsLoad;
+    private Task? _kernelsLoad, _layer12Load;
 
     /// <summary>A decoder bound to <paramref name="accelerator"/>. Compiles no kernels (see <see cref="WarmUpAsync"/>).</summary>
     public Mp3DecoderGpu(Accelerator accelerator)
@@ -97,6 +103,17 @@ public sealed class Mp3DecoderGpu : IDisposable
         if (_kernelsLoad == null || _kernelsLoad.IsFaulted || _kernelsLoad.IsCanceled) _kernelsLoad = KernelLoadBatch.RunAsync(_accelerator, LoadKernelsAsync);
         return _kernelsLoad;
     }
+
+    private Task EnsureLayer12KernelsAsync()
+    {
+        if (_layer12Load == null || _layer12Load.IsFaulted || _layer12Load.IsCanceled) _layer12Load = KernelLoadBatch.RunAsync(_accelerator, LoadLayer12KernelsAsync);
+        return _layer12Load;
+    }
+
+    private Task LoadLayer12KernelsAsync() => KernelLoadBatch.TogetherAsync(_accelerator,
+        async () => _layer12Info = await _accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(K.Layer12InfoKernel),
+        async () => _layer12Samples = await _accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<float>, ArrayView<float>, ArrayView<int>, int, int>(K.Layer12SamplesKernel),
+        async () => _layer12Lost = await _accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(K.Layer12LostKernel));
 
     private async Task LoadKernelsAsync()
     {
@@ -135,7 +152,7 @@ public sealed class Mp3DecoderGpu : IDisposable
         await DecodeFloatAsync(file);
     }
 
-    /// <summary>Decode an MP3 file to interleaved float32 samples (see the file header).</summary>
+    /// <summary>Decode an MP3, MP2 or MP1 file to interleaved float32 samples (see the file header).</summary>
     public Task<Mp3DecodeResult> DecodeAsync(ReadOnlyMemory<byte> file) => DecodeCoreAsync(file, planar: false);
 
     /// <summary>
@@ -286,15 +303,15 @@ public sealed class Mp3DecoderGpu : IDisposable
             if (m[K.MState] == K.StateDone) break;
         }
         if (m[K.MRate] == 0) throw new InvalidDataException("No MPEG audio frames found.");
-        if (m[K.MLayer] != 3) throw new NotSupportedException($"MPEG audio Layer {m[K.MLayer]} is not decoded (Layer III only).");
-        int frames = m[K.MFrames], nch = m[K.MChannels], ngr = m[K.MGranules], rate = m[K.MRate];
+        int frames = m[K.MFrames], nch = m[K.MChannels], ngr = m[K.MGranules], rate = m[K.MRate], layer = m[K.MLayer];
+        int frameSlots = layer == 1 ? 12 : layer == 2 ? 36 : 18 * ngr;   // time slots of 32 samples
         int streamBytes = m[K.MStream];
 
         // gapless: delay + 529 dropped at the start, padding - 529 (when positive) at the end of the frames decoded, as
         // FFmpeg trims. minimp3_ex's mp3dec_load_buf cuts to the Info frame's frame count instead: the same length when
         // the count is right; some muxers write a wrong count (FFmpeg's, for MediaFoundation's mp3_mf, writes a third of
         // it), where a cut to it would drop most of the audio.
-        long decoded = (long)frames * ngr * 576;
+        long decoded = (long)frames * frameSlots * 32;
         long skip = 0, total = decoded;
         int startTrim = 0, endTrim = 0;
         if (m[K.MXing] > 0)
@@ -307,7 +324,30 @@ public sealed class Mp3DecoderGpu : IDisposable
 
         int lostFrames = 0;
         float[] samples = Array.Empty<float>();
-        if (frames > 0)
+        if (frames > 0 && layer != 3)
+        {
+            await EnsureLayer12KernelsAsync();
+            int batch = Math.Min(BatchFrames, frames);
+            using var info = a.Allocate1D<int>((long)batch * K.Layer12Ints);
+            using var tbuf = a.Allocate1D<float>((batch * frameSlots + 17L) / 18 * nch * 576);
+            using var dct = a.Allocate1D<float>((K.HistorySlots + (long)batch * frameSlots) * nch * 32);
+            dct.View.MemSetToZero();
+            using var output = a.Allocate1D<float>(Math.Max(1, total * nch));
+            for (int f0 = 0; f0 < frames; f0 += batch)
+            {
+                int bf = Math.Min(batch, frames - f0);
+                _layer12Info(bf, data, fOff.View, fBytes.View, info.View, meta.View, _ints.View, f0);
+                await pacer.LaunchedAsync();
+                _layer12Lost(1, info.View, meta.View, bf);
+                await pacer.LaunchedAsync();
+                await Launch(bf * K.Layer12Groups, (n, first) => _layer12Samples(n, data, fOff.View, info.View, tbuf.View, _floats.View, meta.View, f0, (int)first), pacer);
+                await SynthesizeAsync(tbuf.View, dct.View, output.View, meta.View, bf * frameSlots, nch, (long)f0 * frameSlots * 32, skip, total, planar, pacer);
+            }
+            await a.SynchronizeAsync();
+            lostFrames = (await meta.CopyToHostAsync())[K.MUndecoded];
+            samples = await output.View.SubView(0, total * nch).CopyToHostAsync();
+        }
+        if (frames > 0 && layer == 3)
         {
             // 2-4. side info, reservoir, main-data stream
             using var side = a.Allocate1D<int>((long)frames * K.SideInts);
@@ -353,11 +393,10 @@ public sealed class Mp3DecoderGpu : IDisposable
                 await Launch(gB * nch * 32, (n, first) => _imdctOut(n, side.View, xbuf.View, ovl.View, tbuf.View, _floats.View, meta.View, f0, (int)first), pacer);
                 _carry(nch * 288, ovl.View, (long)gB * nch * 288, 0L);
                 await pacer.LaunchedAsync();
-                await Launch(gB * 18 * nch, (n, first) => _dct(n, tbuf.View, dct.View, _floats.View, meta.View, (int)first), pacer);
-                await Launch((long)gB * 18 * nch * 32, (n, first) => _synth(n, dct.View, output.View, _floats.View, meta.View, firstSample, skip, total, planar ? 1 : 0, first), pacer);
+                await SynthesizeAsync(tbuf.View, dct.View, output.View, meta.View, gB * 18, nch, firstSample, skip, total, planar, pacer);
                 if (DebugDump is { } dump && f0 == 0)
                 {
-                    // diagnostics: the first batch's intermediate buffers (before the history carry)
+                    // diagnostics: the first batch's intermediate buffers (the last slots of dct are also its first by now)
                     await a.SynchronizeAsync();
                     dump("spec", await spec.View.SubView(0, (long)gB * nch * 576).CopyToHostAsync());
                     dump("xbuf", await xbuf.View.SubView(0, (long)gB * nch * 576).CopyToHostAsync());
@@ -365,8 +404,6 @@ public sealed class Mp3DecoderGpu : IDisposable
                     dump("dct", await dct.View.SubView(0, (K.HistorySlots + (long)gB * 18) * nch * 32).CopyToHostAsync());
                     dump("ovl", await ovl.View.SubView(0, ((long)gB + 1) * nch * 288).CopyToHostAsync());
                 }
-                _carry(K.HistorySlots * nch * 32, dct.View, (long)gB * 18 * nch * 32, 0L);
-                await pacer.LaunchedAsync();
             }
             await a.SynchronizeAsync();
             m = await meta.CopyToHostAsync();
@@ -375,6 +412,7 @@ public sealed class Mp3DecoderGpu : IDisposable
         }
         return new Mp3DecodeResult
         {
+            Layer = layer,
             SampleRateHz = rate,
             Channels = nch,
             TotalSamplesPerChannel = total,
@@ -386,6 +424,16 @@ public sealed class Mp3DecoderGpu : IDisposable
             EndTrim = endTrim,
             Tags = tags,
         };
+    }
+
+    /// <summary>The filter bank for a batch's time slots, whose subband samples are in <paramref name="tbuf"/>; its last slots stay as the history of the next batch.</summary>
+    private async Task SynthesizeAsync(ArrayView<float> tbuf, ArrayView<float> dct, ArrayView<float> output, ArrayView<int> meta, int slots, int nch, long firstSample, long skip, long total,
+        bool planar, LaunchPacer pacer)
+    {
+        await Launch((long)slots * nch, (n, first) => _dct(n, tbuf, dct, _floats.View, meta, (int)first), pacer);
+        await Launch((long)slots * nch * 32, (n, first) => _synth(n, dct, output, _floats.View, meta, firstSample, skip, total, planar ? 1 : 0, first), pacer);
+        _carry(K.HistorySlots * nch * 32, dct, (long)slots * nch * 32, 0L);
+        await pacer.LaunchedAsync();
     }
 
     /// <summary>Launch <paramref name="count"/> threads in bounded launches (<see cref="ThreadChunk"/> each).</summary>

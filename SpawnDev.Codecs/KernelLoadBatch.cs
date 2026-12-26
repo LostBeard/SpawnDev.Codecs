@@ -44,6 +44,18 @@ internal static class KernelLoadBatch
     }
 
     private static readonly ConditionalWeakTable<Context, Batch> Batches = new();
+    private static readonly ConditionalWeakTable<Accelerator, Dictionary<string, Delegate>> KeptKernels = new();
+
+    /// <summary>
+    /// Keeps <paramref name="kernel"/> for as long as <paramref name="accelerator"/> lives. The accelerator's own cache holds what it has compiled only weakly: the kernels of an encoder that
+    /// is made for one file would be collected with it, and compiled again for the next file. <paramref name="name"/> is the kernel's, with its class.
+    /// </summary>
+    internal static T Keep<T>(Accelerator accelerator, string name, T kernel) where T : Delegate
+    {
+        var kept = KeptKernels.GetValue(accelerator, static _ => new Dictionary<string, Delegate>());
+        lock (kept) kept[name] = kernel;
+        return kernel;
+    }
 
     /// <summary>
     /// <paramref name="kernel"/>, loaded by <paramref name="load"/> the first time it is asked for: for a kernel only some callers need, so that the
@@ -101,6 +113,13 @@ internal static class KernelLoadBatch
     /// </summary>
     public static Task TogetherAsync(Accelerator accelerator, params Func<Task>[] loads)
         => RunAsync(accelerator, () => Task.WhenAll(loads.Select(load => load()).ToArray()));
+
+    /// <summary>The load kept in <paramref name="load"/>; when there is none yet, or it failed, <paramref name="loads"/> are started together and kept there.</summary>
+    public static Task Once(ref Task? load, Accelerator accelerator, params Func<Task>[] loads)
+    {
+        if (load == null || load.IsFaulted || load.IsCanceled) load = TogetherAsync(accelerator, loads);
+        return load;
+    }
 
     /// <summary>Runs the synchronous <paramref name="load"/> as part of a batch (the synchronous entry points' loads).</summary>
     public static T Run<T>(Accelerator accelerator, Func<T> load)

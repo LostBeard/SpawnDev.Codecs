@@ -35,7 +35,7 @@ public abstract partial class CodecsTestBase
             {
                 LoadedVideo v;
                 try { v = await loader.LoadAsync(file); }
-                catch (Exception e) { Console.WriteLine($"LOADER {name}: {e.GetType().Name}: {e.Message}"); continue; }
+                catch (Exception e) { Console.WriteLine($"LOADER {name}: {Cause(e)}"); continue; }
                 using var gz = new GZipStream(File.OpenRead(Path.Combine(dir, name + ".image.f32.gz")), CompressionMode.Decompress);
                 using var ms = new MemoryStream();
                 gz.CopyTo(ms);

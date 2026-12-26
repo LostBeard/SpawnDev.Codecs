@@ -290,7 +290,7 @@ public static class Av1CoefEncoderGpu
         ArrayView<int> coefsRaster, long coefBase,
         ArrayView<byte> levelsBuf, long levelsBase,
         int txSize, int plane, int qctx,
-        int txbSkipCtx, int dcSignCtx, int qindex, bool inter = false, int yMode = 0, int txSym = 1)
+        int txbSkipCtx, int dcSignCtx, int qindex, bool inter = false, int yMode = 0, int txSym = 1, bool named = false)
     {
         int planeType = plane == 0 ? 0 : 1;
         // Tx4x4 (libaom txs_ctx 0) has its own tables in the constants buffer; Tx8x8 / Tx16x16 share tables with a
@@ -322,7 +322,8 @@ public static class Av1CoefEncoderGpu
                 + ((long)(qctx * Av1KeyframeConstantsGpu.TxbSkipContexts + txbSkipCtx)) * 3
             : Av1KeyframeConstantsGpu.TxbSkipCdfOffset
                 + ((long)((qctx * 2 + txsLocal) * Av1KeyframeConstantsGpu.TxbSkipContexts + txbSkipCtx)) * 3;
-        Av1SymbolStreamGpu.Cdf(symbols, slotBase, ref n, allZero, constsUshort, skipCdfBase, 2);
+        Coded(symbols, slotBase, ref n, allZero, constsUshort, skipCdfBase, 2,
+            named, Decoder.Av1ContextLayout.TxbSkipCdf + (txSize * Av1KeyframeConstantsGpu.TxbSkipContexts + txbSkipCtx) * 3);
 
         if (eob == 0) return;
 
@@ -340,7 +341,8 @@ public static class Av1CoefEncoderGpu
             // an inter block's reduced set is DCT_IDTX (2 symbols; DCT_DCT is symbol 1 of it too)
             if (inter) extTxCdfBase = Av1KeyframeConstantsGpu.InterExtTxCdfOffset + (txSize - 1) * 3;
             // the transform type's symbol (DCT_DCT: 1 in both sets; an intra block's other types: the caller's)
-            Av1SymbolStreamGpu.Cdf(symbols, slotBase, ref n, inter ? 1 : txSym, constsUshort, extTxCdfBase, inter ? 2 : 5);
+            Coded(symbols, slotBase, ref n, inter ? 1 : txSym, constsUshort, extTxCdfBase, inter ? 2 : 5,
+                named, inter ? Decoder.Av1ContextLayout.InterExtTxCdf + (3 * 4 + txSize) * 17 : Decoder.Av1ContextLayout.IntraExtTxCdf + ((2 * 4 + txSize) * 13 + yMode) * 17);
         }
 
         // tx_class for DCT_DCT is 2D = 0.
@@ -350,7 +352,7 @@ public static class Av1CoefEncoderGpu
         int eobPt = GetEobPosToken(eob, constsByte, out int eobExtra);
         int eobMultiSize = tx4 ? 0 : (txSize == 1 ? 2 : 4); // libaom TxSizeLog2Minus4 - 4x4=0, 8x8=2, 16x16=4.
         int eobMultiCtx = (txClass == Av1TxbCommonGpu.TxClass2d) ? 0 : 1;
-        WriteEobMultiSymbols(symbols, slotBase, ref n, constsUshort, eobMultiSize, planeType, eobMultiCtx, eobPt, qctx);
+        WriteEobMultiSymbols(symbols, slotBase, ref n, constsUshort, eobMultiSize, planeType, eobMultiCtx, eobPt, qctx, named);
 
         // ---- Step 4: eob_extra - first bit via CDF, rest as raw bits. ----
         int eobOffsetBits = ReadEobOffsetBits(constsByte, eobPt);
@@ -364,7 +366,8 @@ public static class Av1CoefEncoderGpu
                     + ((long)(qTxPlane * Av1KeyframeConstantsGpu.EobCoefContexts + eobCtx)) * 3;
             int shift = eobOffsetBits - 1;
             int firstBit = (eobExtra >> shift) & 1;
-            Av1SymbolStreamGpu.Cdf(symbols, slotBase, ref n, firstBit, constsUshort, extraCdfBase, 2);
+            Coded(symbols, slotBase, ref n, firstBit, constsUshort, extraCdfBase, 2,
+                named, Decoder.Av1ContextLayout.EobExtraCdf + ((txSize * 2 + planeType) * Av1KeyframeConstantsGpu.EobCoefContexts + eobCtx) * 3);
             // the rest of eob_extra as one run of raw bits
             if (shift > 0)
                 Av1SymbolStreamGpu.Bits(symbols, slotBase, ref n, (uint)(eobExtra & ((1 << shift) - 1)), shift);
@@ -399,7 +402,8 @@ public static class Av1CoefEncoderGpu
                         + ((long)(qTxPlane * Av1KeyframeConstantsGpu.SigCoefContextsEob + coefCtx)) * 4;
                 int sym = level - 1;
                 if (sym > 2) sym = 2;
-                Av1SymbolStreamGpu.Cdf(symbols, slotBase, ref n, sym, constsUshort, baseEobCdfBase, 3);
+                Coded(symbols, slotBase, ref n, sym, constsUshort, baseEobCdfBase, 3,
+                    named, Decoder.Av1ContextLayout.CoeffBaseEobCdf + ((txSize * 2 + planeType) * Av1KeyframeConstantsGpu.SigCoefContextsEob + coefCtx) * 4);
             }
             else
             {
@@ -418,7 +422,8 @@ public static class Av1CoefEncoderGpu
                         + ((long)(qTxPlane * Av1KeyframeConstantsGpu.SigCoefContexts + coefCtx)) * 5;
                 int sym = level;
                 if (sym > 3) sym = 3;
-                Av1SymbolStreamGpu.Cdf(symbols, slotBase, ref n, sym, constsUshort, baseCdfBase, 4);
+                Coded(symbols, slotBase, ref n, sym, constsUshort, baseCdfBase, 4,
+                    named, Decoder.Av1ContextLayout.CoeffBaseCdf + ((txSize * 2 + planeType) * Av1KeyframeConstantsGpu.SigCoefContexts + coefCtx) * 5);
             }
 
             // ---- Step 7: coeff_lps for level > NumBaseLevels (= 2). ----
@@ -440,7 +445,8 @@ public static class Av1CoefEncoderGpu
                     int k = baseRange - idx;
                     int kCap = Av1TxbCommonGpu.BrCdfSize - 1;
                     if (k > kCap) k = kCap;
-                    Av1SymbolStreamGpu.Cdf(symbols, slotBase, ref n, k, constsUshort, brCdfBase, Av1TxbCommonGpu.BrCdfSize);
+                    Coded(symbols, slotBase, ref n, k, constsUshort, brCdfBase, Av1TxbCommonGpu.BrCdfSize,
+                        named, Decoder.Av1ContextLayout.CoeffBrCdf + ((txSize * 2 + planeType) * Av1KeyframeConstantsGpu.LevelContexts + brCtx) * (Av1TxbCommonGpu.BrCdfSize + 1));
                     if (k < kCap) break;
                 }
             }
@@ -462,7 +468,8 @@ public static class Av1CoefEncoderGpu
                 long dcSignCdfBase = Av1KeyframeConstantsGpu.DcSignCdfOffset
                     + ((long)((qctx * Av1KeyframeConstantsGpu.PlaneTypes + planeType)
                         * Av1KeyframeConstantsGpu.DcSignContexts + dcSignCtx)) * 3;
-                Av1SymbolStreamGpu.Cdf(symbols, slotBase, ref n, sign, constsUshort, dcSignCdfBase, 2);
+                Coded(symbols, slotBase, ref n, sign, constsUshort, dcSignCdfBase, 2,
+                    named, Decoder.Av1ContextLayout.DcSignCdf + (planeType * Av1KeyframeConstantsGpu.DcSignContexts + dcSignCtx) * 3);
             }
             else
             {
@@ -496,29 +503,39 @@ public static class Av1CoefEncoderGpu
         return Av1TxbCommonGpu.SetDcSign(cul, coefsRaster[coefBase]);
     }
 
+    /// <summary>
+    /// A symbol with its probabilities from the packed tables (<paramref name="cdfBase"/>), or, <paramref name="named"/>, with the CDF's place in the
+    /// decoder's context layout (<paramref name="cdf"/>): Av1SymbolStreamGpu. The caller's choice is a constant.
+    /// </summary>
+    private static void Coded(ArrayView<int> sym, long slotBase, ref int n, int s, ArrayView<ushort> constsUshort, long cdfBase, int nsyms, bool named, int cdf)
+    {
+        if (named) Av1SymbolStreamGpu.Named(sym, slotBase, ref n, s, cdf, nsyms);
+        else Av1SymbolStreamGpu.Cdf(sym, slotBase, ref n, s, constsUshort, cdfBase, nsyms);
+    }
+
     private static void WriteEobMultiSymbols(
         ArrayView<int> sym, long slotBase, ref int n,
         ArrayView<ushort> constsUshort,
-        int eobMultiSize, int planeType, int eobMultiCtx, int eobPt, int qctx)
+        int eobMultiSize, int planeType, int eobMultiCtx, int eobPt, int qctx, bool named)
     {
-        int s = eobPt - 1;
+        int s = eobPt - 1, row = planeType * 2 + eobMultiCtx;
         if (eobMultiSize == 0)
         {
             long cdfBase = Av1KeyframeConstantsGpu.EobMulti16CdfOffset
                 + ((long)((qctx * Av1KeyframeConstantsGpu.PlaneTypes + planeType) * 2 + eobMultiCtx)) * 6;
-            Av1SymbolStreamGpu.Cdf(sym, slotBase, ref n, s, constsUshort, cdfBase, 5);
+            Coded(sym, slotBase, ref n, s, constsUshort, cdfBase, 5, named, Decoder.Av1ContextLayout.EobFlagCdf16 + row * 6);
         }
         else if (eobMultiSize == 2)
         {
             long cdfBase = Av1KeyframeConstantsGpu.EobMulti64CdfOffset
                 + ((long)((qctx * Av1KeyframeConstantsGpu.PlaneTypes + planeType) * 2 + eobMultiCtx)) * 8;
-            Av1SymbolStreamGpu.Cdf(sym, slotBase, ref n, s, constsUshort, cdfBase, 7);
+            Coded(sym, slotBase, ref n, s, constsUshort, cdfBase, 7, named, Decoder.Av1ContextLayout.EobFlagCdf64 + row * 8);
         }
         else if (eobMultiSize == 4)
         {
             long cdfBase = Av1KeyframeConstantsGpu.EobMulti256CdfOffset
                 + ((long)((qctx * Av1KeyframeConstantsGpu.PlaneTypes + planeType) * 2 + eobMultiCtx)) * 10;
-            Av1SymbolStreamGpu.Cdf(sym, slotBase, ref n, s, constsUshort, cdfBase, 9);
+            Coded(sym, slotBase, ref n, s, constsUshort, cdfBase, 9, named, Decoder.Av1ContextLayout.EobFlagCdf256 + row * 10);
         }
     }
 

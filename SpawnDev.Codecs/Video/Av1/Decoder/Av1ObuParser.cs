@@ -4,7 +4,7 @@
 // AV1 OBU layer (spec 5.3 - 5.12, 7.5): walks the OBUs of one temporal unit, keeps the sequence header, reads frame headers
 // against the reference state (Av1FrameHeaderReader), and gathers each frame's tiles from its tile groups (tile_start_and_end,
 // tile_size_minus_1 in TileSizeBytes little-endian bytes, the last tile taking the rest). Operating point 0 is decoded, as
-// libaom does by default: OBUs of layers outside its operating_point_idc are dropped. Metadata, padding and tile-list OBUs are
+// libaom does by default (AVIF files may name another): OBUs of layers outside its operating_point_idc are dropped. Metadata, padding and tile-list OBUs are
 // skipped. Host side: the OBU and header bits are metadata; the tile bytes are located, not read.
 
 namespace SpawnDev.Codecs.Video.Av1.Decoder;
@@ -36,7 +36,9 @@ public sealed class Av1ObuParser
     /// <summary>The reference state the frame headers read; the decoder updates it after each frame.</summary>
     public Av1ReferenceState References { get; } = new();
     /// <summary>The operating point decoded (0, like libaom's default).</summary>
-    public int OperatingPoint { get; init; }
+    public int OperatingPoint { get; set; }
+    /// <summary>The highest spatial layer decoded; larger ones are dropped (AVIF's layer selector). Default 3, all of them.</summary>
+    internal int MaxSpatialLayer { get; set; } = 3;
 
     /// <summary>
     /// Parse one temporal unit. Each frame is returned once all its tiles are in (or at once for show_existing_frame). The
@@ -52,6 +54,7 @@ public sealed class Av1ObuParser
             pos = payloadStart + payloadLength;
             if (type != ObuSequenceHeader && type != ObuTemporalDelimiter && hasExt && Sequence != null)
             {
+                if (spatialId > MaxSpatialLayer) continue;
                 int idc = Sequence.OperatingPointIdc[Math.Min(OperatingPoint, Sequence.OperatingPointIdc.Length - 1)];
                 if (idc != 0)
                 {

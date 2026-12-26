@@ -269,19 +269,22 @@ public sealed class Av1KeyframeEncoderGpu : IDisposable
     private static int ReconLength(int width, int height) => Coded(width) * Coded(height) * 3 / 2;
 
     /// <summary>Output slot of one tile: <see cref="BytesPerLeaf"/> per 16x16 leaf slot of the largest tile, plus slack.</summary>
-    internal static int TileCapacity(Av1TileLayout tiles) =>
-        checked(tiles.TileWidthSb * tiles.TileHeightSb * 16 * BytesPerLeaf + 256);
+    internal static int TileCapacity(Av1TileLayout tiles, ChromaSampling chroma = ChromaSampling.Yuv420) =>
+        checked(tiles.TileWidthSb * tiles.TileHeightSb * 16 * BytesPerLeaf * (chroma == ChromaSampling.Yuv420 ? 1 : 2) + 256);
 
     /// <summary>
     /// Size in bytes of the output buffer one encoded keyframe needs for a <paramref name="width"/> x
     /// <paramref name="height"/> picture, whatever the tile size (the batch overload strides its slots by it).
     /// </summary>
-    public static int GetMaxEncodedSize(int width, int height)
+    public static int GetMaxEncodedSize(int width, int height) => MaxEncodedSize(width, height, ChromaSampling.Yuv420);
+
+    /// <summary><see cref="GetMaxEncodedSize"/>, also of 4:4:4, which has twice the samples, and 4:2:2.</summary>
+    internal static int MaxEncodedSize(int width, int height, ChromaSampling chroma)
     {
         RequireSupportedSize(width, height);
         long sbCols = (Coded(width) + 63) >> 6, sbRows = (Coded(height) + 63) >> 6;
         // per superblock: its 16 leaf slots, the slack of a tile of its own and that tile's size prefix
-        return checked((int)(sbCols * sbRows * (16L * BytesPerLeaf + 256 + Av1ObuAssembleKernel.TileSizeBytes) + BlobCapacity + 16));
+        return checked((int)(sbCols * sbRows * ((chroma == ChromaSampling.Yuv420 ? 16L : 32L) * BytesPerLeaf + 256 + Av1ObuAssembleKernel.TileSizeBytes) + BlobCapacity + 16));
     }
 
     /// <summary>The walker's parameters for a frame size and tile grid, and the ints of a tile's range coder state.</summary>
@@ -299,6 +302,7 @@ public sealed class Av1KeyframeEncoderGpu : IDisposable
             Width = width,
             Height = height,
             BaseQIndex = baseQIndex,
+            BitDepth = 8,
             YPlaneOff = 0,
             UPlaneOff = yLen,
             VPlaneOff = yLen + uvLen,
@@ -391,7 +395,7 @@ public sealed class Av1KeyframeEncoderGpu : IDisposable
         {
             byte[] blob = Av1KeyframeFraming.BuildFramingBlob(
                 width, height, baseQIndex, tiles, _frameRateNum, _frameRateDen, out _blobBOffset, out _blobBLen,
-                filterLevels.Luma, filterLevels.Chroma, cdef);
+                Av1FilterLevels.Of(filterLevels.Luma, filterLevels.Chroma), cdef);
             if (blob.Length > BlobCapacity) throw new InvalidOperationException("AV1 framing blob exceeds its buffer (internal error).");
             DeviceTransfer.Upload(_blob.View, blob);
             _blobKey = key;

@@ -1,7 +1,7 @@
 """The MP3 decoder's tables, copied from minimp3 (minimp3.h, CC0 / public domain, github.com/lieff/minimp3) verbatim:
 scalefactor band widths, scalefactor partitions, the Huffman decoding tables, pow(x, 4/3) for small x, the quarter-step
 exponent fractions, intensity stereo pans, alias reduction, IMDCT twiddles and windows, the synthesis DCT secants and
-window. Float values keep minimp3's decimal literals (C and C# both round a decimal literal to the nearest float), so the
+window; for Layers I and II what the bit allocation codes mean and the steps of the quantizers. Float values keep minimp3's decimal literals (C and C# both round a decimal literal to the nearest float), so the
 tables are bit-identical with minimp3's.
 
 Writes SpawnDev.Codecs/Audio/Mp3/Mp3DecodeTables.cs.
@@ -37,6 +37,12 @@ def as_float(t):
     return t if t.endswith("f") else t + "f"
 
 
+def steps():
+    """g_deq_L12: three fractions of a step for each quantizer, written with the macro DQ(x) a/x, b/x, c/x."""
+    m = re.search(r"g_deq_L12\[[^\]]*\]\s*=\s*\{\s*#define DQ\(x\) (\S+f)/x, (\S+f)/x, (\S+f)/x\s(.*?)\};", src, re.S)
+    return [f"{v} / {x}f" for x in re.findall(r"DQ\((\d+)\)", m.group(4)) for v in m.groups()[:3]]
+
+
 FLOATS = [
     ("ExpFrac", array("g_expfrac")),
     ("Pow43", array("g_pow43")),
@@ -47,6 +53,7 @@ FLOATS = [
     ("MdctWindow", array("g_mdct_window", 18)),
     ("Sec", array("g_sec")),
     ("Win", array("g_win")),
+    ("StepL12", steps()),
 ]
 INTS = [
     ("ScfLong", array("g_scf_long", 23)),
@@ -62,10 +69,12 @@ INTS = [
     ("TabIndex", array("tabindex")),
     ("Linbits", array("g_linbits")),
     ("HalfRate", array("halfrate", 15)),
+    ("AllocL12", array("g_bitalloc_code_tab")),
 ]
 EXPECT = {"ExpFrac": 4, "Pow43": 145, "Pan": 14, "Aa": 16, "Twid9": 18, "Twid3": 6, "MdctWindow": 36, "Sec": 24, "Win": 240,
           "ScfLong": 184, "ScfShort": 320, "ScfMixed": 320, "ScfPartitions": 84, "ScfcDecode": 16, "Mod": 24, "Preamp": 10,
-          "Tab32": 28, "Tab33": 16, "TabIndex": 32, "Linbits": 32, "HalfRate": 90}
+          "Tab32": 28, "Tab33": 16, "TabIndex": 32, "Linbits": 32, "HalfRate": 90,
+          "StepL12": 54, "AllocL12": 92}
 for name, vals in FLOATS + INTS:
     if name in EXPECT:
         assert len(vals) == EXPECT[name], (name, len(vals))

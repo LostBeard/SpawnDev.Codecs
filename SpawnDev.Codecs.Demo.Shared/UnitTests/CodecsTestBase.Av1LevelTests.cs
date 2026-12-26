@@ -657,7 +657,7 @@ public abstract partial class CodecsTestBase
     /// A file has one level. Frames of very different sizes (flat, noise, flat) at 120 fps would each signal their
     /// own; in the MP4 every sample carries the same sequence header, the av1C record states its level and tier, and
     /// the file as a whole (its largest frame, its frame rate, its tiles) conforms to that level and to none below.
-    /// Then the level limit option: a 320x64 picture is 5 tile columns by default (level 3.0 at least) and 3 with
+    /// Then the level limit option: a 1280x64 picture is 5 tile columns by default (level 3.0 at least) and 3 with
     /// a limit of 2.0.
     /// </summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
@@ -708,16 +708,16 @@ public abstract partial class CodecsTestBase
             Equal(highestAlone.ToString(), signal.ToString(), "the file's level is its largest frame's");
 
             // The level limit option reaches the encoder: 5 tile columns need 3.0 (MaxTileCols 6), 3 columns fit 2.0.
-            var smooth = TestFrames(320, 64, 2, smooth: true);
+            var smooth = TestFrames(1280, 64, 2, smooth: true);
             var coarse = new VideoFileEncodeOptions { Codec = VideoCodec.Av1, QIndex = 200 };
-            var free = Av1LevelRead(Mp4Samples(await enc.EncodeAsync(smooth, 320, 64, 16, 1, null, coarse), out _)[0]);
-            var limited = Av1LevelRead(Mp4Samples(await enc.EncodeAsync(smooth, 320, 64, 16, 1, null, coarse with { Av1LevelLimit = Av1Level.Level2_0 }), out _)[0]);
-            True(free.Signal.SeqLevelIdx >= Av1Level.Level3_0, $"320x64 without a limit signals {free.Signal}; 5 tile columns need 3.0 at least");
-            True(limited.Signal.SeqLevelIdx < Av1Level.Level3_0, $"320x64 with a limit of 2.0 signals {limited.Signal}");
+            var free = Av1LevelRead(Mp4Samples(await enc.EncodeAsync(smooth, 1280, 64, 16, 1, null, coarse), out _)[0]);
+            var limited = Av1LevelRead(Mp4Samples(await enc.EncodeAsync(smooth, 1280, 64, 16, 1, null, coarse with { Av1LevelLimit = Av1Level.Level2_0 }), out _)[0]);
+            True(free.Signal.SeqLevelIdx >= Av1Level.Level3_0, $"1280x64 without a limit signals {free.Signal}; 5 tile columns need 3.0 at least");
+            True(limited.Signal.SeqLevelIdx < Av1Level.Level3_0, $"1280x64 with a limit of 2.0 signals {limited.Signal}");
             // and back: the limit of one file does not stay for the next
-            var freeAgain = Av1LevelRead(Mp4Samples(await enc.EncodeAsync(smooth, 320, 64, 16, 1, null, coarse), out _)[0]);
+            var freeAgain = Av1LevelRead(Mp4Samples(await enc.EncodeAsync(smooth, 1280, 64, 16, 1, null, coarse), out _)[0]);
             Equal(free.Signal.ToString(), freeAgain.Signal.ToString(), "the level limit of a file must not carry over to the next");
-            Console.WriteLine($"{acc.AcceleratorType}: AV1 file levels: frames alone {string.Join(", ", alone)} -> file {signal}; 320x64 {free.Signal}, limited to 2.0 {limited.Signal}");
+            Console.WriteLine($"{acc.AcceleratorType}: AV1 file levels: frames alone {string.Join(", ", alone)} -> file {signal}; 1280x64 {free.Signal}, limited to 2.0 {limited.Signal}");
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }

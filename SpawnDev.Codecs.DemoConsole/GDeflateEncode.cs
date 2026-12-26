@@ -8,10 +8,10 @@ using SpawnDev.Codecs.Compression.GDeflate;
 namespace SpawnDev.Codecs.DemoConsole;
 
 /// <summary>
-/// Writes a file as a GDeflate stream with <see cref="GDeflateCompressorGpu"/>, for checking with Microsoft's reference
-/// decoder (scripts/compression/check_gdeflate_encoder.py).
+/// Writes a file as a GDeflate stream with <see cref="GDeflateCompressorGpu"/>, for comparing with Microsoft's reference
+/// (scripts/compression/check_gdeflate_encoder.py), and measures the speed.
 ///
-/// Run: SpawnDev.Codecs.DemoConsole gdeflate-encode in out.gdf [level=2] [cpu|cuda|opencl=cpu] [time] [wave]
+/// Run: SpawnDev.Codecs.DemoConsole gdeflate-encode in out.gdf [level=6] [cpu|cuda|opencl=cpu] [time] [wave]
 /// </summary>
 internal static class GDeflateEncode
 {
@@ -23,7 +23,7 @@ internal static class GDeflateEncode
             return 2;
         }
         byte[] input = File.ReadAllBytes(args[1]);
-        int level = args.Length > 3 ? int.Parse(args[3]) : 2;
+        int level = args.Length > 3 ? int.Parse(args[3]) : GDeflateCompressorGpu.DefaultLevel;
         string backend = args.Length > 4 ? args[4] : "cpu";
         using var ctx = backend switch
         {

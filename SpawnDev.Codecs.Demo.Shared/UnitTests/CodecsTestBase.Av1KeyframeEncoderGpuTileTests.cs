@@ -1,7 +1,7 @@
 // Av1KeyframeEncoderGpu with tiles: one GPU thread per tile of every frame (TileSizeSuperblocks).
 //
 // What a tile changes: the frame header's tile_info (uniform spacing, TileColsLog2 / TileRowsLog2), the tile group
-// (a flag byte, a 4-byte tile_size_minus_1 before every tile but the last), and inside a tile: a fresh range coder,
+// (a flag byte, a tile_size_minus_1 of 1 to 4 bytes before every tile but the last), and inside a tile: a fresh range coder,
 // zeroed contexts, and no above / left neighbour at the tile's first row / column.
 //
 // Oracles, and what each can fail on:

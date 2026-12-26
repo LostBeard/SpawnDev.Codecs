@@ -1,6 +1,6 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// SILK decode of one Opus frame (libopus silk_Decode with FLAG_DECODE_NORMAL) on the accelerator: the VAD / LBRR
+// SILK decode of one Opus frame (libopus silk_Decode) on the accelerator: the VAD / LBRR
 // header and the LBRR skip, then per SILK frame the stereo predictors, each channel's indices -> pulses ->
 // parameters -> decode_core -> state update, then MS->LR (or the mono buffering) and the resampler to the API rate,
 // writing float PCM. Statement for statement with the CPU OpusDecoder.DecodeSilkFrame in SpawnDev.Codecs.References.
@@ -11,10 +11,14 @@
 // piece of inter-frame state stays in device buffers. Every kernel is one thread over one SILK frame (at most 20 ms
 // at 16 kHz), so its serial work is bounded by the format.
 //
+// A lost packet (FLAG_PACKET_LOST) is concealed, or decoded from the copy that the next packet may hold of it at a lower rate
+// (FLAG_DECODE_LBRR, in-band FEC): the same kernels read the copy, and what it leaves out is concealed.
+//
 // Upstream Copyright (c) 2006-2011 Skype Limited. BSD 3-Clause. See NOTICE.md.
 
 using ILGPU;
 using ILGPU.Runtime;
+using SpawnDev.ILGPU;
 
 namespace SpawnDev.Codecs.Audio.Opus.Silk;
 
@@ -59,8 +63,8 @@ public struct SilkFrameGeometry
     public int StereoToMonoFirst;
     /// <summary>Flags for the transition kernel (<c>Transition*</c> constants).</summary>
     public int TransitionFlags;
-    /// <summary>1 when this SILK frame is lost (concealed), 0 when decoded.</summary>
-    public int Lost;
+    /// <summary>libopus lostFlag: 0 decodes the frame, 1 conceals it (lost), 2 decodes the packet's copy of the packet before it (LBRR).</summary>
+    public int LostFlag;
 }
 
 /// <summary>Where one channel's parameter state lives (offsets into the shared parameter buffers).</summary>
@@ -71,8 +75,7 @@ public struct SilkChannelParamsState
 }
 
 /// <summary>
-/// GPU SILK decoder for Opus frames (libopus <c>silk_Decode</c>, FLAG_DECODE_NORMAL; no PLC / CNG). One instance per
-/// Opus stream: it keeps the mid and side channel states, the stereo state and the two output resamplers on the
+/// GPU SILK decoder for Opus frames (libopus <c>silk_Decode</c>). One instance per Opus stream: it keeps the mid and side channel states, the stereo state and the two output resamplers on the
 /// accelerator across calls.
 /// </summary>
 public sealed class SilkPacketDecoderGpu : IDisposable
@@ -88,7 +91,11 @@ public sealed class SilkPacketDecoderGpu : IDisposable
     internal const int WChan = 20;               // + channel * WChanStride
     internal const int WChanStride = 8;
     internal const int CPrevLagIndex = 0, CPrevVoiced = 1, CFirstFrameAfterReset = 2, CPrevSignalType = 3,
-        CLagPrev = 4, CLossCnt = 5, CConditional = 6, CSkipped = 7;
+        CLagPrev = 4, CLossCnt = 5, CConditional = 6, CPath = 7;
+    // What a frame does for a channel (CPath): decode it, leave it silent (a side channel that is not coded), or conceal it.
+    private const int PathDecode = 0, PathSilent = 1, PathConceal = 2;
+    // SilkFrameGeometry.LostFlag (libopus FLAG_*).
+    private const int FlagDecode = 0, FlagLost = 1, FlagLbrr = 2;
     internal const int WIndices = 40;            // + channel * SilkDecodedIndicesLayout.TotalSlots
     internal const int WLbrrIndices = WIndices + 2 * SilkDecodedIndicesLayout.TotalSlots;
     internal const int WLbrrPrev = WLbrrIndices + SilkDecodedIndicesLayout.TotalSlots; // prevLag[2], prevVoiced[2]
@@ -444,10 +451,12 @@ public sealed class SilkPacketDecoderGpu : IDisposable
     /// of <paramref name="packet"/>; TOC already removed) whose TOC gives <paramref name="internalKHz"/>, the SILK frame
     /// length <paramref name="frameLengthMs"/> (10 or 20), <paramref name="frameCount"/> SILK frames and
     /// <paramref name="streamChannels"/>. Writes <c>frameCount * frameLengthMs * apiRate / 1000</c> samples per API channel,
-    /// interleaved, as int16 (libopus' SILK output) at <paramref name="pcmOutBase"/>.
+    /// interleaved, as int16 (libopus' SILK output) at <paramref name="pcmOutBase"/>. With <paramref name="lbrr"/> it is the
+    /// frame's copy of the Opus frame before it, which was lost (FLAG_DECODE_LBRR): SILK frames and channels that the copy
+    /// leaves out are concealed.
     /// </summary>
     public void Decode(ArrayView<byte> packet, int packetStart, int packetLength, int internalKHz, int frameLengthMs,
-        int frameCount, int streamChannels, ArrayView<short> pcmOut, long pcmOutBase)
+        int frameCount, int streamChannels, ArrayView<short> pcmOut, long pcmOutBase, bool lbrr = false)
     {
         if (internalKHz != 8 && internalKHz != 12 && internalKHz != 16) throw new ArgumentOutOfRangeException(nameof(internalKHz));
         if (frameLengthMs != 10 && frameLengthMs != 20) throw new ArgumentOutOfRangeException(nameof(frameLengthMs));
@@ -490,6 +499,7 @@ public sealed class SilkPacketDecoderGpu : IDisposable
             LpcOrder = order, NVectors = codebook.NVectors, QuantStepSizeQ16 = codebook.QuantStepSizeQ16,
             ContourCbSize = contourCbSize, FrameCount = frameCount, StreamChannels = streamChannels,
             OutLength = _apiRateHz / 1000 * frameLengthMs, ApiChannels = _apiChannels, TransitionFlags = flags,
+            LostFlag = lbrr ? FlagLbrr : FlagDecode,
         };
         var outParams = new SilkOutputParams
         {
@@ -500,8 +510,8 @@ public sealed class SilkPacketDecoderGpu : IDisposable
         if (flags != 0)
             k.Transition(1, ResetTargets, _mix.View, _work.View, _resShorts.View, _resInts.View, outParams);
 
-        var lbrr = new SilkLbrrTableOffsets { Lbrr2At = _lbrr2At, Lbrr3At = _lbrr3At, JointAt = _jointAt, Uniform3At = _uniform3At, Uniform5At = _uniform5At, MidOnlyAt = _midOnlyAt };
-        var header = new SilkHeaderParams { Geometry = g, Tables = lbrr, Pulses = _pulsesTables };
+        var lbrrTables = new SilkLbrrTableOffsets { Lbrr2At = _lbrr2At, Lbrr3At = _lbrr3At, JointAt = _jointAt, Uniform3At = _uniform3At, Uniform5At = _uniform5At, MidOnlyAt = _midOnlyAt };
+        var header = new SilkHeaderParams { Geometry = g, Tables = lbrrTables, Pulses = _pulsesTables };
         k.Header(1, packet, _ec.View, _work.View, indicesInputs, _pulsesBytes.View, _pulses.View, header);
 
         var stereoOffsets = new SilkStereoTableOffsets { JointAt = _jointAt, Uniform3At = _uniform3At, Uniform5At = _uniform5At, MidOnlyAt = _midOnlyAt, QuantAt = _stereoQuantAt };
@@ -520,6 +530,7 @@ public sealed class SilkPacketDecoderGpu : IDisposable
                 k.Params(1, _work.View, paramsInputs, _chanParams[c].Params, _paramsIntOut.View, _paramsShortOut.View, g);
                 k.Core(1, _chanCore[c], _work.View, g);
                 k.FinalizeFrame(1, FrameViews, _work.View, _mix.View, _chanPlc[c], g);
+                if (lbrr) k.Conceal(1, FrameViews, _work.View, _mix.View, _chanPlc[c], g);
             }
             outParams.Geometry = g;
             k.Output(1, _mix.View, _work.View, _resInts.View, _resShorts.View, _shortTables.View, pcmOut, outParams);
@@ -564,7 +575,7 @@ public sealed class SilkPacketDecoderGpu : IDisposable
             SubfrLength = SilkConstants.SUB_FRAME_LENGTH_MS * internalKHz,
             LtpMemLength = SilkConstants.LTP_MEM_LENGTH_MS * internalKHz,
             LpcOrder = order, FrameCount = 1, StreamChannels = streamChannels,
-            OutLength = _apiRateHz / 1000 * frameLengthMs, ApiChannels = _apiChannels, Lost = 1,
+            OutLength = _apiRateHz / 1000 * frameLengthMs, ApiChannels = _apiChannels, LostFlag = FlagLost,
         };
         var outParams = new SilkOutputParams { Left = _resL, Right = _resR, PcmOutBase = pcmOutBase };
         if (flags != 0)
@@ -596,6 +607,14 @@ public sealed class SilkPacketDecoderGpu : IDisposable
         _pendingResetStereo = true;
     }
 
+    /// <summary>The pitch period of the last SILK frame, in samples at 48 kHz; 0 if it was not voiced (libopus DecControl.prevPitchLag).</summary>
+    internal async Task<int> GetPitchAsync()
+    {
+        if (_lostKHz == 0) return 0;
+        var c = await _work.View.SubView(WChan, WChanStride).CopyToHostAsync();
+        return c[CPrevSignalType] == SilkConstants.TYPE_VOICED ? c[CLagPrev] * (48 / _lostKHz) : 0;
+    }
+
     /// <summary>The range decoder SILK reads and leaves behind (one element): the Opus layer continues it (redundancy flags,
     /// the hybrid CELT layer).</summary>
     public ArrayView<OpusRangeDecoderGpuState> RangeDecoder => _ec.View;
@@ -616,7 +635,7 @@ public sealed class SilkPacketDecoderGpu : IDisposable
 
     private static int Chan(int c, int field) => WChan + c * WChanStride + field;
 
-    // VAD / LBRR flags (RFC 6716 4.2.3) and the LBRR frames read and thrown away (silk_Decode FLAG_DECODE_NORMAL).
+    // VAD / LBRR flags (RFC 6716 4.2.3) and, unless they are what is wanted, the LBRR frames read and thrown away.
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void HeaderKernel(Index1D _, ArrayView<byte> packet, ArrayView<OpusRangeDecoderGpuState> ecBuf, ArrayView<int> work,
         SilkIndicesInputs indices, ArrayView<byte> pulseTables, ArrayView<short> pulses, SilkHeaderParams p)
@@ -648,7 +667,7 @@ public sealed class SilkPacketDecoderGpu : IDisposable
                 for (int f = 0; f < g.FrameCount; f++) work[WLbrrFlags + n * 3 + f] = (sym >> f) & 1;
             }
         }
-        if (work[WLbrrFlag] != 0 || work[WLbrrFlag + 1] != 0)
+        if (g.LostFlag == FlagDecode && (work[WLbrrFlag] != 0 || work[WLbrrFlag + 1] != 0))
         {
             for (int k = 0; k < 4; k++) work[WLbrrPrev + k] = 0;
             for (int f = 0; f < g.FrameCount; f++)
@@ -682,8 +701,8 @@ public sealed class SilkPacketDecoderGpu : IDisposable
         ecBuf[0] = ec;
     }
 
-    // silk_stereo_decode_pred + silk_stereo_decode_mid_only for SILK frame g.Frame; resets the side channel's prediction
-    // memory when it is coded again after mid-only frames.
+    // silk_stereo_decode_pred + silk_stereo_decode_mid_only for SILK frame g.Frame (a copy without this frame's mid channel
+    // keeps the previous predictors); resets the side channel's prediction memory when it is coded again after mid-only frames.
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void StereoKernel(Index1D _, ArrayView<byte> packet, ArrayView<OpusRangeDecoderGpuState> ecBuf, ArrayView<int> work,
         ArrayView<byte> icdf, ArrayView<short> shortTables, SilkResetTargets r, SilkStereoParams p)
@@ -691,22 +710,31 @@ public sealed class SilkPacketDecoderGpu : IDisposable
         var g = p.Geometry;
         var t = p.Tables;
         uint storage = (uint)g.PacketLength;
-        var ec = ecBuf[0];
-        int n = OpusRangeDecoderGpu.DecodeIcdf(ref ec, packet, g.PacketStart, storage, icdf, t.JointAt, 8);
-        int ix0_2 = n / 5;
-        int ix1_2 = n - 5 * ix0_2;
-        int ix0_0 = OpusRangeDecoderGpu.DecodeIcdf(ref ec, packet, g.PacketStart, storage, icdf, t.Uniform3At, 8);
-        int ix0_1 = OpusRangeDecoderGpu.DecodeIcdf(ref ec, packet, g.PacketStart, storage, icdf, t.Uniform5At, 8);
-        int ix1_0 = OpusRangeDecoderGpu.DecodeIcdf(ref ec, packet, g.PacketStart, storage, icdf, t.Uniform3At, 8);
-        int ix1_1 = OpusRangeDecoderGpu.DecodeIcdf(ref ec, packet, g.PacketStart, storage, icdf, t.Uniform5At, 8);
-        SilkStereoDecodePredGpu.ApplyAt(work, WPredQ13, shortTables, t.QuantAt, ix0_0, ix0_1, ix0_2, ix1_0, ix1_1, ix1_2);
         int decodeOnlyMiddle = 0;
-        if (work[WVad + 3 + g.Frame] == 0)
-            decodeOnlyMiddle = OpusRangeDecoderGpu.DecodeIcdf(ref ec, packet, g.PacketStart, storage, icdf, t.MidOnlyAt, 8);
+        if (g.LostFlag == FlagLbrr && work[WLbrrFlags + g.Frame] == 0)
+        {
+            work[WPredQ13] = work[WPredPrevQ13];
+            work[WPredQ13 + 1] = work[WPredPrevQ13 + 1];
+        }
+        else
+        {
+            var ec = ecBuf[0];
+            int n = OpusRangeDecoderGpu.DecodeIcdf(ref ec, packet, g.PacketStart, storage, icdf, t.JointAt, 8);
+            int ix0_2 = n / 5;
+            int ix1_2 = n - 5 * ix0_2;
+            int ix0_0 = OpusRangeDecoderGpu.DecodeIcdf(ref ec, packet, g.PacketStart, storage, icdf, t.Uniform3At, 8);
+            int ix0_1 = OpusRangeDecoderGpu.DecodeIcdf(ref ec, packet, g.PacketStart, storage, icdf, t.Uniform5At, 8);
+            int ix1_0 = OpusRangeDecoderGpu.DecodeIcdf(ref ec, packet, g.PacketStart, storage, icdf, t.Uniform3At, 8);
+            int ix1_1 = OpusRangeDecoderGpu.DecodeIcdf(ref ec, packet, g.PacketStart, storage, icdf, t.Uniform5At, 8);
+            SilkStereoDecodePredGpu.ApplyAt(work, WPredQ13, shortTables, t.QuantAt, ix0_0, ix0_1, ix0_2, ix1_0, ix1_1, ix1_2);
+            // The mid-only flag is there if the side channel has nothing: no voice activity, or no copy.
+            if (work[(g.LostFlag == FlagLbrr ? WLbrrFlags : WVad) + 3 + g.Frame] == 0)
+                decodeOnlyMiddle = OpusRangeDecoderGpu.DecodeIcdf(ref ec, packet, g.PacketStart, storage, icdf, t.MidOnlyAt, 8);
+            ecBuf[0] = ec;
+        }
         work[WDecodeOnlyMiddle] = decodeOnlyMiddle;
         if (decodeOnlyMiddle == 0 && work[WPrevDecodeOnlyMiddle] != 0)
             ResetPredictionMemory(r, work, 1);
-        ecBuf[0] = ec;
     }
 
     // SilkChannelDecoderState.ResetPredictionMemory.
@@ -739,20 +767,33 @@ public sealed class SilkPacketDecoderGpu : IDisposable
         work[Chan(c, CPrevSignalType)] = SilkConstants.TYPE_NO_VOICE_ACTIVITY;
         work[Chan(c, CFirstFrameAfterReset)] = 1;
         work[Chan(c, CLagPrev)] = 100;
+        // The last excitation too: concealment draws its noise from it, also past the end of a short frame.
+        int exc = c == 0 ? r.MidPlc.ExcAt : r.SidePlc.ExcAt;
+        for (int k = 0; k < SilkConstants.MAX_FRAME_LENGTH; k++) r.CoreInts[exc + k] = 0;
         SilkPlcGpu.Reset(c == 0 ? r.MidPlc : r.SidePlc, r.CoreShorts, r.CoreInts);
     }
 
-    // silk_decode_indices for channel g.Channel of SILK frame g.Frame (skipped for a mid-only side).
+    // silk_decode_indices for channel g.Channel of SILK frame g.Frame, if the packet has it; this kernel decides (CPath).
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void IndicesKernel(Index1D _, ArrayView<byte> packet, ArrayView<OpusRangeDecoderGpuState> ecBuf, ArrayView<int> work,
         SilkIndicesInputs indices, SilkFrameGeometry g)
     {
         int c = g.Channel;
-        int skipped = c == 1 && work[WDecodeOnlyMiddle] != 0 ? 1 : 0;
-        work[Chan(c, CSkipped)] = skipped;
-        if (skipped != 0) return;
+        int path = PathDecode;
+        if (g.LostFlag == FlagLbrr)
+        {
+            // A channel without a copy is concealed, but the side channel stays silent if it was not coded before either.
+            if (work[WLbrrFlags + c * 3 + g.Frame] == 0) path = c == 1 && work[WPrevDecodeOnlyMiddle] != 0 ? PathSilent : PathConceal;
+        }
+        else if (c == 1 && work[WDecodeOnlyMiddle] != 0) path = PathSilent;
+        work[Chan(c, CPath)] = path;
+        if (path != PathDecode) return;
         int conditional, skipLtpScale = 0;
-        if (c == 0)
+        if (g.LostFlag == FlagLbrr)
+        {
+            conditional = g.Frame > 0 && work[WLbrrFlags + c * 3 + g.Frame - 1] != 0 ? 1 : 0;
+        }
+        else if (c == 0)
         {
             conditional = g.Frame > 0 ? 1 : 0;
         }
@@ -767,7 +808,7 @@ public sealed class SilkPacketDecoderGpu : IDisposable
         work[Chan(c, CConditional)] = conditional;
         var ec = ecBuf[0];
         SilkIndicesDecoderGpu.Decode(ref ec, packet, g.PacketStart, (uint)g.PacketLength, indices,
-            g.NVectors, g.LpcOrder, g.NbSubfr, g.FsKHz, work[WVad + c * 3 + g.Frame], 0, conditional,
+            g.NVectors, g.LpcOrder, g.NbSubfr, g.FsKHz, work[WVad + c * 3 + g.Frame], g.LostFlag == FlagLbrr ? 1 : 0, conditional,
             work[Chan(c, CPrevLagIndex)], work[Chan(c, CPrevVoiced)], work[Chan(c, CFirstFrameAfterReset)],
             work, WIndices + c * SilkDecodedIndicesLayout.TotalSlots, skipLtpScale);
         ecBuf[0] = ec;
@@ -781,7 +822,7 @@ public sealed class SilkPacketDecoderGpu : IDisposable
         var g = p.Geometry;
         var pulsesIn = p.Pulses.Inputs(pulseTables, work);
         int c = g.Channel;
-        if (work[Chan(c, CSkipped)] != 0) return;
+        if (work[Chan(c, CPath)] != PathDecode) return;
         int ix = WIndices + c * SilkDecodedIndicesLayout.TotalSlots;
         var ec = ecBuf[0];
         SilkPulsesDecoderGpu.Decode(ref ec, packet, g.PacketStart, (uint)g.PacketLength, pulsesIn,
@@ -796,7 +837,7 @@ public sealed class SilkPacketDecoderGpu : IDisposable
         ArrayView<int> intOut, ArrayView<short> shortOut, SilkFrameGeometry g)
     {
         int c = g.Channel;
-        if (work[Chan(c, CSkipped)] != 0) return;
+        if (work[Chan(c, CPath)] != PathDecode) return;
         SilkParametersDecoderGpu.Decode(work, WIndices + c * SilkDecodedIndicesLayout.TotalSlots, inputs, g.ContourCbSize, state,
             g.QuantStepSizeQ16, g.LpcOrder, g.NbSubfr, g.FsKHz, work[Chan(c, CConditional)], intOut, 0, shortOut, 0);
         // silk_decode_parameters: after a packet loss, bandwidth-expand both LPC coefficient sets.
@@ -812,7 +853,7 @@ public sealed class SilkPacketDecoderGpu : IDisposable
     private static void CoreKernel(Index1D _, SilkDecodeCoreInputs inputs, ArrayView<int> work, SilkFrameGeometry g)
     {
         int c = g.Channel;
-        if (work[Chan(c, CSkipped)] != 0) return;
+        if (work[Chan(c, CPath)] != PathDecode) return;
         int ix = WIndices + c * SilkDecodedIndicesLayout.TotalSlots;
         var s = new SilkDecodeCoreScalars
         {
@@ -837,9 +878,11 @@ public sealed class SilkPacketDecoderGpu : IDisposable
     {
         int c = g.Channel;
         int mixAt = c * MixChannelStride + 2;
-        if (work[Chan(c, CSkipped)] != 0)
+        int path = work[Chan(c, CPath)];
+        if (path != PathDecode)
         {
-            for (int i = 0; i < g.FrameLength; i++) mix[mixAt + i] = 0;
+            if (path == PathSilent)
+                for (int i = 0; i < g.FrameLength; i++) mix[mixAt + i] = 0;
             return;
         }
         int mvLen = g.LtpMemLength - g.FrameLength;
@@ -871,26 +914,29 @@ public sealed class SilkPacketDecoderGpu : IDisposable
     private static void LostPrepKernel(Index1D _, SilkResetTargets r, ArrayView<int> work, SilkFrameGeometry g)
     {
         work[WDecodeOnlyMiddle] = 0;
-        work[Chan(0, CSkipped)] = 0;
+        work[Chan(0, CPath)] = PathConceal;
         if (g.StreamChannels == 2)
         {
             work[WPredQ13] = work[WPredPrevQ13];
             work[WPredQ13 + 1] = work[WPredPrevQ13 + 1];
             if (work[WPrevDecodeOnlyMiddle] == 1) ResetPredictionMemory(r, work, 1);
-            work[Chan(1, CSkipped)] = work[WPrevDecodeOnlyMiddle] == 0 ? 0 : 1;
+            work[Chan(1, CPath)] = work[WPrevDecodeOnlyMiddle] == 0 ? PathConceal : PathSilent;
         }
         for (int c = 0; c < g.StreamChannels; c++) r.ParamsInts[c == 0 ? r.MidLastGainAt : r.SideLastGainAt] = 10;
     }
 
-    // silk_decode_frame for a lost frame: silk_PLC conceal, outBuf slide, silk_CNG, silk_PLC_glue_frames, lagPrev.
+    // silk_decode_frame for a lost frame: silk_PLC conceal, outBuf slide, silk_CNG, silk_PLC_glue_frames, lagPrev. It leaves a
+    // channel alone that FinalizeKernel has made from the packet's copy.
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void ConcealKernel(Index1D _, SilkFrameViews v, ArrayView<int> work, ArrayView<short> mix, SilkPlcChannel plc, SilkFrameGeometry g)
     {
         int c = g.Channel;
         int mixAt = c * MixChannelStride + 2;
-        if (work[Chan(c, CSkipped)] != 0)
+        int path = work[Chan(c, CPath)];
+        if (path != PathConceal)
         {
-            for (int i = 0; i < g.FrameLength; i++) mix[mixAt + i] = 0;
+            if (path == PathSilent)
+                for (int i = 0; i < g.FrameLength; i++) mix[mixAt + i] = 0;
             return;
         }
         int lossCnt = work[Chan(c, CLossCnt)];
@@ -937,7 +983,7 @@ public sealed class SilkPacketDecoderGpu : IDisposable
                     for (int i = 0; i < g.OutLength; i++) mix[MixOutR + i] = mix[MixOutL + i];
             }
         }
-        if (g.Lost == 0) work[WPrevDecodeOnlyMiddle] = work[WDecodeOnlyMiddle];
+        if (g.LostFlag != FlagLost) work[WPrevDecodeOnlyMiddle] = work[WDecodeOnlyMiddle];
 
         long baseAt = p.PcmOutBase + (long)g.Frame * g.OutLength * g.ApiChannels;
         for (int i = 0; i < g.OutLength; i++)

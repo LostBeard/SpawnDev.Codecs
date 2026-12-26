@@ -10,6 +10,7 @@ using ILGPU;
 using ILGPU.Runtime;
 using SpawnDev.Codecs.Video;
 using SpawnDev.Codecs.Video.Vp8;
+using SpawnDev.Codecs.Video.Vp9.Decoder;
 using SpawnDev.UnitTesting;
 using static SpawnDev.Codecs.Demo.Shared.UnitTests.TestHelpers;
 
@@ -87,28 +88,43 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>
-    /// Hidden alt-ref frames in a file (Vp8AltRefInterval): a picture some frames ahead is coded first and shown by nobody. Our decoder and ffmpeg show as many
+    /// Hidden alt-ref frames in a file (AltRefInterval): a picture some frames ahead is coded first and shown by nobody. Our decoder and ffmpeg show as many
     /// pictures as were encoded, the same ones, over a scene cut and in WebM and MKV; every shown frame has one packet, every hidden one another. The report
     /// compares sizes and errors with a file without them, for three quantizers of the hidden frames. MP4 and an interval of 1 are refused.
     /// </summary>
     [TestMethod(Timeout = 900000)]
-    public async Task VideoFileEncoder_Vp8_HiddenAltRefFrames()
+    public Task VideoFileEncoder_Vp8_HiddenAltRefFrames() => HiddenAltRefFramesAsync(VideoCodec.Vp8, cut: 15);
+
+    /// <summary>
+    /// As VP8's, but a hidden frame shares the packet of the next shown one, so MP4 can have them too, and one byte shows it when its time comes. The scene cut comes where
+    /// the next hidden frame would be coded, which would be a picture of the new scene: there must be none, and the new scene starts with a key frame.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
+    public Task VideoFileEncoder_Vp9_HiddenAltRefFrames() => HiddenAltRefFramesAsync(VideoCodec.Vp9, cut: 13);
+
+    private async Task HiddenAltRefFramesAsync(VideoCodec codec, int cut)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         try
         {
             RequireFeatures(acc, SerialStreamKernels);
-            const int w = 352, h = 288, frames = 26, cut = 15, interval = 6;
-            // a pan with noise of its own in each frame (as a camera's), another picture from the cut on
+            const int w = 352, h = 288, frames = 26, interval = 6;
+            bool vp9 = codec == VideoCodec.Vp9;
+            // A pan with noise of its own in each frame (as a camera's), another picture from the cut on. VP9 has less noise: at its lower quantizer all of the noise would be coded, and a noisy
+            // picture predicted from another noisy one costs more than the picture alone, so that every frame would rightly be a key frame. And its other picture is of another kind (squares):
+            // blocks of the same waves in another phase can be found again, and then there is no cut.
+            float noise = vp9 ? 0.3f : 1f;
             float[] Grey(int t)
             {
                 var plane = Vp8PanPlane(w, h, 1, 1.25, 0.5, t < cut ? t : t + 100, t < cut ? 0 : 3);
+                if (vp9 && t >= cut)
+                    for (int k = 0; k < w * h; k++) plane[k] = (byte)((((k % w + 2 * t) / 24 + (k / w + t) / 20) & 1) != 0 ? 60 : 200);
                 var f = new float[w * h];
                 for (int k = 0; k < w * h; k++)
                 {
                     uint r = (uint)(k * 7919 + t * 104729 + 12345) * 2654435761u;
                     r ^= r >> 15; r *= 2246822519u; r ^= r >> 13;
-                    f[k] = Math.Clamp((plane[k] * 0.8f + 25 + (r & 15) - 7.5f) / 255, 0, 1);
+                    f[k] = Math.Clamp((plane[k] * 0.8f + 25 + ((r & 15) - 7.5f) * noise) / 255, 0, 1);
                 }
                 return f;
             }
@@ -117,14 +133,27 @@ public abstract partial class CodecsTestBase
             using var encoder = new VideoFileEncoderGpu(acc);
             var failures = new List<string>();
 
-            async Task<(int Bytes, double Mae, int Hidden, int Keys)> EncodeAsync(string name, int? altInterval, int quantizerOffset, int q, VideoContainer container = VideoContainer.WebM)
+            async Task<(int Bytes, double Mae, int Hidden, int Keys, int Again, List<byte[]> Pictures)> EncodeAsync(string name, int? altInterval, int quantizerOffset, int q, VideoContainer container = VideoContainer.WebM)
             {
                 encoder.AltRefQuantizerOffset = quantizerOffset;
                 byte[] file = await encoder.EncodeAsync(clip, w, h, 25, 1, null, new VideoFileEncodeOptions
-                    { Codec = VideoCodec.Vp8, Container = container, QIndex = q, FrameChannels = 1, Vp8AltRefInterval = altInterval });
+                    { Codec = codec, Container = container, QIndex = q, FrameChannels = 1, AltRefInterval = altInterval });
                 var pictures = new List<byte[]>();
-                using (var dec = new Vp8DecoderGpu(acc))
+                if (container == VideoContainer.Mp4)   // our file decoders read WebM and MKV
+                {
+                    if (FfmpegOracle.IsAvailable()) pictures = FfmpegOracle.DecodeVideoI420(file, ".mp4", w, h);
+                    return (file.Length, 0, 0, 0, 0, pictures);
+                }
+                if (vp9)
+                {
+                    using var dec = new Vp9DecoderGpu(acc);
                     await foreach (var f in dec.DecodeFileAsync(file)) pictures.Add(f.Planes);
+                }
+                else
+                {
+                    using var dec = new Vp8DecoderGpu(acc);
+                    await foreach (var f in dec.DecodeFileAsync(file)) pictures.Add(f.Planes);
+                }
                 if (pictures.Count != frames) failures.Add($"{name}: {pictures.Count} pictures decoded, {frames} encoded");
                 if (FfmpegOracle.IsAvailable())
                 {
@@ -136,13 +165,25 @@ public abstract partial class CodecsTestBase
                 double mae = 0;
                 for (int f = 0; f < pictures.Count; f++)
                     for (int k = 0; k < w * h; k++) mae += Math.Abs(pictures[f][k] - expected[f][k]) / ((double)w * h * frames);
+                if (vp9)
+                {
+                    // the first byte: frame marker and profile (4 bits), show_existing_frame, then 0 for a key frame, show_frame
+                    var all = Vp9Packets.ReadFile(file).ToList();
+                    var coded = all.SelectMany(p => Vp9Packets.Split(p).Select(f => p[f.Offset])).ToList();
+                    int unseen = coded.Count(b => (b & 8) == 0 && (b & 2) == 0), starts = all.Count(p => (p[0] & 12) == 0);
+                    if (all.Count != frames || coded.Count != frames + unseen) failures.Add($"{name}: {all.Count} packets with {coded.Count} frames, {unseen} of them hidden, for {frames} pictures");
+                    if (starts != 2) failures.Add($"{name}: {starts} key frames, expected the first picture and the cut");
+                    if ((all[cut][0] & 12) != 0) failures.Add($"{name}: the packet of picture {cut}, another scene, does not start with a key frame");
+                    return (file.Length, mae, unseen, starts, coded.Count(b => (b & 8) != 0), pictures);
+                }
                 var packets = Vp8Packets.ReadFile(file).ToList();
                 int hidden = packets.Count(p => p.Length > 0 && (p[0] >> 4 & 1) == 0), keys = packets.Count(p => p.Length > 0 && (p[0] & 1) == 0);
                 if (packets.Count != frames + hidden) failures.Add($"{name}: {packets.Count} packets, {hidden} of them hidden, {frames} frames");
-                return (file.Length, mae, hidden, keys);
+                return (file.Length, mae, hidden, keys, 0, pictures);
             }
             string lines = "";
-            foreach (int q in new[] { 30, 70 })
+            List<byte[]>? first = null;   // the pictures of the first file with hidden frames
+            foreach (int q in vp9 ? new[] { 60, 120 } : new[] { 30, 70 })
             {
                 var none = await EncodeAsync($"q{q}, no hidden frames", null, 0, q);
                 if (none.Hidden != 0) failures.Add($"q{q}: {none.Hidden} hidden frames without asking");
@@ -150,16 +191,24 @@ public abstract partial class CodecsTestBase
                 foreach (int offset in new[] { 0, -10, -20 })
                 {
                     var with = await EncodeAsync($"q{q}, hidden frames {offset}", interval, offset, q);
-                    lines += $", every {interval} at q{offset:+0;-0;+0} {with.Bytes} B ({with.Mae:F3}, {with.Hidden} hidden, {with.Keys} key frames)";
+                    lines += $", every {interval} at q{offset:+0;-0;+0} {with.Bytes} B ({with.Mae:F3}, {with.Hidden} hidden{(vp9 ? $", {with.Again} shown by a byte" : "")}, {with.Keys} key frames)";
+                    first ??= with.Pictures;
+                    if (vp9 && with.Again != with.Hidden) failures.Add($"q{q}: {with.Hidden} hidden frames, {with.Again} of them shown later");
                     if (with.Hidden < 3) failures.Add($"q{q}: {with.Hidden} hidden frames, expected one every {interval} frames");
                 }
             }
-            var mkv = await EncodeAsync("MKV", interval, 0, 30, VideoContainer.Mkv);
+            var mkv = await EncodeAsync("MKV", interval, 0, vp9 ? 60 : 30, VideoContainer.Mkv);
             if (mkv.Hidden < 3) failures.Add($"MKV: {mkv.Hidden} hidden frames");
             encoder.AltRefQuantizerOffset = 0;
             await ThrowsAsync<ArgumentOutOfRangeException>(() => EncodeAsync("interval 1", 1, 0, 30), "a hidden frame for each frame");
-            await ThrowsAsync<NotSupportedException>(() => EncodeAsync("MP4", interval, 0, 30, VideoContainer.Mp4), "hidden frames in MP4");
-            Console.WriteLine($"[report] {acc.AcceleratorType}: VP8 files with hidden alt-ref frames, {frames} frames {w}x{h}, a cut at {cut}{lines}; ffmpeg {FfmpegVerdict(failures, "")}");
+            if (vp9)
+            {
+                var mp4 = await EncodeAsync("MP4", interval, 0, 60, VideoContainer.Mp4);
+                if (FfmpegOracle.IsAvailable() && (mp4.Pictures.Count != frames || !mp4.Pictures.Zip(first!).All(p => p.First.AsSpan().SequenceEqual(p.Second))))
+                    failures.Add($"MP4: ffmpeg shows {mp4.Pictures.Count} pictures of {frames}, or others than the WebM file has");
+            }
+            else await ThrowsAsync<NotSupportedException>(() => EncodeAsync("MP4", interval, 0, 30, VideoContainer.Mp4), "hidden frames in MP4");
+            Console.WriteLine($"[report] {acc.AcceleratorType}: {codec} files with hidden alt-ref frames, {frames} frames {w}x{h}, a cut at {cut}{lines}; ffmpeg {FfmpegVerdict(failures, "")}");
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
         }
         finally { ReleaseAccelerator(ctx, acc); }
@@ -278,6 +327,45 @@ public abstract partial class CodecsTestBase
                 $"region of interest {region.File.Length} B (key frames {string.Join(",", region.Keys)}; luma error left/right by frame {errors}), one map {single.File.Length} B, " +
                 $"adaptive quantization {adaptive.File.Length} B, filter and quantizer settings {settings.File.Length} B; ffmpeg {FfmpegVerdict(failures, "")}");
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>A film in MP4 has the packets of the one in WebM, for VP8 and VP9: the decoders read both files, and show the same pictures.</summary>
+    [TestMethod(Timeout = 900000, Category = "NotOnWebGL")]
+    public async Task VideoDecoders_Mp4File_ShowsWhatTheWebMShows()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            const int w = 80, h = 64, frames = 4;
+            var clip = Enumerable.Range(0, frames).Select(n =>
+            {
+                byte[] patches = Vp9AppearingPatchesFrame(w, h, n).Y;
+                return Enumerable.Range(0, w * h * 3).Select(i => patches[i / 3] / 255f).ToArray();
+            }).ToList();
+            using var encoder = new VideoFileEncoderGpu(acc);
+            using var vp8 = new Vp8DecoderGpu(acc);
+            using var vp9 = new Vp9DecoderGpu(acc);
+            var failures = new List<string>();
+            foreach (var codec in new[] { VideoCodec.Vp8, VideoCodec.Vp9 })
+            {
+                async Task<List<byte[]>> PicturesAsync(VideoContainer container)
+                {
+                    byte[] file = await encoder.EncodeAsync(clip, w, h, 24, 1, null, new() { Codec = codec, Container = container, FrameChannels = 3 });
+                    var pictures = new List<byte[]>();
+                    if (codec == VideoCodec.Vp8) await foreach (var f in vp8.DecodeFileAsync(file)) pictures.Add(f.Planes);
+                    else await foreach (var f in vp9.DecodeFileAsync(file)) pictures.Add(f.Planes);
+                    return pictures;
+                }
+                var webm = await PicturesAsync(VideoContainer.WebM);
+                var mp4 = await PicturesAsync(VideoContainer.Mp4);
+                if (webm.Count != frames || mp4.Count != frames) failures.Add($"{codec}: {webm.Count} pictures from WebM, {mp4.Count} from MP4, {frames} encoded");
+                for (int f = 0; f < Math.Min(webm.Count, mp4.Count); f++)
+                    if (!webm[f].AsSpan().SequenceEqual(mp4[f])) failures.Add($"{codec}: picture {f} from MP4 is another one");
+            }
+            NoFailures(failures);
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }

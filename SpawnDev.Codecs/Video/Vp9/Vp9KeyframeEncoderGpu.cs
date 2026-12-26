@@ -178,6 +178,9 @@ public sealed class Vp9KeyframeEncoderGpu : IDisposable
 
     /// <summary>The packed entropy constants on the accelerator (<see cref="Vp9KeyframeConstantsGpu"/>), shared with <see cref="Vp9EncoderGpu"/>.</summary>
     internal ArrayView<byte> ByteConsts => _dByteConsts.View;
+    /// <summary>The key frame header kernel, shared with <see cref="Vp9EncoderGpu"/>.</summary>
+    /// <summary>WebGPU: builds the pipelines of the kernel that puts a frame together only (<see cref="BuildPipelinesAsync"/>).</summary>
+    internal Task BuildAssemblyPipelinesAsync() => _assembleKernel.BuildPipelinesAsync();
     /// <summary>The packed scan / neighbor tables on the accelerator (<see cref="Vp9KeyframeConstantsGpu"/>).</summary>
     internal ArrayView<ushort> UshortConsts => _dUshortConsts.View;
 
@@ -196,10 +199,11 @@ public sealed class Vp9KeyframeEncoderGpu : IDisposable
         workHeight = (height + 63) & ~63;
     }
 
-    private static long WorstCaseTile(int mbCount) => mbCount * 1024L + 256L;
+    // 1024 bytes for the 384 samples of a 4:2:0 macroblock
+    private static long WorstCaseTile(int mbCount, int macroblockSamples = 384) => mbCount * 1024L * macroblockSamples / 384 + 256L;
 
-    /// <summary>The slot stride for the tiles of <paramref name="grid"/>: the largest tile's worst case.</summary>
-    internal static int TileSlotStride(Vp9TileGrid grid)
+    /// <summary>The slot stride for the tiles of <paramref name="grid"/>: the largest tile's worst case. <paramref name="macroblockSamples"/>: 384 with 4:2:0 planes.</summary>
+    internal static int TileSlotStride(Vp9TileGrid grid, int macroblockSamples = 384)
     {
         int largest = 0;
         for (int t = 0; t < grid.Count; t++)
@@ -207,7 +211,7 @@ public sealed class Vp9KeyframeEncoderGpu : IDisposable
             var (c0, c1, r0, r1) = grid.Tile(t);
             largest = Math.Max(largest, (c1 - c0) * (r1 - r0) * 16);   // 16 macroblocks per superblock
         }
-        return checked((int)WorstCaseTile(largest));
+        return checked((int)WorstCaseTile(largest, macroblockSamples));
     }
 
     /// <summary>
@@ -215,14 +219,17 @@ public sealed class Vp9KeyframeEncoderGpu : IDisposable
     /// <paramref name="width"/> x <paramref name="height"/> picture. The ArrayView1D overloads
     /// require an output view at least this long (and the batch overload strides its slots by it).
     /// </summary>
-    public static int GetMaxEncodedSize(int width, int height)
+    public static int GetMaxEncodedSize(int width, int height) => MaxEncodedSize(width, height, 384);
+
+    /// <summary>As <see cref="GetMaxEncodedSize"/>, for macroblocks of so many samples (4:2:0: 384).</summary>
+    internal static int MaxEncodedSize(int width, int height, int macroblockSamples)
     {
         if (width <= 0) throw new ArgumentOutOfRangeException(nameof(width));
         if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height));
         WorkingDims(width, height, out int workWidth, out int workHeight);
         int mbCount = (workWidth >> 4) * (workHeight >> 4);
         // every tile's worst case (each has its own 256-byte margin) and size prefix, the headers
-        return checked((int)(WorstCaseTile(mbCount) + (256L + 4L) * MaxTiles + 128L));
+        return checked((int)(WorstCaseTile(mbCount, macroblockSamples) + (256L + 4L) * MaxTiles + 128L));
     }
 
     private static void ValidateArgs(int width, int height, int baseQIndex)
@@ -293,6 +300,8 @@ public sealed class Vp9KeyframeEncoderGpu : IDisposable
     /// <summary>
     /// Encode a keyframe with its reconstruction written into the caller's planes (64-aligned strides and rows, the
     /// layout of a frame buffer): <see cref="Vp9EncoderGpu"/> keeps it as the next frame's reference, with no copy.
+    /// <paramref name="loopFilter"/>: called once the reconstruction's launches are queued; filters it and returns what the frame's
+    /// header says of it (the level + 64 * the sharpness). Null: no loop filter.
     /// </summary>
     internal async Task<int> EncodeKeyFrameIntoAsync(
         ArrayView1D<byte, Stride1D.Dense> yPlane,
@@ -301,9 +310,9 @@ public sealed class Vp9KeyframeEncoderGpu : IDisposable
         int width, int height,
         ArrayView1D<byte, Stride1D.Dense> output,
         int baseQIndex,
-        ArrayView<byte> yRecon, ArrayView<byte> uRecon, ArrayView<byte> vRecon)
+        ArrayView<byte> yRecon, ArrayView<byte> uRecon, ArrayView<byte> vRecon, Func<Task<int>>? loopFilter = null)
     {
-        await EncodeCoreAsync(yPlane, uPlane, vPlane, width, height, output, baseQIndex, true, yRecon, uRecon, vRecon);
+        await EncodeCoreAsync(yPlane, uPlane, vPlane, width, height, output, baseQIndex, true, yRecon, uRecon, vRecon, loopFilter);
         return CheckLength((await _dOutFrameLen!.CopyToHostAsync())[0]);
     }
 
@@ -314,7 +323,7 @@ public sealed class Vp9KeyframeEncoderGpu : IDisposable
         int width, int height,
         ArrayView1D<byte, Stride1D.Dense> output,
         int baseQIndex,
-        bool callerRecon, ArrayView<byte> yRecon, ArrayView<byte> uRecon, ArrayView<byte> vRecon)
+        bool callerRecon, ArrayView<byte> yRecon, ArrayView<byte> uRecon, ArrayView<byte> vRecon, Func<Task<int>>? loopFilter = null)
     {
         ValidateArgs(width, height, baseQIndex);
 
@@ -388,6 +397,8 @@ public sealed class Vp9KeyframeEncoderGpu : IDisposable
             _dDequant!.View,
             mbCols, mbRows,
             frameMiRows: displayMiRows, frameMiCols: displayMiCols, tileInfo: grid.Log2Cols | (grid.SbCols << 8));
+        // the caller's loop filter: the whole frame is reconstructed, and the entropy coder reads only the coefficients
+        int filterField = loopFilter == null ? 0 : await loopFilter();
 
         // ---- 5. Entropy: every tile into its slot of _dTile (stride tileStride), its length in _dTileLen ----
         if (SerialEntropy)
@@ -408,7 +419,7 @@ public sealed class Vp9KeyframeEncoderGpu : IDisposable
         _uncompressedHeaderKernel.Run(
             _dUncompressedHeader!.View, _dUncompressedHeaderLen!.View,
             _dCompressedHeaderLen!.View,
-            width, height, baseQIndex, grid.HeaderArg);
+            width, height, baseQIndex, grid.HeaderArg, filterField);
 
         // ---- 7. Assemble (GPU-resident: reads all 3 lens from views,
         // no host sync between header emit and concat) straight into the caller's output ----

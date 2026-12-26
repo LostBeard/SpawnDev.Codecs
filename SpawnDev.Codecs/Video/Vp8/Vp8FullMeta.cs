@@ -34,6 +34,8 @@ public enum Vp8DecodeError
     TokenPartitionTruncated = 10,
     /// <summary>An inter frame arrived before any key frame (a VP8 stream must start with a complete key frame).</summary>
     NoKeyFrame = 11,
+    /// <summary>An inter frame behind a frame that did not decode: it would predict from pictures that are not those of its stream. The stream goes on at the next key frame.</summary>
+    AfterDamage = 12,
 }
 
 /// <summary>A VP8 keyframe is malformed or truncated; <see cref="Error"/> says exactly how.</summary>
@@ -58,6 +60,7 @@ public sealed class Vp8DecodeException : Exception
         Vp8DecodeError.TokenPartitionExceedsFrame => "VP8 token partition size exceeds the frame length.",
         Vp8DecodeError.TokenPartitionTruncated => "VP8 token partition is truncated (coefficient data ends early).",
         Vp8DecodeError.NoKeyFrame => "VP8 stream must start with a key frame (an inter frame came first).",
+        Vp8DecodeError.AfterDamage => "VP8 frame before this one did not decode; the stream goes on at the next key frame.",
         _ => "VP8 decode error " + (int)error,
     });
 }
@@ -113,6 +116,7 @@ internal static class Vp8FullMeta
     public const int CopyToAlt = 76;       // 0 none, 1 last frame, 2 golden frame
     public const int RefreshLast = 77;
     public const int RefreshEntropy = 78;
+    public const int ClampingType = 79;    // key frames: 1 = no value of the pictures needs clamping (ffmpeg takes them as full range)
 
     // The bool decoder states (partition 0, then up to 8 token partitions) live in their own int buffer so that a
     // kernel that handles one macroblock row can pick its decoder up and put it back (long loops stay chunked).

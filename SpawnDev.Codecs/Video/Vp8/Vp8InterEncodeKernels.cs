@@ -252,6 +252,7 @@ internal static class Vp8InterEncodeKernels
     }
 
     /// <summary>Thread = one macroblock: the adaptive decisions of its region of <paramref name="list"/> added to <paramref name="counts"/> (at <see cref="ModeCountsAt"/>, cleared before).</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void CountModesKernel(Index1D index, ArrayView<short> list, ArrayView<int> counts)
     {
         long start = Vp8DecisionList.At(index + 1);
@@ -374,6 +375,7 @@ internal static class Vp8InterEncodeKernels
     /// One thread: what a frame holds besides its partitions, from their lengths in <paramref name="outLen"/>: the tag (and a key frame's start code
     /// and size) at 0 in <paramref name="output"/>, and behind the first partition the sizes of the token partitions but the last.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void FrameHeadKernel(Index1D i, ArrayView<byte> output, ArrayView<int> outLen, ArrayView<int> meta, int keyFrame, int log2Parts)
     {
         if (i != 0) return;
@@ -404,6 +406,7 @@ internal static class Vp8InterEncodeKernels
     }
 
     /// <summary>Thread = one byte: a partition from <paramref name="scratch"/> to its place in the frame.</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void CopyBytesKernel(Index1D i, ArrayView<byte> scratch, ArrayView<byte> output, int from, int to) => output[to + i] = scratch[from + i];
 
     /// <summary>
@@ -606,6 +609,7 @@ internal static class Vp8InterEncodeKernels
     /// One of the 1056 coefficient probabilities back to its default, in the base (ProbsAt) and the decisions' estimate (EstAt): the
     /// decoder's state after a key frame (one dispatch for both regions); the first threads also reset a mode or vector probability each.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ResetProbsKernel(Index1D k, ArrayView<byte> tables)
     {
         byte d = tables[Vp8FullTables.DefaultCoef + k];
@@ -2024,6 +2028,7 @@ internal static class Vp8InterEncodeKernels
     /// (<paramref name="src"/>, the same layout), into <paramref name="sums"/>[<paramref name="sumAt"/> + row] (a row's sum fits an
     /// int: 16383 x 255^2). Scores a loop filter level (V3).
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void RowSseKernel(Index1D index, ArrayView<byte> frames, ArrayView<byte> src, ArrayView<int> sums,
         int frameBase, int sumAt, int mbCols, int mbRows, int width, int height)
     {
@@ -2067,6 +2072,7 @@ internal static class Vp8InterEncodeKernels
     }
 
     /// <summary>Thread = one macroblock: its segment (V4d; <paramref name="map"/>, a byte a macroblock from <paramref name="mapStart"/> on) into its record, where every later kernel reads it.</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void SegmentKernel(Index1D mb, ArrayView<byte> recs, ArrayView<byte> map, int mapStart)
         => recs[(long)(int)mb * Vp8MbRecord.Size + Vp8MbRecord.Segment] = (byte)(map[mapStart + mb] & 3);
 
@@ -2086,11 +2092,16 @@ internal static class Vp8InterEncodeKernels
             sum += p;
             squares += p * p;
         }
-        int v = squares - (int)(((long)sum * sum) >> 8) + 1;   // at most 256 x 255^2 / 4: under 2^23
+        activity[mb] = SixteenthOctaves(squares - (int)(((long)sum * sum) >> 8) + 1);   // at most 256 x 255^2 / 4: under 2^23
+    }
+
+    /// <summary>log2 of <paramref name="v"/> (1 .. 2^24 - 1) in 1/16, linear between the powers of two.</summary>
+    internal static int SixteenthOctaves(int v)
+    {
         int octave = 0;
         for (int k = 1; k < 24; k++) octave += (v >> k) != 0 ? 1 : 0;
         int fraction = octave >= 4 ? (v >> (octave - 4)) & 15 : (v << (4 - octave)) & 15;
-        activity[mb] = octave * 16 + fraction;
+        return octave * 16 + fraction;
     }
 
     /// <summary>One thread: the frame's mean activity into activity[<paramref name="mbs"/>].</summary>
@@ -2107,6 +2118,7 @@ internal static class Vp8InterEncodeKernels
     /// Thread = one macroblock: its segment by activity into <paramref name="map"/>: 0 more than two octaves under the frame's mean (flat: errors
     /// show), 1 under it, 2 up to two octaves over it, 3 more (busy: errors hide).
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ActivityMapKernel(Index1D mb, ArrayView<int> activity, ArrayView<byte> map, int mbs)
     {
         int d = activity[mb] - activity[mbs];

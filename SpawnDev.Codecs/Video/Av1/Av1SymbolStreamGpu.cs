@@ -37,9 +37,20 @@ public static class Av1SymbolStreamGpu
     /// Ints of a slot: its count, then the entries of one 16x16 position at the worst case. Per coefficient at most
     /// 8 entries (the base level, 4 range symbols, a sign, and a Golomb code as two runs); 384 coefficients; per
     /// transform block (3, or 12 for four 8x8 leaves) txb_skip, tx_type, eob_pt, eob_extra and its bits: 5; per
-    /// leaf 3 mode symbols; 7 partition symbols: 3072 + 60 + 12 + 7 = 3151.
+    /// leaf at most 32 mode, reference and motion vector symbols; 7 partition symbols; 3 loop restoration units of 7
+    /// (Av1InterEncodeKernels.SymbolizeRestoration): 3072 + 60 + 128 + 7 + 21 = 3288. Palettes (Av1PaletteKernels): 320 pixels of colour maps, and for
+    /// each of four leaves at most 30 entries of flags, sizes and colours: 440 more, 3728 (an inter leaf has no palette and at most 71 symbols of its references, mode, two vectors and filters). Sixteen 4x4 blocks (no palettes) take less: 24 transform blocks of 5,
+    /// 5 mode symbols a block and 4 for the chroma of four, so 3072 + 120 + 96 + 7 + 21 = 3316.
     /// </summary>
-    public const int SlotInts = 3200;
+    public const int SlotInts = 3776;
+
+    /// <summary>
+    /// <see cref="SlotInts"/> of a frame: with full chroma 384 coefficients more of 8 entries, 192 pixels more of colour maps, and room for the 48 transform blocks of
+    /// 4x4 that four 8x8 blocks with palettes have in a lossless frame, each 4 entries besides its coefficients (24 with 4:2:0: 3072 + 96 + 440 + 128 + 28 = 3764); with 4:2:2
+    /// a third of all that. Sixteen inter blocks of 4x4 have no palettes, but at most 42 symbols each before their coefficients (its flags 4, references 3, mode 3, a new vector 29, filters 2, transform
+    /// size 1): 3072 + 120 + 672 + 39 = 3903.
+    /// </summary>
+    internal static int SlotIntsOf(Av1FrameSeqEncodeParams p) => SlotInts + p.Narrow * 192 + (p.HalfChroma + 3 * p.FullChroma) * (128 * 8 + 64 + 64);
 
     /// <summary>
     /// Append CDF symbol <paramref name="s"/> of the <paramref name="nsyms"/>-symbol inverse CDF at
@@ -75,6 +86,36 @@ public static class Av1SymbolStreamGpu
             | ((nsyms - 1 - s) << 20);
     }
 
+    /// <summary>An entry that names its CDF: bit 30, then the CDF's offset (14 bits), the symbol (4), the CDF's symbols (5) and an <see cref="Edge"/> (2).</summary>
+    private const int NamedFlag = 1 << 30;
+
+    /// <summary>Which two-symbol CDF of a partition CDF an entry at the picture's edge is coded with (the decoder's partition_gather_*_alike).</summary>
+    public enum Edge
+    {
+        /// <summary>The CDF itself.</summary>
+        None = 0,
+        /// <summary>The bottom edge: split or horizontal.</summary>
+        SplitOrHorizontal = 1,
+        /// <summary>The right edge: split or vertical.</summary>
+        SplitOrVertical = 2,
+    }
+
+    /// <summary>
+    /// Append symbol <paramref name="s"/> of the <paramref name="nsyms"/>-symbol CDF at <paramref name="cdf"/> of the decoder's context layout
+    /// (Decoder.Av1ContextLayout), whose probabilities the range coder has and adapts. <paramref name="edge"/>: a split at the picture's edge.
+    /// </summary>
+    public static void Named(ArrayView<int> sym, long slotBase, ref int n, int s, int cdf, int nsyms, Edge edge = Edge.None)
+    {
+        n++;
+        sym[slotBase + n] = NamedEntry(s, cdf, nsyms) | ((int)edge << 23);
+    }
+
+    /// <summary>The entry <see cref="Named"/> appends.</summary>
+    public static int NamedEntry(int s, int cdf, int nsyms) => NamedFlag | cdf | (s << 14) | (nsyms << 18);
+
+    /// <summary>The entry of one run of 1 to <see cref="MaxRunBits"/> raw bits.</summary>
+    public static int BitsEntry(int bits, int count) => unchecked((int)0x80000000) | (count << 24) | bits;
+
     /// <summary>
     /// Append <paramref name="count"/> raw bits of <paramref name="value"/> (most significant first, what
     /// <see cref="Av1RangeEncoderGpu.EncodeBits"/> takes), in runs of at most <see cref="MaxRunBits"/>.
@@ -87,8 +128,64 @@ public static class Av1SymbolStreamGpu
             int shift = count - take;
             int bits = (int)((value >> shift) & ((1u << take) - 1u));
             n++;
-            sym[slotBase + n] = unchecked((int)0x80000000) | (take << 24) | bits;
+            sym[slotBase + n] = BitsEntry(bits, take);
             count = shift;
+        }
+    }
+
+    private static int Probability(ArrayView<int> ctx, int at, int s) => (s > 0 ? ctx[at + s - 1] : Av1RangeEncoderGpu.CdfProbTop) - ctx[at + s];
+
+    /// <summary>
+    /// Code one raw or <see cref="Named"/> entry with the CDFs at <paramref name="ctxAt"/> of <paramref name="ctx"/>; <paramref name="update"/> 1: the
+    /// symbol's CDF then adapts as the decoder's does (Decoder.Av1SymbolGpu.ReadSymbol). One call of the coder for every kind of entry: shader compilers
+    /// inline each.
+    /// </summary>
+    public static void Encode(ref Av1RangeEncoderGpuState re, ArrayView<byte> outBuf, int entry, ArrayView<int> ctx, int ctxAt, int update)
+    {
+        bool raw = entry < 0;
+        int left = raw ? (entry >> 24) & 31 : 1;
+        while (left > 0)
+        {
+            left--;
+            int below, at, units;   // the inverse CDF below the symbol and at it, and the symbols after it
+            if (raw)
+            {
+                // a bit of probability one half: symbol 0 or 1 of the CDF { 16384, 0 }
+                int bit = (entry >> left) & 1;
+                below = bit != 0 ? 16384 : Av1RangeEncoderGpu.CdfProbTop;
+                at = bit != 0 ? 0 : 16384;
+                units = 1 - bit;
+            }
+            else
+            {
+                int cdf = ctxAt + (entry & 0x3FFF), s = (entry >> 14) & 15, nsyms = (entry >> 18) & 31, edge = (entry >> 23) & 3;
+                if (edge != 0)
+                {
+                    // the split's part of both choices: SPLIT 3, HORZ_A 4, VERT_A 6, and VERT 2, VERT_B 7, VERT_4 9 or HORZ 1, HORZ_B 5, HORZ_4 8
+                    int own = edge == (int)Edge.SplitOrHorizontal ? 1 : 0;
+                    below = Probability(ctx, cdf, 3) + Probability(ctx, cdf, 4) + Probability(ctx, cdf, 6)
+                        + Probability(ctx, cdf, 1 + own) + Probability(ctx, cdf, 5 + own * 2) + Probability(ctx, cdf, 8 + own);
+                    at = 0;
+                    units = 0;
+                }
+                else
+                {
+                    below = s > 0 ? ctx[cdf + s - 1] : Av1RangeEncoderGpu.CdfProbTop;
+                    at = ctx[cdf + s];
+                    units = nsyms - 1 - s;
+                    if (update != 0)
+                    {
+                        int count = ctx[cdf + nsyms], rate = 4 + (count >> 4) + (nsyms > 3 ? 1 : 0);
+                        for (int i = 0; i < nsyms - 1; i++)
+                        {
+                            int p = ctx[cdf + i];
+                            ctx[cdf + i] = i < s ? p + ((32768 - p) >> rate) : p - (p >> rate);
+                        }
+                        if (count < 32) ctx[cdf + nsyms] = count + 1;
+                    }
+                }
+            }
+            Av1RangeEncoderGpu.EncodeShifted(ref re, outBuf, (uint)(below >> Av1RangeEncoderGpu.EcProbShift), (uint)(at >> Av1RangeEncoderGpu.EcProbShift), (uint)units);
         }
     }
 

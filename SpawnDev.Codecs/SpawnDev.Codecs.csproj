@@ -30,12 +30,18 @@
 		<IsPackable>true</IsPackable>
 		<LangVersion>latest</LangVersion>
 		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+		<!-- Trim safe, enforced as in SpawnDev.ILGPU: the trim analyzer runs on every build, and any trim (IL2xxx) warning fails it. Not IsAotCompatible: ILGPU
+		     compiles kernels from their IL, which an app compiled to native code does not have (Blazor's AOT keeps it). -->
+		<IsTrimmable>true</IsTrimmable>
+		<WarningsAsErrors>$(WarningsAsErrors);IL2026;IL2046;IL2057;IL2060;IL2062;IL2065;IL2067;IL2069;IL2070;IL2072;IL2073;IL2074;IL2075;IL2076;IL2077;IL2078;IL2080;IL2087;IL2088;IL2089;IL2090;IL2091;IL2092;IL2093;IL2094;IL2095;IL2106;IL2111;IL2112;IL2113;IL2114</WarningsAsErrors>
 	</PropertyGroup>
 
 	<ItemGroup>
 		<EmbeddedResource Include="Images\WebP\Lossless\Data\ucrt_fastslog2_exceptions.bin" LogicalName="SpawnDev.Codecs.Vp8lCrtExceptions" />
+		<EmbeddedResource Include="Images\Texture\RgbcxTables.bin" LogicalName="SpawnDev.Codecs.RgbcxTables" />
 		<EmbeddedResource Include="Video\Av1\Decoder\Av1DefaultContext.bin" LogicalName="SpawnDev.Codecs.Av1DefaultContext" />
 		<EmbeddedResource Include="Video\Av1\Decoder\Av1Tables.bin.gz" LogicalName="SpawnDev.Codecs.Av1Tables" WithCulture="false" /><!-- ".bin" would read as a culture -->
+		<EmbeddedResource Include="Audio\Vorbis\Encoder\VorbisEncoderTables.bin.gz" LogicalName="SpawnDev.Codecs.VorbisEncoderTables" WithCulture="false" />
 		<None Include="..\LICENSE.txt" Pack="true" PackagePath="\" />
 		<None Include="Assets\icon-128.png" Pack="true" PackagePath="\" />
 		<!-- Third-party notices travel with the package (BSD-3-Clause clause 2: binary redistributions reproduce the notice). -->
@@ -45,8 +51,8 @@
 	</ItemGroup>
 
 	<ItemGroup>
-	  <PackageReference Include="SpawnDev.ILGPU" Version="5.4.96-local.3" />
-	  <PackageReference Include="SpawnDev.EBML" Version="3.0.1" />
+	  <PackageReference Include="SpawnDev.ILGPU" Version="5.4.96" />
+	  <PackageReference Include="SpawnDev.EBML" Version="3.1.1" />
 	  <!-- ZERO external dependencies past this line. The CPU reference Opus
 	       encoder + decoder (which use Concentus) live in
 	       SpawnDev.Codecs.References. SpawnDev.Codecs itself ships only

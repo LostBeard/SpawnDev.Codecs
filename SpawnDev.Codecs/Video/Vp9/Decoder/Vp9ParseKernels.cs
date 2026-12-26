@@ -29,6 +29,21 @@ internal static class Vp9PArg
         DqStride = 109, DqU = 110, DqV = 111, StatusOffset = 112, SsX = 113, SsY = 114, BitDepth = 115,
         TileBuf = 128;
     public const int Count = TileBuf + 2 * 4 * 64;
+
+    /// <summary>The arguments of a frame's segments.</summary>
+    public static void SetSegments(int[] a, Vp9SegmentationInfo seg)
+    {
+        a[SegEnabled] = seg.Enabled ? 1 : 0;
+        a[SegUpdateMap] = seg.UpdateMap ? 1 : 0;
+        a[SegTemporal] = seg.TemporalUpdate ? 1 : 0;
+        for (int i = 0; i < 7; i++) a[SegTree + i] = seg.TreeProbs[i];
+        for (int i = 0; i < 3; i++) a[SegPred + i] = seg.PredProbs[i];
+        for (int s = 0; s < 8; s++)
+        {
+            a[SegMask + s] = seg.FeatureMask[s];
+            for (int f = 0; f < 4; f++) a[SegData + s * 4 + f] = seg.FeatureData[s, f];
+        }
+    }
 }
 
 /// <summary>Buffer layouts of the parse kernel.</summary>
@@ -149,7 +164,7 @@ internal static partial class Vp9ParseKernels
     internal const int Block8x8 = 3, Block64x64 = 12;
     private const int PartitionNone = 0, PartitionHorz = 1, PartitionVert = 2, PartitionSplit = 3;
     internal const int DcPred = 0, NearestMv = 10, NearMv = 11, ZeroMv = 12, NewMv = 13;
-    private const int SegLvlAltQ = 0, SegLvlRefFrame = 2, SegLvlSkip = 3;
+    internal const int SegLvlAltQ = 0, SegLvlAltLf = 1, SegLvlRefFrame = 2, SegLvlSkip = 3;
     private const int TxModeSelect = 4;
     private const int MvUpp = (1 << 14) - 1, MvLow = -(1 << 14);
     private const int MvBorder = 16 << 3;
@@ -219,7 +234,7 @@ internal static partial class Vp9ParseKernels
     internal static int MvCol(int mv) => mv >> 16;
     internal static int PackMv(int row, int col) => (row & 0xFFFF) | (col << 16);
 
-    private static bool SegFeatureActive(ArrayView<int> a, int segId, int feature) =>
+    internal static bool SegFeatureActive(ArrayView<int> a, int segId, int feature) =>
         a[Vp9PArg.SegEnabled] != 0 & (a[Vp9PArg.SegMask + segId] & (1 << feature)) != 0;   // & not &&: see ReadSegmentId
 
     private static int SegData(ArrayView<int> a, int segId, int feature) => a[Vp9PArg.SegData + segId * 4 + feature];
@@ -328,7 +343,7 @@ internal static partial class Vp9ParseKernels
         mi[rec * Vp9Mi.Stride + Vp9Mi.SbType] < Block8x8 ? mi[rec * Vp9Mi.Stride + Vp9Mi.BmiMode + block] : mi[rec * Vp9Mi.Stride + Vp9Mi.Mode];
 
     /// <summary>Key frame y mode probabilities: vp9_kf_y_mode_prob[above][left] (vp9_above_block_mode / vp9_left_block_mode).</summary>
-    private static int KfYModeProbs(ArrayView<int> mi, int rec, int above, int left, int block)
+    internal static int KfYModeProbs(ArrayView<int> mi, int rec, int above, int left, int block)
     {
         int aboveMode, leftMode;
         if (block == 0 || block == 1)

@@ -72,6 +72,9 @@ public static partial class DeflateGpu
     /// <summary>Tokens (or stored bytes) one <see cref="EmitStep"/> launch writes at most.</summary>
     public const int EmitChunk = 4096;
 
+    /// <summary>Symbols a block can use: literals, end of block and match lengths; match distances. (The tables below have room for the format's 288 and 32.)</summary>
+    private const int LitSymbols = 286, DistSymbols = 30;
+
     // ---- tail scratch layout (ints), after the hash heads, prev chain and token array ----
     private const int LitFreqOff = 0;        // [288]
     private const int DistFreqOff = 288;     // [32]
@@ -94,7 +97,7 @@ public static partial class DeflateGpu
     // Slots of the resumable block state (relative to the tail's StateOff).
     private const int StPos = 0, StTokens = 1, StPendLen = 2, StPendDist = 3, StExtra = 4, StPhase = 5, StSeq = 6,
         StCursor = 7, StAcc = 8, StCount = 9, StWPos = 10, StOverflow = 11, StOutLen = 12, StWEnd = 13,
-        StHlit = 14, StHdist = 15, StHclen = 16, StGdStored = 17;
+        StHlit = 14, StHdist = 15, StHclen = 16;
     // Block phases: parsing, parsed (codes not built yet), emitting tokens, emitting stored bytes, done.
     private const int PhaseParse = 0, PhaseParsed = 1, PhaseEmitTokens = 2, PhaseEmitStored = 3, PhaseDone = 4;
 
@@ -152,7 +155,7 @@ public static partial class DeflateGpu
     }
 
     /// <summary>Length symbol (257..285) of match length 3..258; extra bits / value via the two helpers.</summary>
-    private static int LengthSymbol(int length)
+    internal static int LengthSymbol(int length)
     {
         int l = length - 3;
         int sym;
@@ -172,7 +175,7 @@ public static partial class DeflateGpu
         return sym;
     }
 
-    private static int LengthExtraBits(int length)
+    internal static int LengthExtraBits(int length)
     {
         int l = length - 3;
         int e = 0;
@@ -181,7 +184,7 @@ public static partial class DeflateGpu
         return e;
     }
 
-    private static int LengthExtraValue(int length)
+    internal static int LengthExtraValue(int length)
     {
         int l = length - 3;
         int v = 0;
@@ -194,7 +197,7 @@ public static partial class DeflateGpu
         return v;
     }
 
-    private static int DistSymbol(int dist)
+    internal static int DistSymbol(int dist)
     {
         int x = dist - 1;
         int sym;
@@ -210,7 +213,7 @@ public static partial class DeflateGpu
         return sym;
     }
 
-    private static int DistExtraBits(int dist)
+    internal static int DistExtraBits(int dist)
     {
         int x = dist - 1;
         int e = 0;
@@ -218,7 +221,7 @@ public static partial class DeflateGpu
         return e;
     }
 
-    private static int DistExtraValue(int dist)
+    internal static int DistExtraValue(int dist)
     {
         int x = dist - 1;
         int v = 0;
@@ -230,7 +233,7 @@ public static partial class DeflateGpu
         return v;
     }
 
-    private static uint ReverseBits(uint code, int length)
+    internal static uint ReverseBits(uint code, int length)
     {
         uint r = 0;
         for (int i = 0; i < length; i++)
@@ -683,16 +686,16 @@ public static partial class DeflateGpu
         s[tail + LitFreqOff + 256] = 1;
 
         // ---- code lengths ----
-        BuildLengths(s, tail + LitFreqOff, 286, 15, tail + LitLenOff, tail);
-        BuildLengths(s, tail + DistFreqOff, 30, 15, tail + DistLenOff, tail);
-        hlit = 286;
+        BuildLengths(s, tail + LitFreqOff, LitSymbols, 15, tail + LitLenOff, tail);
+        BuildLengths(s, tail + DistFreqOff, DistSymbols, 15, tail + DistLenOff, tail);
+        hlit = LitSymbols;
         bool trimLit = (hlit > 257) & (s[tail + LitLenOff + hlit - 1] == 0);
         while (trimLit)
         {
             hlit--;
             trimLit = (hlit > 257) & (s[tail + LitLenOff + hlit - 1] == 0);
         }
-        hdist = 30;
+        hdist = DistSymbols;
         bool trimDist = (hdist > 1) & (s[tail + DistLenOff + hdist - 1] == 0);
         while (trimDist)
         {
@@ -778,8 +781,9 @@ public static partial class DeflateGpu
             trimCl = (hclen > 4) & (s[tail + ClLenOff + InflateGpu.CodeLengthOrder(hclen - 1)] == 0);
         }
 
-        AssignCodes(s, tail + LitLenOff, 288, tail + LitCodeOff, tail);
-        AssignCodes(s, tail + DistLenOff, 32, tail + DistCodeOff, tail);
+        // exactly the symbols whose lengths BuildLengths wrote: a length from old memory would index the counters and count a loop's rounds
+        AssignCodes(s, tail + LitLenOff, LitSymbols, tail + LitCodeOff, tail);
+        AssignCodes(s, tail + DistLenOff, DistSymbols, tail + DistCodeOff, tail);
         AssignCodes(s, tail + ClLenOff, 19, tail + ClCodeOff, tail);
 
         // ---- exact dynamic-block size in bits ----
@@ -789,9 +793,9 @@ public static partial class DeflateGpu
             int packed = s[tail + ClSeqOff + i];
             dynBits += s[tail + ClLenOff + (packed & 31)] + ((packed >> 12) & 7);
         }
-        for (int sym = 0; sym < 286; sym++)
+        for (int sym = 0; sym < LitSymbols; sym++)
             dynBits += (long)s[tail + LitFreqOff + sym] * s[tail + LitLenOff + sym];
-        for (int sym = 0; sym < 30; sym++)
+        for (int sym = 0; sym < DistSymbols; sym++)
             dynBits += (long)s[tail + DistFreqOff + sym] * s[tail + DistLenOff + sym];
         dynBits += extraBits;
         s[st + StHlit] = hlit;

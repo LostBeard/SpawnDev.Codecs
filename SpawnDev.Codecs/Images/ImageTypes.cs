@@ -16,7 +16,7 @@ public enum ImageFormat
     Unknown = 0,
     /// <summary>Portable Network Graphics (including APNG).</summary>
     Png,
-    /// <summary>JPEG (baseline, extended sequential, progressive).</summary>
+    /// <summary>JPEG (baseline, extended sequential, progressive, lossless; Huffman or arithmetic coding).</summary>
     Jpeg,
     /// <summary>WebP (lossy, lossless, alpha, animated).</summary>
     WebP,
@@ -26,6 +26,8 @@ public enum ImageFormat
     Bmp,
     /// <summary>AVIF (AV1 still / sequence in an ISO-BMFF container).</summary>
     Avif,
+    /// <summary>Photoshop document (PSD, and PSB: large documents).</summary>
+    Psd,
 }
 
 /// <summary>Layout of a decoded / to-be-encoded pixel buffer.</summary>
@@ -42,7 +44,7 @@ public enum PixelFormat
 /// <param name="Width">Width in pixels (of the first frame / the canvas).</param>
 /// <param name="Height">Height in pixels.</param>
 /// <param name="HasAlpha">True when the file can carry transparency (alpha channel, palette alpha, colour key).</param>
-/// <param name="BitDepth">Bits per channel in the file (1, 2, 4, 8, 16).</param>
+/// <param name="BitDepth">Bits per channel in the file (1 to 16).</param>
 /// <param name="FrameCount">1 for a still image; the number of frames for an animation.</param>
 /// <param name="Orientation">EXIF orientation 1..8 (1 = upright). Decoders do NOT apply it unless asked.</param>
 /// <param name="IsInterlaced">PNG Adam7 / progressive JPEG / interlaced GIF.</param>
@@ -136,7 +138,7 @@ public sealed class ImageDecodeException : Exception
 public static class ImageFormatDetector
 {
     /// <summary>Minimum number of leading bytes needed to recognise every supported format.</summary>
-    public const int SniffLength = 32;
+    public const int SniffLength = 64;
 
     /// <summary>Returns the format whose magic number <paramref name="head"/> starts with, or <see cref="ImageFormat.Unknown"/>.</summary>
     public static ImageFormat Detect(ReadOnlySpan<byte> head)
@@ -152,18 +154,21 @@ public static class ImageFormatDetector
         if (head.Length >= 6 && head[0] == 'G' && head[1] == 'I' && head[2] == 'F' && head[3] == '8'
             && (head[4] == '7' || head[4] == '9') && head[5] == 'a')
             return ImageFormat.Gif;
-        if (head.Length >= 2 && head[0] == 'B' && head[1] == 'M')
+        if (head.Length >= 2 && head[0] == 'B' && head[1] == 'M' || head.Length >= 16 && head[0] == 'B' && head[1] == 'A' && head[14] == 'B' && head[15] == 'M')   // (an array of OS/2 bitmaps)
             return ImageFormat.Bmp;
         if (head.Length >= 12 && head[4] == 'f' && head[5] == 't' && head[6] == 'y' && head[7] == 'p'
-            && IsAvifBrand(head.Slice(8)))
+            && IsAvifBrand(head.Slice(8, Math.Max(0, Math.Min(head.Length, head[0] == 0 && head[1] == 0 ? head[2] << 8 | head[3] : 0) - 8))))
             return ImageFormat.Avif;
+        if (head.Length >= 6 && head[0] == '8' && head[1] == 'B' && head[2] == 'P' && head[3] == 'S' && head[4] == 0 && head[5] is 1 or 2)
+            return ImageFormat.Psd;
         return ImageFormat.Unknown;
     }
 
     private static bool IsAvifBrand(ReadOnlySpan<byte> brandAndCompat)
     {
-        // Major brand "avif" / "avis"; compatible brands are scanned by the AVIF decoder itself.
-        return brandAndCompat.Length >= 4 && brandAndCompat[0] == 'a' && brandAndCompat[1] == 'v'
-            && brandAndCompat[2] == 'i' && (brandAndCompat[3] == 'f' || brandAndCompat[3] == 's');
+        // The major brand is "avif" or "avis", or it is a general one ("mif1", "miaf" ...) and a compatible brand says it (the minor version is between them).
+        for (int i = 0; i + 4 <= brandAndCompat.Length; i += i == 0 ? 8 : 4)
+            if (brandAndCompat[i] == 'a' && brandAndCompat[i + 1] == 'v' && brandAndCompat[i + 2] == 'i' && (brandAndCompat[i + 3] == 'f' || brandAndCompat[i + 3] == 's')) return true;
+        return false;
     }
 }

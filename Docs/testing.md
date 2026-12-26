@@ -62,20 +62,29 @@ assembly):
 |--------|--------|----------|
 | `scripts/images/make_png_fixtures.py` | hand-written PNG writer, truth = the source samples | `TestData/Png` |
 | `scripts/images/make_jpeg_fixtures.py` | Pillow (libjpeg-turbo) | `TestData/Jpeg` |
+| `scripts/images/make_jpeg_deep_fixtures.py`, `make_jpeg_encoder_fixtures.py` | libjpeg-turbo 3.2.2 (TurboJPEG, cjpeg) | `TestData/Jpeg/deep_*`, `TestData/JpegEnc` |
+| `scripts/images/make_jpeg_meta_fixtures.py` | Pillow | `TestData/JpegMeta` |
 | `scripts/images/make_webp_fixtures.py`, `make_webp_lossy_decode_fixtures.py` | libwebp (Pillow) | `TestData/WebP`, `TestData/WebPLossy` |
 | `scripts/images/make_webp_lossy_encode_fixtures.py`, `make_webp_lossy_alpha_fixtures.py` | libwebp's own imported planes and files | `TestData/WebPLossyEnc`, `TestData/WebPLossyAlpha` |
 | `scripts/images/make_vp8_lossy_fixtures.py` | ffmpeg / libvpx | `TestData/Vp8Lossy` |
 | `scripts/images/make_gif_fixtures.py`, `make_gif_encoder_fixtures.py`, `make_bmp_fixtures.py` | Pillow | `TestData/Gif`, `GifEnc`, `Bmp` |
 | `scripts/audio/make_vorbis_fixtures.py` | libvorbis encode, libsndfile decode | `TestData/Vorbis` |
+| `scripts/audio/make_vorbis_encoder_fixtures.py`, `vorbisref/` | libvorbis 1.3.7 (built from source with `vorbisref/build.bat`) | `TestData/VorbisEnc` |
 | `scripts/audio/make_opus_fixtures.py`, `make_opus_encoder_fixtures.py` | libopus 1.5.2 (fixed point, built from source) | `TestData/Opus`, `TestData/OpusEnc` |
 | `scripts/audio/make_flac_decoder_fixtures.py`, `make_flac_encoder_fixtures.py`, `flac_decode.py` | FFmpeg and libFLAC | `TestData/FlacDec`, `TestData/FlacEnc` |
 | `scripts/audio/make_mp3_decoder_fixtures.py`, `minimp3_ref.c` | minimp3 | `TestData/Mp3Dec` |
+| `scripts/audio/make_opus_channel_file_cases.py` | libopus 1.5.2 (fixed point, built from source) | the table in `CodecsTestBase.OpusFileChannelsTests.cs` |
 | `scripts/audio/make_ogg_opus_fixtures.py`, `make_ogg_opus_layout_fixtures.py` | the ffmpeg binary, as a black box | `TestData/OggOpus`, `TestData/OggOpusLayout` |
+| `scripts/audio/make_sound_file_fixtures.py` | the ffmpeg binary, as a black box, and the formats' specifications where it departs from them | `TestData/SoundFiles` |
 | `scripts/images/make_webp_anim_lossy_fixtures.py` | Pillow 13 / libwebp 1.6.0 | `TestData/WebPAnimLossy` |
 | `scripts/video/make_webm_mux_fixtures.py`, `make_mp4_mux_fixtures.py` | `ffmpeg -c copy -fflags +bitexact` | `TestData/WebMMux`, `TestData/Mp4Mux` |
 | `scripts/video/libvpx_ref`, `make_vp9_header_fixtures.py` | libvpx v1.17.0 built from source with stage hooks | VP9 decoder oracle |
 | `scripts/video/make_loadvideo_rgb_fixtures.py` | ComfyUI's LoadVideo, run as a black box | `TestData/LoadVideo`, `TestData/Yuv420Rgb16` |
-| `scripts/compression/*`, `scripts/texture/*` | c-blosc / numcodecs, liblz4, snap, Microsoft's GDeflate, texture2ddecoder, etcpak, bc7enc | compression and BCn fixtures |
+| `scripts/compression/*`, `scripts/texture/*` | c-blosc / numcodecs, liblz4, snap, Microsoft's GDeflate, texture2ddecoder, etcpak, bc7enc, bc7e, rgbcx, bc7enc_rdo's rate-distortion pass, DirectXTex's texconv, Pillow | compression and BCn fixtures |
+
+`JpegDecoderGpu_ManyThreads_*` hold the decoding of JPEGs without restart markers on many threads to the same decoder with one thread a scan (every fixture in very small parts,
+larger pictures, damaged files); `JpegDecoderGpu_ManyThreads_Times` measures both with `CODECS_BENCH=1`. `JpegEncoderGpu_ManyThreads_*` do the same for the encoder: every
+Huffman coded reference file of libjpeg-turbo and Pillow, however small, with one block a thread, and larger pictures against one thread a restart segment.
 
 Some tests call Pillow at run time on files this library wrote (does libwebp / libjpeg / Pillow decode **our** output to
 the same pixels?). They need a Python with Pillow and numpy:

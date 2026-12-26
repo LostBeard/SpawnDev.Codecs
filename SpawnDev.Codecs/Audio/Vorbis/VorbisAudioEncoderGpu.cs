@@ -29,6 +29,7 @@ namespace SpawnDev.Codecs.Audio.Vorbis;
 /// V1 GPU Vorbis audio encoder. Per-packet encode runs entirely on
 /// the accelerator; setup + Ogg framing run on host (metadata only).
 /// </summary>
+[Obsolete("The first Vorbis encoder: mono, one block size, no psychoacoustics. Use OggVorbisEncoder for files or VorbisEncoderGpu for packets.")]
 public sealed class VorbisAudioEncoderGpu : IDisposable
 {
     private readonly Accelerator _accelerator;

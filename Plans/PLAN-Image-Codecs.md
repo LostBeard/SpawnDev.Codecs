@@ -8,12 +8,12 @@ today leans on a browser canvas or a native library.
 
 | Format | Decode | Encode | Notes |
 |---|---|---|---|
-| PNG / APNG | done (default image) | PNG encode (deflate compressor on the accelerator) | tEXt/iTXt/zTXt/eXIf metadata read + write; APNG frames |
-| JPEG | baseline + extended sequential + progressive, all samplings, restart markers, Adobe CMYK/YCCK | baseline (+ optional progressive) | EXIF orientation reported, optionally applied |
+| PNG / APNG | done (frames since 2026-12-23) | PNG encode (deflate compressor on the accelerator) | tEXt/iTXt/zTXt/eXIf metadata read + write; APNG frames |
+| JPEG | baseline + extended sequential + progressive + lossless, Huffman and arithmetic, 8 / 12 (lossless 2 to 16) bits, all samplings, restart markers, Adobe CMYK/YCCK | the same (hierarchical and lossless-arithmetic files excepted) | EXIF orientation reported, optionally applied |
 | WebP | VP8L lossless, VP8 lossy (+ALPH), VP8X container, animation | VP8L lossless, VP8 lossy (reuses `Vp8KeyframeEncoderGpu` bitstream) | EXIF/XMP/ICCP chunks |
 | GIF | LZW, interlace, transparency, animation | LZW, palette quantization (on the accelerator), animation | |
 | BMP | 1/4/8/16/24/32 bpp, RLE4/RLE8, bitfields | 24/32 bpp | |
-| AVIF | needs a spec-complete AV1 intra decoder (CDEF, loop restoration, all intra tools) | via `Av1KeyframeEncoderGpu` | LAST; depends on the AV1 decoder work |
+| AVIF | `AvifDecoderGpu` (right on Velocity 2026-12-24, GPUs to come): stills, grids, layers, sequences, alpha, 8 to 12 bits, every chroma format; exact conversion | `AvifEncoderGpu` (right on Velocity 2026-12-24, GPUs to come): stills and animations, 4:2:0 or 4:0:0 with 8 bits, alpha, metadata | encoder: 4:4:4, 10 and 12 bits, lossless (all need the AV1 encoder), grids, bytes against libavif's |
 | HEIC/HEIF (HEVC) | **out of scope** | **out of scope** | patent-encumbered, same as H.264/H.265 |
 
 ## The rules (non-negotiable; see AGENTS.md and this repo's CLAUDE.md)

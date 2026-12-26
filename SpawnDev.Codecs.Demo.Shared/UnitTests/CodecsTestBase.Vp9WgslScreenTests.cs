@@ -19,7 +19,8 @@ namespace SpawnDev.Codecs.Demo.Shared.UnitTests;
 
 public abstract partial class CodecsTestBase
 {
-    // (class, kernel method, WGSL character budget), each today's size + 10%. Re-measured 2026-11-25 on SpawnDev.ILGPU 5.4.49
+    // (class, kernel method, WGSL character budget), each today's size + 10%. VP9's re-measured 2026-12-25 on SpawnDev.ILGPU 5.4.97: InterResidualKernel +18%, IntraWave, Adapt and MaskKernel
+    // +9%, CompressedHeaderKernel -29%, the code of all of them unchanged. Before: 2026-11-25 on SpawnDev.ILGPU 5.4.49
     // (VP9_WGSL_PRINT=1). Its optimizer order (5.4.46+) grew three: FrameInitKernel 22.5k -> 30.9k chars (+41%),
     // CompressedHeaderKernel +5%, PackPlanesKernel +4%. FrameInitKernel and the lossy encoder's refresh kernel (the other helper
     // that grew) run no faster or slower for it (nsys, RTX 4070, 2026-11-24); Data owns the growth and keeps the order, which
@@ -46,23 +47,23 @@ public abstract partial class CodecsTestBase
 
     private static readonly (Type Owner, string Kernel, long Budget)[] Vp9WgslKernels =
     {
-        (typeof(Vp9CompressedHeaderKernels), "CopyContextKernel", 3654),
-        (typeof(Vp9CompressedHeaderKernels), "CompressedHeaderKernel", 498092),
-        (typeof(Vp9ParseKernels), "ParseKernel", 564875),
-        (typeof(Vp9ReconKernels), "InterPredictKernel", 296954),
-        (typeof(Vp9ReconKernels), "InterResidualKernel", 550611),
-        (typeof(Vp9ReconKernels), "IntraWaveKernel", 776724),
-        (typeof(Vp9LoopFilterKernels), "FrameInitKernel", 34001),
-        (typeof(Vp9LoopFilterKernels), "WavefrontKernel", 593986),
+        (typeof(Vp9CompressedHeaderKernels), "CopyContextKernel", 3660),
+        (typeof(Vp9CompressedHeaderKernels), "CompressedHeaderKernel", 356086),
+        (typeof(Vp9ParseKernels), "ParseKernel", 572536),
+        (typeof(Vp9ReconKernels), "InterPredictKernel", 302471),
+        (typeof(Vp9ReconKernels), "InterResidualKernel", 650908),
+        (typeof(Vp9ReconKernels), "IntraWaveKernel", 850840),
+        (typeof(Vp9LoopFilterKernels), "FrameInitKernel", 33951),
+        (typeof(Vp9LoopFilterKernels), "WavefrontKernel", 620582),
         // profiles 2 / 3 (2026-12-15): the high-bit-depth instantiations (IVp9Bits = Vp9Bits16), loaded by the first frame above 8 bits
-        (typeof(Vp9ReconKernels), "IntraWaveKernel#hbd", 859575),
-        (typeof(Vp9ReconKernels), "InterResidualKernel#hbd", 491360),
-        (typeof(Vp9ReconKernels), "InterPredictKernel#hbd", 342061),
-        (typeof(Vp9LoopFilterKernels), "WavefrontKernel#hbd", 914503),
-        (typeof(Vp9LoopFilterKernels), "MaskKernel", 207478),   // 2026-11-15: the masks moved out of WavefrontKernel (754k -> 561k); 11-16: + the horizontal-edge plan (161k -> 195k, Wavefront 561k -> 548k)
-        (typeof(Vp9AdaptKernels), "SumCountsKernel", 3499),
-        (typeof(Vp9AdaptKernels), "AdaptKernel", 344954),
-        (typeof(Vp9OutputKernels), "PackPlanesKernel", 20485),
+        (typeof(Vp9ReconKernels), "IntraWaveKernel#hbd", 864607),
+        (typeof(Vp9ReconKernels), "InterResidualKernel#hbd", 540186),
+        (typeof(Vp9ReconKernels), "InterPredictKernel#hbd", 345395),
+        (typeof(Vp9LoopFilterKernels), "WavefrontKernel#hbd", 915873),
+        (typeof(Vp9LoopFilterKernels), "MaskKernel", 225494),   // 2026-11-15: the masks moved out of WavefrontKernel (754k -> 561k); 11-16: + the horizontal-edge plan (161k -> 195k, Wavefront 561k -> 548k)
+        (typeof(Vp9AdaptKernels), "SumCountsKernel", 3505),
+        (typeof(Vp9AdaptKernels), "AdaptKernel", 374673),
+        (typeof(Vp9OutputKernels), "PackPlanesKernel", 20858),
     };
 
     [TestMethod(Timeout = 1800000, Category = "CpuOnly")]

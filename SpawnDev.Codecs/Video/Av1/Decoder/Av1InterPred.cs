@@ -30,6 +30,19 @@ internal static class Av1InterPred
     private static int T(ArrayView<int> tab, int table, int i) => tab[table + i];
     private static int MiAt(ArrayView<int> st, int r, int c) => (r * st[Av1FrameMeta.MiStride] + c) * Av1Mi.Stride;
     private static int Round(int v, int n) => (v + ((1 << n) >> 1)) >> n;
+    /// <summary>COMPOUND_AVERAGE: a block's sample from the sum of its two references' (<see cref="PredictTranslation"/> with compound). Twice the one of them: what it would be alone.</summary>
+    internal static int Average(int sum, int bd) => Mean(sum >> 1, bd);
+
+    /// <summary>COMPOUND_DISTWTD: the same from the sum of the two samples, each times its share of 16 (<see cref="DistWeights"/>); with 8 and 8 it is <see cref="Average"/>.</summary>
+    internal static int Weighted(int sum, int bd) => Mean(sum >> 4, bd);
+
+    private static int Mean(int mean, int bd)
+    {
+        ConvRounds(bd, true, out int r0, out int r1);
+        int offsetBits = bd + 2 * FilterBits - r0;
+        return Clip(Round(mean - (1 << (offsetBits - r1)) - (1 << (offsetBits - r1 - 1)), 2 * FilterBits - r0 - r1), bd);
+    }
+
     private static int Clip(int v, int bd) { int max = (1 << bd) - 1; return v < 0 ? 0 : (v > max ? max : v); }
     private static int Abs(int v) => v < 0 ? -v : v;
 
@@ -318,7 +331,7 @@ internal static class Av1InterPred
     }
 
     /// <summary>av1_dist_wtd_comp_weight_assign (compound_idx 0): the forward / backward weights.</summary>
-    private static void DistWeights(ArrayView<int> st, ArrayView<int> tab, int rf0, int rf1, out int fwd, out int bck)
+    internal static void DistWeights(ArrayView<int> st, ArrayView<int> tab, int rf0, int rf1, out int fwd, out int bck)
     {
         int cur = st[Av1FrameMeta.CurOrderHint];
         int bckIdx = st[Av1FrameMeta.RefOrderHint + rf0], fwdIdx = st[Av1FrameMeta.RefOrderHint + rf1];

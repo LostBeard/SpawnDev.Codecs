@@ -1,6 +1,6 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// MP4 (ISO BMFF) muxer for AV1 video and Opus audio: frames packets an encoder already produced into a caller's Stream.
+// MP4 (ISO BMFF) muxer for AV1, VP9 and VP8 video and Opus, FLAC and MP3 audio: frames packets an encoder already produced into a caller's Stream.
 // Written from the public specifications (ISO/IEC 14496-12, the AV1 ISOBMFF binding, Opus in ISOBMFF) and the layout the
 // ffmpeg command line tool writes with -fflags +bitexact, observed as a black box on the fixtures in
 // SpawnDev.Codecs.Demo.Shared/TestData/Mp4Mux (scripts/video/make_mp4_mux_fixtures.py). Host-side container work only.
@@ -12,7 +12,8 @@
 // Packets go into mdat in decode-time order across tracks (ties: the lower track); each run of one track's packets is a
 // chunk. btrt: buffer 0, max = avg = floor(bits * timescale / media duration). Opus: timescale 48000, the pre-skip as
 // negative decode times and the edit list's media time; roll distance -(80 ms / packet duration), the first packets
-// that cannot pre-roll in sample group 0.
+// that cannot pre-roll in sample group 0. FLAC and MP3 (sample entries fLaC with dfLa, mp4a with esds): the sample rate as
+// timescale, MP3's delay as negative decode times too.
 // Payloads by reference (internal, WriteFrameExternal): a packet's payload may be a host prefix plus bytes that stay in an
 // accelerator buffer; the output must then be a seekable IExternalPayloadSink (DeviceFileLayout), and the file is
 // identical to the one the same bytes written as a span give.
@@ -28,6 +29,8 @@ public sealed record Mp4Av1Track
 {
     /// <summary>The AV1CodecConfigurationRecord (av1C body: marker / version byte onwards, config OBUs included).</summary>
     public required byte[] Av1C { get; init; }
+    /// <summary>The colours to name in the sample entry (a colr box; matrix 0, R, G and B themselves, is of full range, the others of studio range), as the stream itself may. Null: none.</summary>
+    public SpawnDev.Codecs.Video.VideoColors? Colors { get; init; }
     /// <summary>Picture width.</summary>
     public required int Width { get; init; }
     /// <summary>Picture height.</summary>
@@ -36,6 +39,8 @@ public sealed record Mp4Av1Track
     public required int Timescale { get; init; }
     /// <summary>Pixel aspect ratio (pasp: horizontal spacing, vertical spacing).</summary>
     public (int H, int V) PixelAspect { get; init; } = (1, 1);
+    /// <summary>The size to show the picture at, for the track header (tkhd): needed when it is not just the picture's height and the width by <see cref="PixelAspect"/> (null: that).</summary>
+    public (int Width, int Height)? DisplaySize { get; init; }
 }
 
 /// <summary>
@@ -68,6 +73,10 @@ public sealed record Mp4Vp9Track
     public int TransferCharacteristics { get; init; } = 2;
     /// <summary>ISO/IEC 23091-2 matrix coefficients (2 = unspecified).</summary>
     public int MatrixCoefficients { get; init; } = 2;
+    /// <summary>Pixel aspect ratio (horizontal spacing, vertical spacing): a pasp box when it is not 1:1.</summary>
+    public (int H, int V) PixelAspect { get; init; } = (1, 1);
+    /// <summary>The size to show the picture at, for the track header (tkhd): needed when it is not just the picture's height and the width by <see cref="PixelAspect"/> (null: that).</summary>
+    public (int Width, int Height)? DisplaySize { get; init; }
 }
 
 /// <summary>An Opus audio track for <see cref="Mp4Writer"/> (timescale 48000).</summary>
@@ -77,7 +86,23 @@ public sealed record Mp4OpusTrack
     public required byte[] OpusHead { get; init; }
 }
 
-/// <summary>Writes AV1 + Opus into an MP4 file (see the file header for the layout).</summary>
+/// <summary>A FLAC audio track for <see cref="Mp4Writer"/> (timescale: the sample rate; a frame is a packet).</summary>
+public sealed record Mp4FlacTrack
+{
+    /// <summary>The 34 bytes of the STREAMINFO metadata block (RFC 9639, 8.2): sample rate, channels, bits per sample.</summary>
+    public required byte[] StreamInfo { get; init; }
+}
+
+/// <summary>An MP3 audio track for <see cref="Mp4Writer"/> (timescale: the sample rate; a frame is a packet, without a Xing or Info frame).</summary>
+public sealed record Mp4Mp3Track
+{
+    /// <summary>Samples per second.</summary>
+    public required int SampleRate { get; init; }
+    /// <summary>One or two channels.</summary>
+    public required int Channels { get; init; }
+}
+
+/// <summary>Writes a video and a sound track into an MP4 file (see the file header for the layout).</summary>
 public sealed class Mp4Writer : IDisposable
 {
     private sealed class Track
@@ -85,8 +110,12 @@ public sealed class Mp4Writer : IDisposable
         public Mp4Av1Track? Video;
         public Mp4Vp9Track? Vp9;
         public Mp4OpusTrack? Audio;
+        public Mp4FlacTrack? Flac;
+        public Mp4Mp3Track? Mp3;
         public bool IsVideo => Video != null || Vp9 != null;
         public int Width => Video?.Width ?? Vp9!.Width;
+        public (int H, int V) PixelAspect => Video?.PixelAspect ?? Vp9!.PixelAspect;
+        public (int Width, int Height)? DisplaySize => Video != null ? Video.DisplaySize : Vp9!.DisplaySize;
         public int Height => Video?.Height ?? Vp9!.Height;
         public int Timescale;
         public readonly Queue<(byte[] Data, long ExtSource, int ExtLength, long Dts, long Duration, bool Key)> Pending = new();
@@ -180,14 +209,41 @@ public sealed class Mp4Writer : IDisposable
         if (_started) throw new InvalidOperationException("Add every track before the first frame.");
         var h = track.OpusHead;
         if (h == null || h.Length < 19 || Encoding.ASCII.GetString(h, 0, 8) != "OpusHead") throw new ArgumentException("Not an OpusHead.", nameof(track));
+        if (h[18] == 3) throw new NotSupportedException("MP4 has no place for an Opus track with a demixing matrix (channel mapping family 3); WebM and Matroska do.");
         if (h[18] != 0 && h.Length < 21 + h[9]) throw new ArgumentException("OpusHead channel mapping table missing.", nameof(track));
         _tracks.Add(new Track { Audio = track, Timescale = 48000 });
         return _tracks.Count;
     }
 
+    /// <summary>Add a FLAC track; returns its track number (1-based, file order).</summary>
+    public int AddAudioTrack(Mp4FlacTrack track)
+    {
+        ArgumentNullException.ThrowIfNull(track);
+        if (_started) throw new InvalidOperationException("Add every track before the first frame.");
+        if (track.StreamInfo is not { Length: 34 }) throw new ArgumentException("A STREAMINFO is 34 bytes.", nameof(track));
+        int rate = FlacFormat(track.StreamInfo).Rate;
+        if (rate == 0) throw new ArgumentException("The STREAMINFO has no sample rate.", nameof(track));
+        _tracks.Add(new Track { Flac = track, Timescale = rate });
+        return _tracks.Count;
+    }
+
+    /// <summary>Add an MP3 track; returns its track number (1-based, file order).</summary>
+    public int AddAudioTrack(Mp4Mp3Track track)
+    {
+        ArgumentNullException.ThrowIfNull(track);
+        if (_started) throw new InvalidOperationException("Add every track before the first frame.");
+        if (track.SampleRate is < 8000 or > 48000) throw new ArgumentOutOfRangeException(nameof(track), "MP3 has 8000 to 48000 Hz.");
+        if (track.Channels is < 1 or > 2) throw new ArgumentOutOfRangeException(nameof(track), "MP3 has one or two channels.");
+        _tracks.Add(new Track { Mp3 = track, Timescale = track.SampleRate });
+        return _tracks.Count;
+    }
+
+    private static (int Rate, int Channels, int Bits) FlacFormat(byte[] s) =>
+        (s[10] << 12 | s[11] << 4 | s[12] >> 4, (s[12] >> 1 & 7) + 1, ((s[12] & 1) << 4 | s[13] >> 4) + 1);
+
     /// <summary>
     /// Queue one packet of <paramref name="track"/>: decode time and duration in the track's timescale (Opus: 48 kHz
-    /// samples, the first packet at -pre-skip), <paramref name="key"/> when it is a sync sample. Packets of one track
+    /// samples, the first packet at -pre-skip; MP3: at minus the delay), <paramref name="key"/> when it is a sync sample. Packets of one track
     /// must come in decode order; tracks may be interleaved any way (the writer orders them by decode time).
     /// </summary>
     public void WriteFrame(int track, ReadOnlySpan<byte> data, long dts, long duration, bool key)
@@ -377,7 +433,10 @@ public sealed class Mp4Writer : IDisposable
                 U32(b, 0); U32(b, 0); U32(b, (uint)(index + 1)); U32(b, 0); U32(b, (uint)durationMs);
                 Zero(b, 8); U16(b, 0); U16(b, video ? (ushort)0 : (ushort)1); U16(b, video ? (ushort)0 : (ushort)0x0100); U16(b, 0);
                 Matrix(b);
-                U32(b, video ? (uint)t.Width << 16 : 0); U32(b, video ? (uint)t.Height << 16 : 0);
+                // the size to show: the width with the pixels' shape in it, as ffmpeg writes it
+                if (!video) { U32(b, 0); U32(b, 0); }
+                else if (t.DisplaySize is var (showWidth, showHeight)) { U32(b, (uint)showWidth << 16); U32(b, (uint)showHeight << 16); }
+                else { U32(b, (uint)(((long)t.Width * t.PixelAspect.H * 131072 / t.PixelAspect.V + 1) >> 1)); U32(b, (uint)t.Height << 16); }
             });
             Box(k, "edts", e => Full(e, "elst", 0, 0, b =>
             {
@@ -426,6 +485,7 @@ public sealed class Mp4Writer : IDisposable
                         c.WriteByte((byte)p.ColourPrimaries); c.WriteByte((byte)p.TransferCharacteristics); c.WriteByte((byte)p.MatrixCoefficients);
                         U16(c, 0);
                     });
+                    if (p.PixelAspect != (1, 1)) Box(e, "pasp", c => { U32(c, (uint)p.PixelAspect.H); U32(c, (uint)p.PixelAspect.V); });
                     Btrt(e, bitrate);
                 });
             }
@@ -438,7 +498,34 @@ public sealed class Mp4Writer : IDisposable
                     U32(e, 0x00480000); U32(e, 0x00480000); U32(e, 0); U16(e, 1);
                     Zero(e, 32); U16(e, 0x0018); U16(e, 0xFFFF);
                     Box(e, "av1C", c => c.Write(v.Av1C));
+                    if (v.Colors is { } colors)
+                        Box(e, "colr", c => { c.Write("nclx"u8); U16(c, (ushort)colors.Primaries); U16(c, (ushort)colors.Transfer); U16(c, (ushort)colors.Matrix); c.WriteByte((byte)(colors.Matrix == 0 ? 0x80 : 0)); });
                     Box(e, "pasp", c => { U32(c, (uint)v.PixelAspect.H); U32(c, (uint)v.PixelAspect.V); });
+                    Btrt(e, bitrate);
+                });
+            }
+            else if (t.Flac is { } flac)
+            {
+                var (rate, channels, bits) = FlacFormat(flac.StreamInfo);
+                Box(b, "fLaC", e =>
+                {
+                    SoundEntry(e, channels, bits, rate);
+                    Full(e, "dfLa", 0, 0, c => { U32(c, 0x80000022); c.Write(flac.StreamInfo); });
+                    Btrt(e, bitrate);
+                });
+            }
+            else if (t.Mp3 is { } mp3)
+            {
+                Box(b, "mp4a", e =>
+                {
+                    SoundEntry(e, mp3.Channels, 16, mp3.SampleRate);
+                    // ES_Descriptor (3), in it DecoderConfigDescriptor (4: object type 0x6B, audio stream) and SLConfigDescriptor (6); lengths in four bytes
+                    Full(e, "esds", 0, 0, c =>
+                    {
+                        U32(c, 0x03808080); c.WriteByte(27); U16(c, 1); c.WriteByte(0);
+                        U32(c, 0x04808080); c.WriteByte(13); c.WriteByte(0x6B); c.WriteByte(0x15); Zero(c, 3); U32(c, (uint)bitrate); U32(c, (uint)bitrate);
+                        U32(c, 0x06808080); c.WriteByte(1); c.WriteByte(2);
+                    });
                     Btrt(e, bitrate);
                 });
             }
@@ -496,16 +583,25 @@ public sealed class Mp4Writer : IDisposable
         }
     }
 
+    /// <summary>The fields of an AudioSampleEntry. A rate that its 16 bits do not hold is halved until they do, or 65535 if that does not go ("Encapsulation of FLAC in ISO Base Media
+    /// File Format", 3.3.1; ffmpeg does the same); the codec's own box has the whole one.</summary>
+    private static void SoundEntry(Stream e, int channels, int bits, int rate)
+    {
+        while (rate > 65535 && rate % 2 == 0) rate /= 2;
+        Zero(e, 6); U16(e, 1); Zero(e, 8);
+        U16(e, (ushort)channels); U16(e, (ushort)bits); U16(e, 0); U16(e, 0); U32(e, (uint)Math.Min(rate, 65535) << 16);
+    }
+
     private static void Btrt(Stream s, long bitrate) => Box(s, "btrt", b => { U32(b, 0); U32(b, (uint)bitrate); U32(b, (uint)bitrate); });
 
-    private static void Matrix(Stream b)
+    internal static void Matrix(Stream b)
     {
         U32(b, 0x00010000); U32(b, 0); U32(b, 0);
         U32(b, 0); U32(b, 0x00010000); U32(b, 0);
         U32(b, 0); U32(b, 0); U32(b, 0x40000000);
     }
 
-    private static void Box(Stream s, string type, Action<Stream> body)
+    internal static void Box(Stream s, string type, Action<Stream> body)
     {
         var inner = new MemoryStream();
         body(inner);
@@ -514,14 +610,14 @@ public sealed class Mp4Writer : IDisposable
         s.Write(inner.GetBuffer(), 0, (int)inner.Length);
     }
 
-    private static void Full(Stream s, string type, byte version, uint flags, Action<Stream> body) =>
+    internal static void Full(Stream s, string type, byte version, uint flags, Action<Stream> body) =>
         Box(s, type, b => { U32(b, ((uint)version << 24) | (flags & 0xFFFFFF)); body(b); });
 
-    private static void U16(Stream s, ushort v) { Span<byte> b = stackalloc byte[2]; BinaryPrimitives.WriteUInt16BigEndian(b, v); s.Write(b); }
-    private static void U32(Stream s, uint v) { Span<byte> b = stackalloc byte[4]; BinaryPrimitives.WriteUInt32BigEndian(b, v); s.Write(b); }
-    private static void U64(Stream s, ulong v) { Span<byte> b = stackalloc byte[8]; BinaryPrimitives.WriteUInt64BigEndian(b, v); s.Write(b); }
-    private static void Str(Stream s, string four) => s.Write(Encoding.ASCII.GetBytes(four));
-    private static void Zero(Stream s, int n) { for (int i = 0; i < n; i++) s.WriteByte(0); }
+    internal static void U16(Stream s, ushort v) { Span<byte> b = stackalloc byte[2]; BinaryPrimitives.WriteUInt16BigEndian(b, v); s.Write(b); }
+    internal static void U32(Stream s, uint v) { Span<byte> b = stackalloc byte[4]; BinaryPrimitives.WriteUInt32BigEndian(b, v); s.Write(b); }
+    internal static void U64(Stream s, ulong v) { Span<byte> b = stackalloc byte[8]; BinaryPrimitives.WriteUInt64BigEndian(b, v); s.Write(b); }
+    internal static void Str(Stream s, string four) => s.Write(Encoding.ASCII.GetBytes(four));
+    internal static void Zero(Stream s, int n) { for (int i = 0; i < n; i++) s.WriteByte(0); }
 
     /// <inheritdoc/>
     public void Dispose()

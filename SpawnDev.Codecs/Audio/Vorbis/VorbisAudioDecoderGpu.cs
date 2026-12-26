@@ -15,7 +15,8 @@
 //   1. Bit-stream decode (header + floors + nonzero propagate + residues): VorbisPacketDecodeKernel.Step,
 //      a resumable single-thread state machine of at most StepBudget work units per launch, launched in
 //      batches with one done-flag readback per batch (the work is content-dependent).
-//   2. Floor curve render per channel (one thread: one floor's points over halfBlock bins).
+//      A channel whose floor has type 0 is read by Floor0Step, launched after each Step in streams with such floors.
+//   2. Floor curve render per channel (one thread: one floor's points over halfBlock bins; floor 0: one thread per bin).
 //   3. Inverse channel coupling of the residue vectors (per-coefficient parallel).
 //   4. Floor x residue multiply (per-bin parallel); an unused floor leaves the channel zero.
 //   5. IMDCT per channel (one thread per output sample, halfBlock terms each).
@@ -117,6 +118,12 @@ public sealed class VorbisAudioDecoderGpu : IDisposable
         _floorRenderKernel = null!;
     private Action<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>>
         _multiplyKernel = null!;
+    // Only for streams with floors of type 0 (until 2001): the bins' places, the floors' reader and their curve.
+    private readonly int[] _placesOffsets;
+    private readonly MemoryBuffer1D<float, Stride1D.Dense>? _dPlaces;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<double>, ArrayView<int>, ArrayView<float>, ArrayView<int>,
+        VorbisPacketDecodeScalars> _floor0Kernel = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<float>, ArrayView<float>, int, int, float> _floor0CurveKernel = null!;
     private Action<Index1D, ArrayView<float>, ArrayView<float>> _inverseCouplingKernel = null!;
     private Action<Index1D, ArrayView<float>, ArrayView<float>, int> _imdctKernel = null!;
     private Action<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>,
@@ -145,17 +152,18 @@ public sealed class VorbisAudioDecoderGpu : IDisposable
         _xListLengths = new int[setup.Floors.Length];
         for (int f = 0; f < setup.Floors.Length; f++)
         {
-            var floor = setup.Floors[f];
+            int posts = (setup.Floors[f] as VorbisFloor1Config)?.XList.Length ?? 0;
             _xListOffsets[f] = totalXList;
-            _xListLengths[f] = floor.XList.Length;
-            totalXList += floor.XList.Length;
-            if (floor.XList.Length > maxXList) maxXList = floor.XList.Length;
+            _xListLengths[f] = posts;
+            totalXList += posts;
+            // a channel's part of the packet kernel's output holds the posts of floor 1 or floor 0's frequencies and amplitude
+            maxXList = Math.Max(maxXList, setup.Floors[f] is VorbisFloor0Config floor0 ? floor0.Order + 1 : posts);
         }
         _maxXListLength = maxXList;
         var xListsFlat = new int[Math.Max(1, totalXList)];
         for (int f = 0; f < setup.Floors.Length; f++)
         {
-            System.Array.Copy(setup.Floors[f].XList, 0, xListsFlat, _xListOffsets[f], _xListLengths[f]);
+            if (setup.Floors[f] is VorbisFloor1Config floor1) floor1.XList.CopyTo(xListsFlat, _xListOffsets[f]);
         }
         _dXListsFlat = accelerator.Allocate1D<int>(xListsFlat.Length);
         _dXListsFlat.View.CopyFromCPU(xListsFlat);
@@ -164,6 +172,21 @@ public sealed class VorbisAudioDecoderGpu : IDisposable
 
         // The stream's five windows (static table, like the inverse-dB lookup).
         int bs0 = ident.BlockSize0, bs1 = ident.BlockSize1;
+        // For each floor of type 0 the places of its bins on the Bark scale: of a short block, then of a long one.
+        _placesOffsets = new int[setup.Floors.Length];
+        var places = new List<float>();
+        for (int f = 0; f < setup.Floors.Length; f++)
+        {
+            if (setup.Floors[f] is not VorbisFloor0Config floor0) continue;
+            _placesOffsets[f] = places.Count;
+            places.AddRange(floor0.Places(bs0 / 2));
+            places.AddRange(floor0.Places(bs1 / 2));
+        }
+        if (places.Count > 0)
+        {
+            _dPlaces = accelerator.Allocate1D<float>(places.Count);
+            _dPlaces.View.CopyFromCPU(places.ToArray());
+        }
         var windows = new float[bs0 + 4 * bs1];
         VorbisWindow.Generate(bs0, bs0, bs0).CopyTo(windows, 0);
         for (int v = 0; v < 4; v++)
@@ -208,6 +231,12 @@ public sealed class VorbisAudioDecoderGpu : IDisposable
     {
         var a = _accelerator;
         // started together: the browser builds their pipelines side by side
+        var floor0 = _dPlaces == null ? Task.CompletedTask : KernelLoadBatch.TogetherAsync(a,
+            async () => _floor0Kernel = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<double>, ArrayView<int>, ArrayView<float>, ArrayView<int>,
+                VorbisPacketDecodeScalars>(VorbisPacketDecodeKernel.Floor0Step),
+            async () => _floor0CurveKernel = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<int>, ArrayView<float>, ArrayView<float>, int, int, float>(VorbisPacketDecodeKernel.Floor0Curve));
         await KernelLoadBatch.TogetherAsync(a,
             async () => _v2DecodeKernel = await a.LoadAutoGroupedStreamKernelAsync<
                 Index1D,
@@ -232,6 +261,7 @@ public sealed class VorbisAudioDecoderGpu : IDisposable
             async () => _overlapKernel = await a.LoadAutoGroupedStreamKernelAsync<
                 Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>,
                 ArrayView<float>, ArrayView<float>, int, int, int, int>(VorbisDecodeOverlapKernel));
+        await floor0;
     }
 
     /// <summary>
@@ -340,6 +370,11 @@ public sealed class VorbisAudioDecoderGpu : IDisposable
                     _dIntScratch.View, _dEntryVecScratch.View,
                     _dV2State.View, scalars);
                 await pacer.LaunchedAsync();
+                if (_dPlaces == null) continue;
+                _floor0Kernel(
+                    new Index1D(1), packet, _dV2SetupInts.View, _dV2SetupDoubles.View,
+                    _dAllIntOut.View, _dEntryVecScratch.View, _dV2State.View, scalars);
+                await pacer.LaunchedAsync();
             }
             await _accelerator.SynchronizeAsync();
             var phase = await _dV2State.View.SubView(VorbisPacketDecodeKernel.SPhase, 1).CopyToHostAsync();
@@ -389,7 +424,16 @@ public sealed class VorbisAudioDecoderGpu : IDisposable
             int floorIdx = floorIndex[ch];
             int values = _xListLengths[floorIdx];
             int xListBase = _xListOffsets[floorIdx];
-            int multiplier = _setup.Floors[floorIdx].Multiplier;
+            if (_setup.Floors[floorIdx] is VorbisFloor0Config floor0)
+            {
+                _floor0CurveKernel(
+                    new Index1D(halfBlock), dPosteriorsView.SubView((long)ch * _maxXListLength, floor0.Order + 1), _dPlaces!.View,
+                    dFloor.SubView((long)ch * halfBlock, halfBlock),
+                    _placesOffsets[floorIdx] + (head[2] != 0 ? _ident.BlockSize0 / 2 : 0), floor0.Order, floor0.AmplitudeDecibels);
+                await chainPacer.LaunchedAsync();
+                continue;
+            }
+            int multiplier = ((VorbisFloor1Config)_setup.Floors[floorIdx]).Multiplier;
 
             var posteriorView = dPosteriorsView.SubView((long)ch * _maxXListLength, values);
             var scratchIntView = _dScratchInt.View.SubView((long)ch * 2 * _maxXListLength, 2 * values);
@@ -554,6 +598,7 @@ public sealed class VorbisAudioDecoderGpu : IDisposable
         _dRightHalf[0].Dispose();
         _dRightHalf[1].Dispose();
         _dWindows.Dispose();
+        _dPlaces?.Dispose();
         _dInverseDb.Dispose();
         _dXListsFlat.Dispose();
         // v2 infrastructure.

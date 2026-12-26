@@ -1,0 +1,16 @@
+decode	modes	bc6hu	96	96
+decode	edge	bc6hu	37	21
+decode	modes	bc6hs	96	96
+decode	edge	bc6hs	37	21
+decode	random	bc2	64	64
+decode	edge	bc2	37	21
+decode	random	bc4s	64	64
+decode	edge	bc4s	37	21
+decode	random	bc5s	64	64
+decode	edge	bc5s	37	21
+encode	venice	bc6hu	128	96
+encode	sun	bc6hu	128	96
+encode	sky	bc6hu	128	96
+encode	ramps	bc6hu	96	64
+encode	details	bc6hs	128	96
+encode	waves	bc6hs	96	64

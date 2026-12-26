@@ -110,12 +110,15 @@ public abstract partial class CodecsTestBase
                 if (!canRle && name.StartsWith("rle", StringComparison.Ordinal)) continue; // refused on WebGL (see the RGBA8 test)
                 byte[] bmp = ReadEmbedded(BmpFixturePrefix + name + ".bmp");
                 byte[] truth8 = ReadEmbedded(BmpFixturePrefix + name + ".rgba8");
-                // 8 -> 16 bit is v * 257, little endian: both bytes equal v.
+                // 8 -> 16 bit is v * 257, little endian: both bytes equal v. Channels of more than 8 bits keep them (BmpDecoderGpu_BmpSuite_EveryFile has the exact values):
+                // only the upper byte is known here.
+                bool deep = name == "bf32_10_10_10_2";
                 var expected = new byte[truth8.Length * 2];
                 for (int i = 0; i < truth8.Length; i++) { expected[i * 2] = truth8[i]; expected[i * 2 + 1] = truth8[i]; }
                 try
                 {
                     var managed = await dec.DecodeAsync(bmp, PixelFormat.Rgba16);
+                    if (deep) for (int i = 0; i < managed.Pixels.Length; i += 2) managed.Pixels[i] = managed.Pixels[i + 1];
                     var diff = ComparePixels(expected, managed.Pixels, 8, managed.Info.Width);
                     if (diff != null) failures.Add($"{name}: {diff}");
                     checkedCount++;
@@ -221,15 +224,16 @@ public abstract partial class CodecsTestBase
     public async Task BmpDecoderGpu_UnsupportedHeaderSize_IsRejected()
     {
         var bmp = BmpFixture("rgb24_13x11");
-        PutLe32(bmp, 14, 64);   // OS/2 2.x header size
-        await AssertBmpRejectedAsync(bmp, "unsupported DIB header size 64", "OS/2 2.x header");
+        PutLe32(bmp, 14, 66);   // OS/2 2.x has up to 64 bytes
+        await AssertBmpRejectedAsync(bmp, "unsupported DIB header size 66", "a header of 66 bytes");
     }
 
     [TestMethod]
-    public async Task BmpDecoderGpu_JpegAndPngCompression_AreRejected()
+    public async Task BmpDecoderGpu_JpegAndPngCompressionWithoutSuchAFile_AreRejected()
     {
         var jpeg = BmpFixture("rgb24_13x11");
         PutLe32(jpeg, 30, 4);
+        jpeg[28] = 0;   // (with 24 bits it is OS/2's RLE24)
         await AssertBmpRejectedAsync(jpeg, "BI_JPEG", "BI_JPEG");
         var png = BmpFixture("rgb24_13x11");
         PutLe32(png, 30, 5);
@@ -248,8 +252,8 @@ public abstract partial class CodecsTestBase
         await AssertBmpRejectedAsync(planes, "plane count", "two planes");
 
         var depth = BmpFixture("rgb24_13x11");
-        depth[28] = 2;   // 2 bits per pixel
-        await AssertBmpRejectedAsync(depth, "unsupported bit depth 2", "2 bpp");
+        depth[28] = 3;   // 3 bits per pixel
+        await AssertBmpRejectedAsync(depth, "unsupported bit depth 3", "3 bpp");
 
         var huge = BmpFixture("rgb24_13x11");
         PutLe32(huge, 18, 100000);

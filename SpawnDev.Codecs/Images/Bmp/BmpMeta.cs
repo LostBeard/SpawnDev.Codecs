@@ -21,20 +21,24 @@ public enum BmpError
     RleTruncated = 4,
     /// <summary>An RLE stream draws outside the image.</summary>
     RleOutOfBounds = 5,
+    /// <summary>A Huffman stream ends inside the image.</summary>
+    HuffmanTruncated = 6,
+    /// <summary>A Huffman stream has a code that does not exist, or a run that passes the end of its row.</summary>
+    HuffmanDamaged = 7,
 }
 
 /// <summary>Slot indices of the shared BMP metadata buffer.</summary>
 public static class BmpMeta
 {
     /// <summary>Total ints a metadata buffer must hold.</summary>
-    public const int Size = 48;
+    public const int Size = 52;
 
     // ---- written by the scan kernel (raw facts from the headers) ----
     /// <summary><see cref="BmpError"/> raised by the scan or the RLE kernel (0 = none).</summary>
     public const int Error = 0;
     /// <summary>BITMAPFILEHEADER.bfOffBits: file offset of the pixel data.</summary>
     public const int OffBits = 1;
-    /// <summary>DIB header size in bytes (12, 40, 52, 56, 108 or 124).</summary>
+    /// <summary>DIB header size in bytes (12, 40, 52, 56, 108 or 124; OS/2 2.x: 16 to 64).</summary>
     public const int HeaderSize = 2;
     /// <summary>Width as stored (BITMAPCOREHEADER: unsigned 16 bit).</summary>
     public const int Width = 3;
@@ -44,7 +48,7 @@ public static class BmpMeta
     public const int Planes = 5;
     /// <summary>Bits per pixel.</summary>
     public const int Bpp = 6;
-    /// <summary>Compression: 0 RGB, 1 RLE8, 2 RLE4, 3 BITFIELDS, 4 JPEG, 5 PNG, 6 ALPHABITFIELDS.</summary>
+    /// <summary>Compression: 0 RGB, 1 RLE8, 2 RLE4, 3 BITFIELDS (OS/2: Huffman), 4 JPEG (OS/2: RLE24), 5 PNG, 6 ALPHABITFIELDS.</summary>
     public const int Compression = 7;
     /// <summary>biSizeImage (0 for BI_RGB is legal).</summary>
     public const int ImageSize = 8;
@@ -64,6 +68,18 @@ public static class BmpMeta
     public const int FileLength = 15;
     /// <summary>1 when the file carries channel masks (BITFIELDS, or a V2+ header).</summary>
     public const int FileHasMasks = 16;
+    /// <summary>The first four bytes of the pixel data (little-endian; 0 when the file ends before them): tells a JPEG or PNG file from OS/2's RLE24.</summary>
+    public const int DataHead = 17;
+    /// <summary>Horizontal resolution in pixels per metre (0: not said).</summary>
+    public const int PixelsPerMetreX = 18;
+    /// <summary>Vertical resolution in pixels per metre.</summary>
+    public const int PixelsPerMetreY = 19;
+    /// <summary>The kind of colour space of a V4 or V5 header (bV5CSType).</summary>
+    public const int ColorSpaceType = 20;
+    /// <summary>File offset of the V5 header's colour profile.</summary>
+    public const int ProfileOffset = 21;
+    /// <summary>Bytes of the V5 header's colour profile (or of the name of its file).</summary>
+    public const int ProfileSize = 22;
 
     // ---- written by the host after it has validated the facts above ----
     /// <summary>First slot the host writes (everything from here up to <see cref="Size"/>).</summary>
@@ -108,10 +124,14 @@ public static class BmpMeta
     public const int EffMaskA = 42;
     /// <summary>RLE, between two launches: the file offset of the next instruction (the host sets it to <see cref="OffBits"/>).</summary>
     public const int RlePos = 43;
-    /// <summary>RLE, between two launches: the column of the next pixel.</summary>
+    /// <summary>RLE, between two launches: the column of the next pixel. Huffman: the next bit (0 = the highest) of the byte at <see cref="RlePos"/>.</summary>
     public const int RleX = 44;
     /// <summary>RLE, between two launches: the file row (0 = the bottom one) of the next pixel.</summary>
     public const int RleY = 45;
-    /// <summary>RLE: 1 when the stream is decoded, or has an error.</summary>
+    /// <summary>RLE and Huffman: 1 when the stream is decoded, or has an error.</summary>
     public const int RleDone = 46;
+    /// <summary>RLE: bits a pixel takes in the stream (4, 8 or 24).</summary>
+    public const int RleBits = 47;
+    /// <summary>RLE: 1 when pixels that pass the end of a row go on in the next one (OS/2).</summary>
+    public const int RleWraps = 48;
 }

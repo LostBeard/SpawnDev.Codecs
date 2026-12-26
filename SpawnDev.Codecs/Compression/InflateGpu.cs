@@ -186,6 +186,23 @@ public static class InflateGpu
     }
 
     /// <summary>
+    /// After <see cref="InitRaw"/>: the first <paramref name="bytes"/> bytes of the output are there already, a preset dictionary into which matches may reach. They count in
+    /// the capacity and in the result.
+    /// </summary>
+    internal static void SetDictionary(ArrayView<int> scratch, int scratchBase, int bytes)
+    {
+        int so = scratchBase + StateOff;
+        scratch[so + SOutPos] = scratch[so + SOutBase] + bytes;
+        scratch[so + SAdlerPos] = scratch[so + SOutBase] + bytes;
+    }
+
+    /// <summary>1 when the decode has ended, with a result or an error.</summary>
+    internal static int Finished(ArrayView<int> scratch, int scratchBase) => scratch[scratchBase + StateOff + SPhase] >= PhaseFinished ? 1 : 0;
+
+    /// <summary>The first input byte behind the stream, when its decode has ended without an error.</summary>
+    internal static int InputPosition(ArrayView<int> scratch, int scratchBase) => scratch[scratchBase + StateOff + SInPos];
+
+    /// <summary>
     /// Prepares the resumable decode of a zlib stream: checks the 2-byte header (a bad one finishes the decode at once
     /// with its error), builds the fixed codes and resets the state; <see cref="Step"/> then decodes it.
     /// </summary>

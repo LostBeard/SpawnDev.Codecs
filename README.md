@@ -30,10 +30,10 @@ and reads back the finished file or picture. The same library and the same kerne
 
 ## Highlights
 
-- **Image codecs, checked against the reference libraries.** PNG (APNG files decode their default image, Adam7, 16-bit,
+- **Image codecs, checked against the reference libraries.** PNG (still and animated, Adam7, 16-bit,
   text chunks), JPEG (baseline and progressive), WebP (lossless, lossy, alpha, animation), GIF and BMP, encode and
-  decode, layered PSD (write), plus one `ImageDecoderGpu` that recognizes the format. BC1, BC3, BC4, BC5 and BC7 texture blocks and the byte compressors
-  (zlib / deflate, LZ4, Snappy, GDeflate, shuffle filters) run on the accelerator too.
+  decode, layered PSD and PSB, plus one `ImageDecoderGpu` that recognizes the format. All BCn texture blocks (BC1 to BC7, BC6H included) and the byte compressors
+  (zlib / gzip / deflate, LZ4, Snappy, GDeflate, shuffle filters) run on the accelerator too.
 - **Byte-identical with the reference encoders where the format allows it:** WebP lossy encode matches libwebp 1.6.0
   for every method 0-6 (stills and animations; with libwebp's own alpha coding, `WebPAlphaEncodeOptions.Method`, files
   with transparency are byte-identical too: 145 transparent test pictures, and SpawnGen's animations equal ComfyUI's
@@ -45,11 +45,11 @@ and reads back the finished file or picture. The same library and the same kerne
   matches libvpx bit for bit on its 303 profile-0 and 11 profile 1..3 conformance vectors; the VP8 decoder (`Vp8DecoderGpu`, key and inter frames) matches libvpx bit for bit on its 62 VP8 conformance
   vectors; the AV1 decoder (`Av1DecoderGpu`, every AV1 tool, 8 / 10-bit, IVF / WebM / MP4) matches libaom bit for bit on
   its 242 conformance vectors; the AV1 and VP8 encoders write inter frames in files. `VideoFileEncoderGpu` turns frames and audio into an MP4, WebM or MKV file in one call and
-  `WebMVideoLoaderGpu` loads a VP9 WebM back as RGB frames; `VideoLoaderGpu` loads VP9 and AV1 from WebM, MP4 and IVF,
-  bit-exact with ComfyUI's LoadVideo (BT.601 / BT.709, 8 and 10-bit).
-- **Audio:** an Opus decoder (SILK, CELT, hybrid, loss concealment) and a CELT-only Opus encoder that are byte-identical
-  with libopus 1.5.2 on every packet of real streams, Vorbis decoders that match libvorbis, a FLAC encoder and decoder,
-  and an MP3 encoder and decoder.
+  `VideoLoaderGpu` loads VP8, VP9 and AV1 from WebM, Matroska, MP4 and IVF back as RGB frames, bit-exact with ComfyUI's
+  LoadVideo, in every chroma format, bit depth and colour matrix, with Opus, Vorbis, MP3, FLAC or PCM sound.
+- **Audio:** an Opus decoder and an Opus encoder (SILK, CELT, hybrid, in-band FEC, DTX, automatic choice of the coder) that are
+  byte-identical with libopus 1.5.2 on every packet of real streams, Vorbis decoders that match libvorbis, a FLAC encoder and decoder,
+  and an MP3 encoder and decoder. `AudioLoaderGpu` turns a sound file (Ogg, MP3, MP2, FLAC, WAV, AIFF, AU, CAF, WebM, MP4, also with ADPCM, G.722, G.726 and GSM) into samples, and `SoundFileEncoderGpu` writes WAV, Wave64, AIFF, AU and CAF, with ADPCM too.
 - **One API shape everywhere.** Every entry point has three overloads: data already on the accelerator (`ArrayView1D`),
   a JS typed array in the browser (`TypedArray`, never touching the .NET heap) and managed memory (`byte[]`).
 - **Bounded launches.** Serial stages (bit writers, entropy coders) are resumable chains of short launches, so no kernel
@@ -176,27 +176,28 @@ float[] opusPcm = await opusDecoder.DecodePacketAsync(opusPacket);
 
 | Area | Encode | Decode |
 |------|--------|--------|
-| **PNG** | `PngEncoderGpu`: deflate on the accelerator (independent blocks), adaptive filters, RGBA / RGB / grey / grey + alpha, 8 and 16-bit, tEXt / iTXt | `PngDecoderGpu`: all colour types and depths, Adam7, tRNS, CRC and Adler-32 checks, APNG files (default image), `ReadTextAsync` |
-| **JPEG** | `JpegEncoderGpu`: baseline and progressive, 4:4:4 / 4:2:2 / 4:2:0, optimized Huffman tables, restart markers, EXIF orientation; byte-identical with libjpeg-turbo | `JpegDecoderGpu`: baseline, extended and progressive, grey / YCbCr (all common subsamplings) / CMYK / YCCK, restart markers, EXIF orientation; bit-exact with libjpeg-turbo |
+| **PNG** | `PngEncoderGpu`: deflate on the accelerator (independent blocks), adaptive filters, every colour type and depth (palettes, 1 to 16 bits), Adam7, tEXt / iTXt, ICC, EXIF, XMP, animations (APNG) | `PngDecoderGpu`: all colour types and depths, Adam7, tRNS, CRC and Adler-32 checks, animations (every frame, or the default image), text and metadata |
+| **JPEG** | `JpegEncoderGpu`: baseline and progressive, 4:4:4 / 4:2:2 / 4:2:0, optimized Huffman tables, restart markers, EXIF orientation; byte-identical with libjpeg-turbo. The same, on Velocity so far: arithmetic coding, 12 bits, lossless (2 to 16 bits), every subsampling, RGB / CMYK / YCCK, scan scripts, own quantization tables, smoothing, metadata | `JpegDecoderGpu`: baseline, extended, progressive and lossless, Huffman or arithmetic coding, 8 and 12 bits (lossless 2 to 16), grey / YCbCr (all common subsamplings) / RGB / CMYK / YCCK, restart markers, EXIF orientation; bit-exact with libjpeg-turbo (arithmetic coding, 12 bits and lossless: on CPU and Velocity so far). Files without restart markers on many threads (on CPU and Velocity so far) |
 | **WebP** | `WebPLosslessEncoderGpu` (VP8L, alpha planes, metadata, animation); `WebPLossyEncoderGpu` (VP8, byte-identical with libwebp, alpha via ALPH, ICC / EXIF / XMP, animation the WebPAnimEncoder way) | `WebPDecoderGpu`: lossless, lossy, ALPH, animations (lossy, lossless and mixed), ICC / EXIF / XMP |
 | **GIF** | `GifEncoderGpu`: quantization, LZW, animations | `GifDecoderGpu`: LZW, interlace, transparency, disposal, animations |
 | **BMP** | `BmpEncoderGpu` | `BmpDecoderGpu` |
-| **PSD** (layered, write) | `PsdEncoderGpu`: PSD version 1, RGB 8-bit, RLE; layers (position, opacity, 26 blend modes, visibility, Unicode names), merged image with or without alpha | n/a |
-| **Any image** | n/a | `ImageDecoderGpu` recognizes PNG, JPEG, WebP, GIF and BMP on the device and dispatches |
-| **VP8** | `Vp8KeyframeEncoderGpu` (keyframes, one token partition, batches of frames) | `Vp8DecoderGpu` (key and inter frames, bit-exact with libvpx on its 62 conformance vectors); `Vp8FullKeyframeDecoderGpu` (one key frame) |
+| **PSD, PSB** | `PsdEncoderGpu`: all colour modes, 1 to 32 bits, every compression; layers (position, opacity, blend modes, Unicode names), groups, masks, saved selections and spot colours, merged picture with or without alpha, ICC / EXIF / XMP | `PsdDecoderGpu`: merged picture, every layer and every channel (masks, selections, spot colours); 1 to 32 bits, all colour modes and compressions; groups, blend modes, masks, ICC / EXIF / XMP |
+| **AVIF** | `AvifEncoderGpu`: stills and animations, 4:2:0, 4:2:2, 4:4:4 or grey with 8, 10 or 12 bits, lossless (16 bits too), grids, layers, gain maps, alpha, orientation, colour description, ICC / EXIF / XMP | `AvifDecoderGpu`: 4:0:0 to 4:4:4, 8 to 12 bits, alpha, grids, layers, image sequences, clean aperture, rotation and mirroring, gain maps, 16 bits (sample transforms), ICC / EXIF / XMP |
+| **Any image** | n/a | `ImageDecoderGpu` recognizes PNG, JPEG, WebP, AVIF, GIF, BMP and PSD on the device and dispatches |
+| **VP8** | `Vp8KeyframeEncoderGpu` (keyframes, one token partition, batches of frames); video files with inter frames | `Vp8DecoderGpu` (key and inter frames, bit-exact with libvpx on its 62 conformance vectors); `Vp8FullKeyframeDecoderGpu` (one key frame) |
 | **VP9** | `Vp9EncoderGpu` (key frames, then inter frames with motion search; parallel entropy coding; fixed quantizer) and `Vp9KeyframeEncoderGpu` (keyframes, batches) | `Vp9DecoderGpu` (profiles 0..3, every libvpx feature, WebM alpha); `Vp9KeyframeDecoderGpu` is obsolete |
-| **AV1** | `Av1KeyframeEncoderGpu` (keyframes: DC prediction, 16x16 blocks, any picture size, parallel tiles, the stream's AV1 level signalled, OBU framing on the device) | `Av1DecoderGpu` (every AV1 tool: intra, inter with compound / scaled / OBMC / warped / inter-intra, intra block copy, palette, all loop filters, superres, film grain; 8 and 10-bit; IVF, WebM and MP4; bit-exact with libaom on its 242 conformance vectors); `Av1KeyframeDecoderGpu` is obsolete |
-| **Vorbis** | `VorbisAudioEncoderGpu` (first version: mono, fixed block size) | `VorbisAudioDecoderGpu` (any channel count, block switching, libvorbis parity) |
-| **FLAC** | `FlacEncoderGpu` (levels 0..8: fixed and LPC prediction, Rice coding, stereo decorrelation, MD5; any rate, 1..8 channels, 4..24 bits) | `FlacDecoderGpu` (any conforming stream, 4..32 bits, MD5 check) |
-| **MP3** | `Mp3EncoderGpu` (MPEG-1 / 2 / 2.5 Layer III, CBR or VBR, short blocks, bit reservoir, mid / side, Info frame; written from ISO 11172-3 / 13818-3) | `Mp3DecoderGpu` (MPEG-1 / 2 / 2.5 Layer III, free format, intensity and mid / side stereo, gapless; bit-exact with minimp3) |
-| **Opus** | `OpusEncoderGpu` (CELT-only: 2.5 .. 120 ms, CBR / VBR / constrained VBR, complexity 0..9, 8 .. 48 kHz; byte-identical with libopus 1.5.2); `OggOpusEncoder` (a whole `.opus` file) | `OpusDecoderGpu` (SILK, CELT, hybrid, mode switches, redundancy, loss concealment, DTX; equal to libopus 1.5.2) |
-| **Textures** | `BcnEncoderGpu` (BC1, BC3, BC4, BC5), `Bc7EncoderGpu` | `BcnDecoderGpu` (BC1, BC3, BC4, BC5, BC7) |
-| **Compression** | `ZlibCompressorGpu`, `DeflateGpu`, `Lz4FrameCompressorGpu`, `SnappyCompressorGpu`, `GDeflateCompressorGpu`; `ShuffleFilterGpu` and `WeightPackGpu` (lossless tensor packing) | `InflateGpu`, `Lz4FrameDecompressorGpu`, `SnappyDecompressorGpu`, `GDeflateDecompressorGpu` |
-| **Files** | `VideoFileEncoderGpu` (RGB frames + optional audio to MP4, WebM or MKV with VP9 or AV1 video and Opus audio) | `VideoLoaderGpu` (VP9 / AV1 in WebM, MP4 or IVF to RGB frames, frame rate and Opus audio; AAC handed over undecoded), `WebMVideoLoaderGpu` (VP9 WebM) |
-| **Containers** | Ogg (`OggOpusWriter`), IVF, `WebMWriter` (WebM and MKV), `Mp4Writer` (AV1 or VP9 video, Opus audio) | Ogg, IVF, Matroska / WebM, an MP4 box reader |
+| **AV1** | `Av1KeyframeEncoderGpu` (keyframes: DC prediction, 16x16 blocks, any picture size, parallel tiles, the stream's AV1 level signalled, OBU framing on the device); video files with inter frames, every intra mode and AV1's filters | `Av1DecoderGpu` (every AV1 tool: intra, inter with compound / scaled / OBMC / warped / inter-intra, intra block copy, palette, all loop filters, superres, film grain; 8 and 10-bit; IVF, WebM and MP4; bit-exact with libaom on its 242 conformance vectors); `Av1KeyframeDecoderGpu` is obsolete |
+| **Vorbis** | `OggVorbisEncoder` (a whole `.ogg` file), `VorbisEncoderGpu` (packets): all of libvorbis 1.3.7, quality -1 to 10 or a held bitrate, 8 .. 200 kHz, 1 to 255 channels; byte-identical with it | `VorbisAudioDecoderGpu` (any channel count, block switching, libvorbis parity) |
+| **FLAC** | `FlacEncoderGpu` (levels 0..8: fixed and LPC prediction, Rice coding, stereo decorrelation, MD5; any rate, 1..8 channels, 4..32 bits; every setting and metadata block of libFLAC) | `FlacDecoderGpu` (any conforming stream, 4..32 bits, MD5 check) |
+| **MP3** | `Mp3EncoderGpu` (MPEG-1 / 2 / 2.5 Layer III, CBR or VBR, short blocks, bit reservoir, mid / side, Info frame; written from ISO 11172-3 / 13818-3) | `Mp3DecoderGpu` (MPEG-1 / 2 / 2.5 Layer III, MPEG-1 / 2 Layers II and I, free format, intensity and mid / side stereo, gapless; bit-exact with minimp3) |
+| **Opus** | `OpusEncoderGpu` (SILK, CELT and hybrid, chosen as libopus does: 2.5 .. 120 ms, CBR / VBR / constrained VBR, complexity 0..10 with the speech and music analysis, in-band FEC, DTX, 8 .. 48 kHz; byte-identical with libopus 1.5.2), `OpusMultistreamEncoderGpu` (surround sound, ambisonics, up to 255 channels); `OggOpusEncoder` (a whole `.opus` file, also with surround sound) | `OpusDecoderGpu` (SILK, CELT, hybrid, mode switches, redundancy, loss concealment, in-band FEC, DTX; equal to libopus 1.5.2), `OpusMultistreamDecoderGpu` (surround sound and up to 255 channels) |
+| **Textures** | `BcnEncoderGpu` (BC1 to BC7, BC6H from RGBA16F), `BcnRateDistortionGpu` (blocks that compress better) | `BcnDecoderGpu` (BC1 to BC7, BC6H to RGBA16F) |
+| **Compression** | `DeflateEncoderGpu` (zlib's own files, every level), `ZlibCompressorGpu`, `DeflateGpu`, `Lz4FrameCompressorGpu`, `SnappyCompressorGpu`, `GDeflateCompressorGpu`; `ShuffleFilterGpu` and `WeightPackGpu` (lossless tensor packing) | `DeflateDecoderGpu`, `InflateGpu`, `Lz4FrameDecompressorGpu`, `SnappyDecompressorGpu`, `GDeflateDecompressorGpu` |
+| **Files** | `VideoFileEncoderGpu` (RGB frames + optional audio to MP4, WebM or MKV with VP8, VP9 or AV1 video and Opus, Vorbis, FLAC or MP3 audio) | `VideoLoaderGpu` (VP8 / VP9 / AV1 in WebM, Matroska, MP4 or IVF to RGB frames, frame rate and Opus, Vorbis, MP3, FLAC or PCM audio; AAC handed over undecoded), `WebMVideoLoaderGpu` (one WebM or Matroska file), `AudioLoaderGpu` (Ogg, MP3, FLAC, WAV, Wave64, AIFF, AU and the sound of WebM, Matroska and MP4) |
+| **Containers** | Ogg (`OggOpusWriter`, `OggVorbisWriter`, `FlacEncoderGpu.EncodeOggAsync`), IVF, `WebMWriter` (WebM and MKV), `Mp4Writer` (AV1 or VP9 video, Opus, FLAC or MP3 audio) | Ogg, IVF, Matroska / WebM, an MP4 box reader |
 
-RIFF / WAVE and AIFF readers and writers are in `SpawnDev.Codecs.References`. The VP8 encoder is
-keyframe-only; the VP9 encoder, AV1 files (`VideoFileEncoderGpu`) and the VP8, VP9 and AV1 decoders do inter frames. Limits that remain are listed per codec in [Docs/video.md](Docs/video.md) and [Docs/status.md](Docs/status.md).
+RIFF / WAVE and AIFF readers and writers are in `SpawnDev.Codecs.References`. Video files (`VideoFileEncoderGpu`) and the decoders
+have inter frames with VP8, VP9 and AV1. Limits that remain are listed per codec in [Docs/video.md](Docs/video.md) and [Docs/status.md](Docs/status.md).
 
 ## Backends
 
@@ -239,6 +240,7 @@ Correctness is checked against the reference implementations, never against this
 |-------|--------|-----|
 | WebP lossy encode | libwebp 1.6.0 (through Pillow) | byte-identical files (methods 0-6; with transparency when `Alpha.Method` selects libwebp's alpha coding) |
 | WebP lossy / lossless decode | libwebp | identical pixels |
+| AVIF decode | dav1d's planes, converted by ITU-T H.273 in double precision | the nearest value (up to 1 in 500 samples 1 off); libavif opens the same files and is within its own rounding |
 | WebP lossless encode with `Method` (and ALPH with `Method` / `AlphaQuality`) | libwebp 1.6.0 (cwebp) | byte-identical files (1,039) and ALPH payloads (1,016) |
 | WebP lossless encode (default coder), PNG, GIF, BMP encode | libwebp / Pillow and our decoders | exact round trip; Pillow decodes our files to the same pixels |
 | JPEG encode / decode | libjpeg-turbo (through Pillow) | byte-identical files / identical pixels |
@@ -247,8 +249,8 @@ Correctness is checked against the reference implementations, never against this
 | VP9 decode | libvpx v1.17.0 (built from source) | bit-exact on every frame of 303 conformance vectors and 6 ComfyUI files |
 | Vorbis decode | libvorbis (through libsndfile) | within 1e-4 per sample (observed 7.5e-7) |
 | Opus decode | libopus 1.5.2 (fixed point, built from source) | equal PCM and final range on every packet of 21 streams |
-| Opus encode (CELT-only) | libopus 1.5.2 (fixed point, built from source) | byte-identical packets and equal final range on 49 streams |
-| MP3 decode | minimp3 | bit-exact on 21 fixtures |
+| Opus encode | libopus 1.5.2 (fixed point, built from source) | byte-identical packets and equal final range on more than 250 streams: every coder, change between them, complexity, duration, rate mode and layout |
+| MP3, MP2 and MP1 decode | minimp3 | bit-exact on 49 fixtures and ISO's conformance streams of Layers I and II |
 | FLAC encode / decode | libFLAC, ffmpeg | our files decode to the source samples in libFLAC and in our decoder; the decoder reads 30 fixtures exactly |
 | MP4 / WebM muxing | `ffmpeg -c copy -fflags +bitexact` | byte-identical files on 10 MP4 and 21 WebM fixtures |
 
@@ -277,7 +279,7 @@ red-checked: the fix is disabled and the test must fail by name.
 | [Status](Docs/status.md) | Every codec by backend, with the evidence |
 | [Images](Docs/images.md) | PNG, JPEG, WebP, GIF, BMP, layered PSD: API, options, limits |
 | [Video](Docs/video.md) | VP8, VP9, AV1: API, batches, limits |
-| [Audio](Docs/audio.md) | Vorbis, FLAC, Opus, audio containers |
+| [Audio](Docs/audio.md) | sound files, Vorbis, FLAC, Opus, MP3, audio containers |
 | [API shape](Docs/api.md) | The three overloads, buffers, zero copy in the browser |
 | [Architecture](Docs/architecture.md) | Host as coordinator, bounded launches, browser shader budget |
 | [Testing](Docs/testing.md) | PlaywrightMultiTest, fixtures and oracles, environment switches |
@@ -300,7 +302,7 @@ Details, environment switches and the per-test desktop script are in [Docs/testi
 
 ## Patent policy
 
-Only formats with no patent exposure: PNG, JPEG (baseline and progressive), WebP, GIF, BMP, VP8 / VP9 / AV1 (AOMedia
+Only formats with no patent exposure: PNG, JPEG (the patents on its arithmetic coding have expired), WebP, GIF, BMP, VP8 / VP9 / AV1 (AOMedia
 patent pledge), Opus (RFC 6716), FLAC, Vorbis and MP3 (its patents expired in 2017). H.264, H.265 / HEIC and AAC are out of scope; for those, use platform
 encoders through [SpawnDev.MultiMedia](https://github.com/LostBeard/SpawnDev.MultiMedia).
 
@@ -322,7 +324,8 @@ what you build with it help.
 - [**SpawnDev.ILGPU**](https://github.com/LostBeard/SpawnDev.ILGPU), which adds the WebGPU, WebGL and Wasm backends and the Velocity CPU backend.
 - [**SpawnDev.SpawnJS**](https://github.com/LostBeard/SpawnDev.SpawnJS), typed C# access to the browser's APIs.
 - **Ported from** (permissive licences, attribution in [NOTICE.md](NOTICE.md)): libwebp, libvpx (the VP9 decoder), libaom
-  (the AV1 decoder), libopus and Concentus, minimp3 and PDMP3 (MP3 tables), etcpak and bc7enc (BCn).
+  (the AV1 decoder), libjpeg-turbo (JPEG's arithmetic coding), libopus and Concentus, minimp3 and PDMP3 (MP3 tables), etcpak and
+  bc7enc and rgbcx (BCn), DirectXTex (the tables of BC6H).
 - **Checked against** (run as black-box oracles): libjpeg-turbo, libwebp, libvpx, libaom / dav1d,
   libvorbis, libopus, libFLAC, ffmpeg and Pillow. The code that had been ported from FFmpeg (LGPL) was removed on
   2026-11-08; the Ogg Opus writer and encoder, the WebM writer and the FLAC encoder were rewritten clean-room from the

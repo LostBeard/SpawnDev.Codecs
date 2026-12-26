@@ -429,12 +429,13 @@ public static class CeltEncoderAnalysisGpu
     }
 
     /// <summary>
-    /// libopus alloc_trim_analysis without tonality analysis (analysis->valid is 0 below complexity 10) and without surround
-    /// masking: the allocation trim (0..10) from the bitrate, the inter-channel correlation (stereo; updates
-    /// <paramref name="stereo_saving"/>, Q8), the spectral tilt and the tf estimate.
+    /// libopus alloc_trim_analysis: the allocation trim
+    /// (0..10) from the bitrate, the inter-channel correlation (stereo; updates <paramref name="stereo_saving"/>, Q8), the
+    /// spectral tilt, the tilt of the surround mask (<paramref name="surround_trim"/>, 0 without one), the tf estimate and
+    /// the slope of the tonality (<paramref name="tonal_trim"/>, 0 without an analysis).
     /// </summary>
     public static int AllocTrimAnalysis(CeltModeGpu m, ArrayView<int> X, int xAt, ArrayView<int> bandLogE, int logAt, int end, int LM, int C,
-        int N0, ref int stereo_saving, int tf_estimate, int intensity, int equiv_rate)
+        int N0, ref int stereo_saving, int tf_estimate, int intensity, int surround_trim, int equiv_rate, int tonal_trim)
     {
         int nb = CeltModeTables.NbEBands;
         int trim = 1280;   // QCONST16(5.f, 8)
@@ -477,7 +478,9 @@ public static class CeltEncoderAnalysisGpu
                 diff += bandLogE[logAt + i + c * nb] * (2 + 2 * i - end);
         diff /= C * (end - 1);
         trim = S16(trim - IMAX(-512, IMIN(512, ((diff + 1024) >> (DB_SHIFT - 8)) / 6)));
+        trim = S16(trim - (surround_trim >> (DB_SHIFT - 8)));
         trim = S16(trim - 2 * SHR16(tf_estimate, 14 - 8));
+        trim = S16(trim - tonal_trim);
         int trim_index = PSHR32(trim, 8);
         return IMAX(0, IMIN(10, trim_index));
     }
@@ -528,15 +531,69 @@ public static class CeltEncoderAnalysisGpu
     }
 
     /// <summary>
-    /// libopus dynalloc_analysis without surround masking or tonality analysis: per-band dynamic allocation boosts
+    /// How much the other channels of a surround sound mask this stream (celt_encode_with_ec's block for st->energy_mask): from the
+    /// mask at <paramref name="maskAt"/> (per channel and band the energy above what the others mask, DB_SHIFT) the least dynalloc
+    /// of each band (NbEBands ints at <paramref name="dynallocAt"/>), what the frame's rate changes by for each bin
+    /// (<paramref name="masking"/>) and the tilt for the allocation trim. The bands are those the last frame coded.
+    /// </summary>
+    public static void SurroundMasking(CeltModeGpu m, ArrayView<int> v, int maskAt, int dynallocAt, int C, int lastCodedBands, out int masking, out int trim)
+    {
+        int nb = CeltModeTables.NbEBands;
+        int mask_end = IMAX(2, lastCodedBands), mask_avg = 0, diff = 0, count = 0;
+        for (int c = 0; c < C; c++)
+            for (int i = 0; i < mask_end; i++)
+            {
+                int width = m.EBandsOf(i + 1) - m.EBandsOf(i);
+                int mask = IMAX(IMIN(v[maskAt + nb * c + i], 256), -2048);   // QCONST16(.25f, DB_SHIFT), -QCONST16(2.0f, DB_SHIFT)
+                if (mask > 0) mask >>= 1;
+                mask_avg += mask * width;
+                count += width;
+                diff += mask * (1 + 2 * i - mask_end);
+            }
+        mask_avg = DIV32_16(mask_avg, count) + 205;                          // QCONST16(.2f, DB_SHIFT)
+        diff = diff * 6 / (C * (mask_end - 1) * (mask_end + 1) * mask_end);
+        // Being conservative
+        diff = IMAX(IMIN(diff >> 1, 32), -32);                               // QCONST32(.031f, DB_SHIFT)
+        // The band in the middle of the coded spectrum
+        int midband = 0;
+        while (m.EBandsOf(midband + 1) < m.EBandsOf(mask_end) / 2) midband++;
+        int count_dynalloc = 0;
+        for (int i = 0; i < mask_end; i++)
+        {
+            int unmask = v[maskAt + i];
+            if (C == 2) unmask = IMAX(unmask, v[maskAt + nb + i]);
+            unmask = S16(IMIN(unmask, 0) - (mask_avg + diff * (i - midband)));
+            v[dynallocAt + i] = 0;
+            if (unmask > 256)
+            {
+                v[dynallocAt + i] = unmask - 256;
+                count_dynalloc++;
+            }
+        }
+        if (count_dynalloc >= 3)
+        {
+            // Dynalloc in many bands: the first masking rate was probably too low.
+            mask_avg += 256;
+            int off = mask_avg > 0 ? 1 : 0;                                   // something went really wrong: no masking
+            if (off != 0) mask_avg = diff = 0;
+            for (int i = 0; i < mask_end; i++) v[dynallocAt + i] = off != 0 ? 0 : IMAX(0, v[dynallocAt + i] - 256);
+        }
+        masking = S16(mask_avg + 205);
+        trim = S16(64 * diff);
+    }
+
+    /// <summary>
+    /// libopus dynalloc_analysis without tonality analysis: per-band dynamic allocation boosts
     /// (<paramref name="offsets"/>, in quanta), their total (<paramref name="tot_boost"/>, 1/8 bits), the importance of each band
-    /// (for tf_analysis), the spread weights (for spreading_decision); returns maxDepth. <paramref name="scratchAt"/> holds 6 *
-    /// NbEBands ints.
+    /// (for tf_analysis), the spread weights (for spreading_decision); returns maxDepth. <paramref name="surroundAt"/> has the
+    /// least dynalloc of each band that a surround mask asks for (0 without one), <paramref name="scratchAt"/> holds 6 * NbEBands
+    /// ints; both are in <paramref name="v"/>. The first <paramref name="leakBands"/> bands get more by what their neighbours
+    /// leak into them (<paramref name="leak"/>, in 1/64).
     /// </summary>
     public static int DynallocAnalysis(CeltModeGpu m, ArrayView<int> bandLogE, int logAt, ArrayView<int> bandLogE2, int log2At,
         ArrayView<int> oldBandE, int oldAt, int start, int end, int C, ArrayView<int> offsets, int offAt, int lsb_depth, int isTransient,
         int vbr, int constrained_vbr, int LM, int effectiveBytes, ref int tot_boost_, int lfe, ArrayView<int> importance, int impAt,
-        ArrayView<int> spread_weight, int swAt, ArrayView<int> v, int scratchAt)
+        ArrayView<int> spread_weight, int swAt, int surroundAt, ArrayView<int> v, int scratchAt, ArrayView<int> leak, int leakAt, int leakBands)
     {
         int nb = CeltModeTables.NbEBands;
         int followerAt = scratchAt, floorAt = scratchAt + 2 * nb, e3At = scratchAt + 3 * nb, maskAt = scratchAt + 4 * nb, sigAt = scratchAt + 5 * nb;
@@ -627,7 +684,8 @@ public static class CeltEncoderAnalysisGpu
                 for (int i = start; i < end; i++)
                     v[followerAt + i] = S16(IMAX(0, bandLogE[logAt + i] - v[followerAt + i]));
             }
-            // (surround_dynalloc is 0 without an energy mask)
+            for (int i = start; i < end; i++)
+                v[followerAt + i] = IMAX(v[followerAt + i], v[surroundAt + i]);
             for (int i = start; i < end; i++)
                 importance[impAt + i] = PSHR32(13 * CeltFixed.celt_exp2(IMIN(v[followerAt + i], 4096)), 16);
             // For non-transient CBR/CVBR frames, halve the dynalloc contribution
@@ -639,6 +697,8 @@ public static class CeltEncoderAnalysisGpu
                 if (i < 8) v[followerAt + i] = S16(v[followerAt + i] * 2);
                 if (i >= 12) v[followerAt + i] = HALF16(v[followerAt + i]);
             }
+            for (int i = start; i < IMIN(leakBands, end); i++)
+                v[followerAt + i] = S16(v[followerAt + i] + 16 * leak[leakAt + i]);   // QCONST16(1.f/64.f, DB_SHIFT)
             for (int i = start; i < end; i++)
             {
                 v[followerAt + i] = IMIN(v[followerAt + i], 4096);

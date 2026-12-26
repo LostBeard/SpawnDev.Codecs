@@ -71,16 +71,23 @@ internal static class WebPLossyEncTables
 
     /// <summary>
     /// libwebp VP8SetSegmentParams' power law, q(alpha) = clip((int)(127 * (1 - c_base ^ (1 - amp * alpha))), 0, 127), for
-    /// every segment susceptibility alpha in [-127, 127] (index alpha + 127). Built on the host from the CONFIG only (quality,
-    /// sns): it needs double-precision pow rounded like libwebp's, which WGSL does not have.
+    /// every segment susceptibility alpha in [-127, 127] (index alpha + 127). Built on the host from the pass's quality and sns: it
+    /// needs double-precision pow rounded like libwebp's, which WGSL does not have. <paramref name="complexity"/>: the picture's
+    /// alpha (0..255) with emulate_jpeg_size, whose base is QualityToJPEGCompression.
     /// </summary>
-    public static int[] BuildQuantTable(float quality, int snsStrength)
+    public static int[] BuildQuantTable(float quality, int snsStrength, int? complexity = null)
     {
         var q = new int[255];
         double amp = 0.9 * snsStrength / 100.0 / 128.0;
         double Q = quality / 100.0;
         double linearC = Q < 0.75 ? Q * (2.0 / 3.0) : 2.0 * Q - 1.0;
         double cBase = Math.Pow(linearC, 1 / 3.0);
+        if (complexity is int c0)
+        {
+            const double aMin = 0.30, aMax = 0.85, expMin = 0.4, expMax = 0.9, slope = (expMin - expMax) / (aMax - aMin);
+            double alpha = c0 / 255.0;
+            cBase = Math.Pow(Q, alpha > aMax ? expMin : alpha < aMin ? expMax : expMax + slope * (alpha - aMin));
+        }
         for (int a = -127; a <= 127; a++)
         {
             double expn = 1.0 - amp * a;

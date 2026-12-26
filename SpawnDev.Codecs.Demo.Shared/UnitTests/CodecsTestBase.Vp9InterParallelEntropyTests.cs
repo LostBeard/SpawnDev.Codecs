@@ -1,9 +1,10 @@
-// Vp9EncoderGpu's parallel entropy for inter frames (Vp9InterSymbols mode pass + symbol pass + Vp8BoolEncoderParallelGpu)
-// must code what the serial walker (Vp9InterEntropy.StepKernel) codes: the same bytes for every frame and the same
+// Vp9EncoderGpu's symbol passes for inter frames (Vp9BlockSymbols: mode pass, symbol pass), with the parallel and with the serial bool
+// coder (Vp8BoolEncoderParallelGpu), must code what the serial walker (Vp9InterEntropy.StepKernel) codes: the same bytes for every frame and the same
 // symbol counts (backward adaptation reads them, so a wrong count changes the NEXT frame's probabilities: the frames
 // after the first inter frame check that too). Every motion field of Vp9EncoderGpu_InterFrames_* (zero, one MV, the
 // NEAREST / NEAR / ZERO / NEW mix with MVs outside the picture, skipped halves, a skipped checkerboard, the motion
-// search), every edge-leaf size, fine and coarse quantizers, and a production size.
+// search), every edge-leaf size, fine and coarse quantizers, and a production size. The walker knows one block and transform size per
+// position, so nothing is chosen here (Vp9EncoderGpu_TransformSizes_* and _SmallBlocks_*, _LargeBlocks_*, _ForwardUpdates_* check that).
 
 using SpawnDev.Codecs.Video.Vp9;
 using SpawnDev.UnitTesting;
@@ -38,15 +39,18 @@ public abstract partial class CodecsTestBase
                     int[] mix = { 0, PackIntMv(-4, 6), PackIntMv(-4, 6), PackIntMv(4, -6), PackIntMv(250, -380), 0, PackIntMv(-130, 2), PackIntMv(-4, 6) };
                     for (int i = 0; i < mvs!.Length; i++) mvs[i] = field == 1 ? PackIntMv(-4, 6) : mix[(i * 5 + i / cols * 3) % mix.Length];
                 }
-                using var serial = new Vp9EncoderGpu(acc) { DebugMvs = mvs, SerialEntropy = true };
-                using var parallel = new Vp9EncoderGpu(acc) { DebugMvs = mvs, SerialEntropy = false };
+                using var serial = new Vp9EncoderGpu(acc) { DebugMvs = mvs, SerialEntropy = true, WalkerEntropy = true, TransformSizes = false, SmallBlocks = false, LargeBlocks = false, LargeIntraBlocks = false, IntraBlocks = false, SwitchableFilters = false, GoldenReferences = false, HighPrecisionVectors = false, ForwardUpdates = false };
+                using var serialCoder = new Vp9EncoderGpu(acc) { DebugMvs = mvs, SerialEntropy = true, TransformSizes = false, SmallBlocks = false, LargeBlocks = false, LargeIntraBlocks = false, IntraBlocks = false, SwitchableFilters = false, GoldenReferences = false, HighPrecisionVectors = false, ForwardUpdates = false };
+                using var parallel = new Vp9EncoderGpu(acc) { DebugMvs = mvs, SerialEntropy = false, TransformSizes = false, SmallBlocks = false, LargeBlocks = false, LargeIntraBlocks = false, IntraBlocks = false, SwitchableFilters = false, GoldenReferences = false, HighPrecisionVectors = false, ForwardUpdates = false };
                 long total = 0;
                 for (int n = 0; n < frames; n++)
                 {
                     var (y, u, v) = Vp9TestClipFrame(w, h, n, flat: field == 3 ? 1 : field == 4 ? 2 : 0);
                     var (a, aKey) = await serial.EncodeFrameAsync(y, u, v, w, h, q);
                     var (b, bKey) = await parallel.EncodeFrameAsync(y, u, v, w, h, q);
+                    var (s, _) = await serialCoder.EncodeFrameAsync(y, u, v, w, h, q);
                     total += b.Length;
+                    if (!s.AsSpan().SequenceEqual(a)) { failures.Add($"{tag} frame {n} ({(aKey ? "key" : "inter")}): the symbol pass with the serial coder: {s.Length} bytes, not the walker's {a.Length}"); break; }
                     if (aKey != bKey) { failures.Add($"{tag} frame {n}: key {bKey}, serial {aKey}"); break; }
                     if (a.Length != b.Length) { failures.Add($"{tag} frame {n} ({(aKey ? "key" : "inter")}): {b.Length} bytes, serial {a.Length}"); break; }
                     int first = -1;

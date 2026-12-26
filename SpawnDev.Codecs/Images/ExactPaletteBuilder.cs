@@ -47,7 +47,6 @@ internal sealed class ExactPaletteBuilder : IDisposable
     // Loaded lazily by EnsureKernelsAsync (awaited loads; the constructor compiles nothing).
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, int> _scanAlpha = null!;
     private Action<Index1D, ArrayView<int>, int> _setLimit = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, int, int> _setLimitFrom = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int> _insert = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>> _finishCount = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>> _finishRank = null!;
@@ -80,7 +79,6 @@ internal sealed class ExactPaletteBuilder : IDisposable
         await KernelLoadBatch.TogetherAsync(a,
             async () => _scanAlpha = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, int>(ScanAlphaKernel),
             async () => _setLimit = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int>(SetLimitKernel),
-            async () => _setLimitFrom = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int>(SetLimitFromKernel),
             async () => _insert = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int>(InsertKernel),
             async () => _finishCount = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(FinishCountKernel),
             async () => _finishRank = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(FinishRankKernel));
@@ -111,16 +109,6 @@ internal sealed class ExactPaletteBuilder : IDisposable
         _setLimit(1, _state.View, maxColors);
     }
 
-    /// <summary>
-    /// Like <see cref="SetLimit"/>, but the reserved transparent index is decided by a flag that lives on the
-    /// accelerator (<paramref name="flags"/>[<paramref name="flagIndex"/>] != 0), e.g. "some frame of the animation
-    /// has a transparent pixel". Lets a per-frame builder follow an animation-wide decision without a host readback.
-    /// </summary>
-    public void SetLimitFrom(ArrayView<int> flags, int flagIndex, int maxColors)
-    {
-        _setLimitFrom(1, _state.View, flags, flagIndex, maxColors);
-    }
-
     /// <summary>Pixels per insert launch (one launch over a whole large picture was 17 ms on CUDA: hash probes contend).</summary>
     public const int InsertPixelsPerLaunch = 1 << 16;
 
@@ -147,13 +135,6 @@ internal sealed class ExactPaletteBuilder : IDisposable
     private static void SetLimitKernel(Index1D _, ArrayView<int> state, int maxColors)
     {
         state[ExactPaletteState.Limit] = maxColors - state[ExactPaletteState.HasTransparent];
-    }
-
-    private static void SetLimitFromKernel(Index1D _, ArrayView<int> state, ArrayView<int> flags, int flagIndex, int maxColors)
-    {
-        int reserved = 0;
-        if (flags[flagIndex] != 0) reserved = 1;
-        state[ExactPaletteState.Limit] = maxColors - reserved;
     }
 
     private static void InsertKernel(

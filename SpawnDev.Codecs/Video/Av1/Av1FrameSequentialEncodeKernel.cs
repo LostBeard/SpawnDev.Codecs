@@ -59,7 +59,7 @@
 //   - tx_mode = LARGEST, reduced_tx_set = 1.
 //
 // Working memory (device buffers of the kernel class, grow-only):
-//   coefficients   per tile: 16x16 slots * SlotInts ints (384 coefficients, then 12 block contexts)
+//   coefficients   per tile: 16x16 slots * SlotInts ints (384 coefficients, then 24 block contexts)
 //   transform lane bytes: above edge (33), left edge (33), predict (256); ints: forward output / quantized
 //                  coefficients [0..N), dequant [N..2N), inverse output [2N..3N), inverse scratch [3N..4N+16);
 //                  shorts: the residual
@@ -123,6 +123,44 @@ public struct Av1FrameSeqEncodeParams
     public int ReconUOff;
     /// <summary>V plane offset within the recon byte buffer.</summary>
     public int ReconVOff;
+    /// <summary>1: the stream has no chroma. The chroma planes are there and neutral, and no block predicts, codes or prices them (Av1InterEncodeKernels).</summary>
+    public int Monochrome;
+
+    /// <summary>1: chroma planes as large as luma's (4:4:4, Av1InterFrameEncoderGpu's streams alone); 0: 4:2:0, or 4:2:2 (<see cref="HalfChroma"/>).</summary>
+    public int FullChroma;
+
+    /// <summary>1: chroma planes half as wide as luma's and as high (4:2:2, Av1InterFrameEncoderGpu's streams alone).</summary>
+    public int HalfChroma;
+
+    /// <summary>1: the frame's blocks may have any transform type their size allows (reduced_tx_set 0; Av1InterFrameEncoderGpu's inter frames alone).</summary>
+    public int AllTypes;
+
+    /// <summary>The references that the picture has a movement of its own against (Av1GlobalMotion): bit n is that of the name n. Their blocks do not say with GLOBALMV that they stand still.</summary>
+    public int GlobalModels;
+
+    /// <summary>1: inter blocks may be 4 pixels wide or high (Av1NarrowBlockKernels): the passes behind that one look for blocks at every 4x4 unit, not at the 8x8 units alone.</summary>
+    public int Narrow;
+
+    /// <summary>Bits a sample: 8, 10 or 12 (above 8 in Av1InterFrameEncoderGpu's streams alone).</summary>
+    public int BitDepth;
+
+    /// <summary>The quantizer's DC and AC steps of U and of V (Av1InterFrameEncoderGpu alone; luma's are launch arguments).</summary>
+    public int UDc, UAc, VDc, VAc;
+
+    /// <summary>What a bit of U and of V is worth against one of luma, in 1/256: 256 where their AC step is luma's, less for a finer one (Av1InterFrameEncoderGpu alone).</summary>
+    public int UWorth, VWorth;
+
+    /// <summary>The levels of the frame's quantizer matrices, four bits each for Y, U and V, as 15 less the level: 0, no matrices (Av1InterFrameEncoderGpu alone).</summary>
+    public int Matrices;
+
+    /// <summary>Where the 16x16 positions' segments are in the encoder's constants; 0: the frame has no segments (Av1SegmentKernels; Av1InterFrameEncoderGpu alone).</summary>
+    public int SegmentMapAt;
+
+    /// <summary>1: no block reaches over two segments (a caller's map); 0: a larger block has one of its own; 2: that too, but blocks that are merged have the same one (skipped blocks say theirs).</summary>
+    public int SegmentsApart;
+
+    /// <summary>Where the superblocks' quantizers and filter levels are in the encoder's constants; 0: they have the frame's (Av1SuperblockKernels; Av1InterFrameEncoderGpu alone).</summary>
+    public int SuperblocksAt;
 
     /// <summary>Tile columns of the frame (<see cref="Av1TileLayout"/>).</summary>
     public int TileCols;
@@ -260,10 +298,19 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
 
     /// <summary>
     /// Ints of a 16x16 slot in the coefficient buffer: its coefficients, then the entropy contexts of its transform
-    /// blocks (<see cref="Av1CoefEncoderGpu.ContextOf"/>: leaf * 3 + plane; leaf 0 for a 16x16 leaf, 0 .. 3 for the
-    /// 8x8 leaves), which the symbol pass of the leaves below and to the right reads.
+    /// blocks (<see cref="Av1CoefEncoderGpu.ContextOf"/>), which the symbol pass of the blocks below and to the right reads:
+    /// 16 of luma, one per 4x4 unit, then 4 of U and 4 of V, one per 8x8 luma unit (<see cref="ContextAt"/>).
     /// </summary>
-    public const int SlotInts = CoefsPerSlot + 12;
+    public const int SlotInts = CoefsPerSlot + 24;
+
+    /// <summary><see cref="SlotInts"/> of a frame's slots: with full chroma 256 coefficients of each plane, then 16 contexts of each; 4:2:2's chroma has half of that.</summary>
+    internal static int SlotIntsOf(Av1FrameSeqEncodeParams p) => SlotInts + p.HalfChroma * (SlotInts / 3) + p.FullChroma * SlotInts;
+
+    /// <summary><see cref="CoefsPerSlot"/> of a frame's slots.</summary>
+    private static int CoefsOf(Av1FrameSeqEncodeParams p) => CoefsPerSlot + p.HalfChroma * (CoefsPerSlot / 3) + p.FullChroma * CoefsPerSlot;
+
+    /// <summary><see cref="CoefsPerLeaf8"/> of a frame's slots: with full chroma 64 of each plane, 4:2:2: 32 of a chroma one.</summary>
+    internal static int LeafIntsOf(Av1FrameSeqEncodeParams p) => CoefsPerLeaf8 + p.HalfChroma * (CoefsPerLeaf8 / 3) + p.FullChroma * CoefsPerLeaf8;
 
     /// <summary>Bytes of the levels scratch one symbol thread needs (libaom's padded levels buffer of a 16x16 block and slack).</summary>
     internal const int LevelsLength = 1384;
@@ -278,9 +325,9 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     internal const int XfShortLength = 256;
 
     // A tile's range coder between launches, in its scratchInt slot.
-    private const int StStarted = 0;
-    private const int StDone = 1;
-    private const int StEnc = 2;   // Av1RangeEncoderGpu.StateInts
+    internal const int StStarted = 0;
+    internal const int StDone = 1;
+    internal const int StEnc = 2;   // Av1RangeEncoderGpu.StateInts
 
     /// <summary>Minimum scratchInt length per tile (the range coder's state between launches).</summary>
     public const int MinScratchIntLength = StEnc + Av1RangeEncoderGpu.StateInts;
@@ -909,9 +956,39 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
             bool inside = (miRowLeaf < p.FrameMiRows) & (miColLeaf < p.FrameMiCols);
             if (inside)
                 TransformLeaf(src, recon, coefs, slotBase + (whole16 ? 0 : k * CoefsPerLeaf8),
-                    slotBase + CoefsPerSlot + (whole16 ? 0 : k * 3),
+                    slotBase,
                     qDc, qAc, xfByte, xfInt, xfShort, miRowLeaf, miColLeaf, whole16, p);
+            if (inside) SpreadContexts(p, coefs, slotBase, miRowLeaf, miColLeaf, whole16 ? 4 : 2);
         }
+    }
+
+    /// <summary>
+    /// Where the entropy context of <paramref name="plane"/> is for the 4x4 luma unit at mi (<paramref name="miRow"/>, <paramref name="miCol"/>), in the slot of
+    /// its 16x16 position at <paramref name="slotBase"/>. Chroma has one for each of its own 4x4 units: an 8x8 luma unit, with full chroma a 4x4 one, with 4:2:2 one of 8x4. A tile starts at a
+    /// superblock, so rows and columns of the frame do.
+    /// </summary>
+    internal static int ContextAt(Av1FrameSeqEncodeParams p, int slotBase, int plane, int miRow, int miCol)
+    {
+        int ssx = Av1InterEncodeKernels.SsX(p, plane), ssy = Av1InterEncodeKernels.SsY(p, plane);
+        return slotBase + CoefsOf(p) + (plane == 0 ? 0 : 16 + (plane - 1) * (16 >> (ssx + ssy))) + ((miRow & 3) >> ssy) * (4 >> ssx) + ((miCol & 3) >> ssx);
+    }
+
+    /// <summary>
+    /// The entropy context of a block of <paramref name="size4"/> 4x4 luma units a side (2 or 4; <paramref name="high4"/>: as many down, if not the same) from its first unit to every one it covers: what reads them
+    /// (<see cref="BlockContextAt"/>) need not know the block's size.
+    /// </summary>
+    internal static void SpreadContext(Av1FrameSeqEncodeParams p, ArrayView<int> coefs, int slotBase, int plane, int miRow, int miCol, int size4, int high4 = 0)
+    {
+        int value = coefs[ContextAt(p, slotBase, plane, miRow, miCol)], down = 1 << Av1InterEncodeKernels.SsY(p, plane), across = 1 << Av1InterEncodeKernels.SsX(p, plane);
+        for (int r = 0; r < (high4 == 0 ? size4 : high4); r += down)
+            for (int c = 0; c < size4; c += across)
+                coefs[ContextAt(p, slotBase, plane, miRow + r, miCol + c)] = value;
+    }
+
+    /// <summary><see cref="SpreadContext"/> of the three planes.</summary>
+    internal static void SpreadContexts(Av1FrameSeqEncodeParams p, ArrayView<int> coefs, int slotBase, int miRow, int miCol, int size4, int high4 = 0)
+    {
+        for (int plane = 0; plane < 3; plane++) SpreadContext(p, coefs, slotBase, plane, miRow, miCol, size4, high4);
     }
 
     /// <summary>
@@ -926,7 +1003,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     /// </summary>
     private static void TransformLeaf(
         ArrayView<byte> src, ArrayView<byte> recon,
-        ArrayView<int> coefs, int coefBase, int ctxBase,
+        ArrayView<int> coefs, int coefBase, int slotBase,
         int qDc, int qAc,
         ArrayView<byte> xfByte, ArrayView<int> xfInt, ArrayView<short> xfShort,
         int miRow, int miCol, bool is16, Av1FrameSeqEncodeParams p)
@@ -939,7 +1016,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
             TransformPlane(
                 src, p.YPlaneOff, p.Width, p.Width, p.Height,
                 recon, 0, p.ReconWidth,
-                coefs, coefBase, ctxBase,
+                coefs, coefBase, ContextAt(p, slotBase, 0, miRow, miCol),
                 qDc, qAc,
                 xfByte, xfInt, xfShort,
                 plane: 0,
@@ -957,7 +1034,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
                 src, luma ? p.YPlaneOff : (plane == 1 ? p.UPlaneOff : p.VPlaneOff),
                 luma ? p.Width : p.ChromaWidth, luma ? p.Width : p.ChromaWidth, luma ? p.Height : p.ChromaHeight,
                 recon, luma ? 0 : (plane == 1 ? p.ReconUOff : p.ReconVOff), luma ? p.ReconWidth : reconChromaW,
-                coefs, luma ? coefBase : coefBase + 256 + (plane - 1) * 64, ctxBase + plane,
+                coefs, luma ? coefBase : coefBase + 256 + (plane - 1) * 64, ContextAt(p, slotBase, plane, miRow, miCol),
                 qDc, qAc,
                 xfByte, xfInt, xfShort,
                 plane,
@@ -974,7 +1051,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
                 TransformPlane(
                     src, plane == 1 ? p.UPlaneOff : p.VPlaneOff, p.ChromaWidth, p.ChromaWidth, p.ChromaHeight,
                     recon, plane == 1 ? p.ReconUOff : p.ReconVOff, reconChromaW,
-                    coefs, coefBase + 64 + (plane - 1) * 16, ctxBase + plane,
+                    coefs, coefBase + 64 + (plane - 1) * 16, ContextAt(p, slotBase, plane, miRow, miCol),
                     qDc, qAc,
                     xfByte, xfInt, xfShort,
                     plane,
@@ -1035,6 +1112,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     /// <paramref name="coefBase"/>; the block's entropy context to <paramref name="ctxIndex"/>), and the reconstruction a decoder
     /// makes from them, to <paramref name="reconBuf"/> at <paramref name="reconBase"/>. Shared by key frames (after the DC
     /// prediction) and inter frames (after the motion compensation). txW / txH / txSizeIdx are CONSTANTS at every call site.
+    /// <paramref name="deadZone"/>: the quantizer's (Av1ForwardQuantizerGpu.DeadZone); 0, a constant, rounds to nearest.
     /// </summary>
     internal static void CodeResidual(
         ArrayView<byte> srcBuf, int srcPlaneOff, int srcStride, int srcW, int srcH,
@@ -1042,7 +1120,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
         ArrayView<int> coefs, int coefBase, int ctxIndex,
         int qDc, int qAc,
         ArrayView<byte> xfByte, int predictOff, ArrayView<int> xfInt, ArrayView<short> xfShort,
-        int xPx, int yPx, int txW, int txH, int txSizeIdx)
+        int xPx, int yPx, int txW, int txH, int txSizeIdx, int deadZone = 0)
     {
         int n = txW * txH;
         // Compute residual = src - predict into xfShort[0..+n).
@@ -1081,7 +1159,8 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
         }
 
         // Quantize in place, then hand the block to the entropy pass. A block with a nonzero coefficient has eob > 0.
-        Av1ForwardQuantizerGpu.QuantizeBlock(xfInt, 0, n, qDc, qAc);
+        if (deadZone == 0) Av1ForwardQuantizerGpu.QuantizeBlock(xfInt, 0, n, qDc, qAc);
+        else Av1ForwardQuantizerGpu.QuantizeBlockDeadZone(xfInt, 0, n, qDc, qAc, deadZone);
         int any = 0;
         for (int i = 0; i < n; i++)
         {
@@ -1128,7 +1207,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
         int sbMiCol = p.TileMiColStart + sbCol * 16;
 
         if (q == 0)
-            SymbolizeSplit(sym, slotBase, ref n, constsUshort, p, sbMiRow, sbMiCol, BsizeBlock64x64, 8);
+            SymbolizeSplit(sym, slotBase, ref n, constsUshort, p, sbMiRow, sbMiCol, BsizeBlock64x64, 8, GetPartitionContext(p, sbMiRow, sbMiCol, BsizeBlock64x64));
 
         int q32 = q >> 2;
         int q16 = q & 3;
@@ -1138,7 +1217,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
         if (!in32) return;
 
         if (q16 == 0)
-            SymbolizeSplit(sym, slotBase, ref n, constsUshort, p, miRow32, miCol32, BsizeBlock32x32, 4);
+            SymbolizeSplit(sym, slotBase, ref n, constsUshort, p, miRow32, miCol32, BsizeBlock32x32, 4, GetPartitionContext(p, miRow32, miCol32, BsizeBlock32x32));
 
         int miRow16 = miRow32 + (q16 >> 1) * 4;
         int miCol16 = miCol32 + (q16 & 1) * 4;
@@ -1150,10 +1229,9 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
         // Crossing the bottom / right edge: PARTITION_NONE is not codable; SPLIT, then the 8x8 leaves inside.
         bool whole16 = (miRow16 + 2 < frameMiRows) & (miCol16 + 2 < frameMiCols);
         if (whole16)
-            SymbolizePartition(sym, slotBase, ref n, constsUshort, p,
-                miRow16, miCol16, BsizeBlock16x16, PartitionNone);
+            SymbolizePartition(sym, slotBase, ref n, constsUshort, BsizeBlock16x16, PartitionNone, GetPartitionContext(p, miRow16, miCol16, BsizeBlock16x16));
         else
-            SymbolizeSplit(sym, slotBase, ref n, constsUshort, p, miRow16, miCol16, BsizeBlock16x16, 2);
+            SymbolizeSplit(sym, slotBase, ref n, constsUshort, p, miRow16, miCol16, BsizeBlock16x16, 2, GetPartitionContext(p, miRow16, miCol16, BsizeBlock16x16));
 
         // One loop and ONE SymbolizeLeaf call site for both cases (a second call site would be a second copy of the
         // whole leaf syntax in the generated shader): 1 iteration for the 16x16 leaf, 4 for the 8x8 positions.
@@ -1168,8 +1246,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
             {
                 // An 8x8 block that starts inside is whole: always the full (4-symbol) partition CDF.
                 if (!whole16)
-                    SymbolizePartition(sym, slotBase, ref n, constsUshort, p,
-                        miRowLeaf, miColLeaf, BsizeBlock8x8, PartitionNone);
+                    SymbolizePartition(sym, slotBase, ref n, constsUshort, BsizeBlock8x8, PartitionNone, GetPartitionContext(p, miRowLeaf, miColLeaf, BsizeBlock8x8));
 
                 SymbolizeLeaf(sym, slotBase, ref n,
                     constsByte, constsUshort,
@@ -1184,47 +1261,51 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     /// The partition syntax of a block the walker splits (libaom write_partition / AV1 spec 5.11.4): the full
     /// partition symbol when the block's lower and right halves both start inside the picture, split_or_horz when
     /// only the lower half is outside, split_or_vert when only the right half is outside, nothing when both are
-    /// (PARTITION_SPLIT is implied). <paramref name="halfMi"/> is half the block size in mi units.
+    /// (PARTITION_SPLIT is implied). <paramref name="halfMi"/> is half the block size in mi units; <paramref name="ctx"/>: the block's partition context;
+    /// <paramref name="named"/>: entries that name their CDF (Av1SymbolStreamGpu.Named).
     /// </summary>
     internal static void SymbolizeSplit(
         ArrayView<int> sym, long slotBase, ref int n,
         ArrayView<ushort> constsUshort,
         Av1FrameSeqEncodeParams p,
-        int miRow, int miCol, int bsize, int halfMi)
+        int miRow, int miCol, int bsize, int halfMi, int ctx, bool named = false)
     {
         bool hasRows = miRow + halfMi < p.FrameMiRows;
         bool hasCols = miCol + halfMi < p.FrameMiCols;
         if (hasRows & hasCols)
         {
-            SymbolizePartition(sym, slotBase, ref n, constsUshort, p, miRow, miCol, bsize, PartitionSplit);
+            SymbolizePartition(sym, slotBase, ref n, constsUshort, bsize, PartitionSplit, ctx, named);
         }
         else if (hasCols)
         {
             // bottom edge: SPLIT (1) or HORZ (0)
-            int ctx = GetPartitionContext(p, miRow, miCol, bsize);
-            Av1SymbolStreamGpu.Cdf(sym, slotBase, ref n, 1, constsUshort,
-                Av1KeyframeConstantsGpu.PartitionSplitOrHorzCdfOffset + ctx * 3, 2);
+            if (named)
+                Av1SymbolStreamGpu.Named(sym, slotBase, ref n, 1, Decoder.Av1ContextLayout.PartitionCdf + ctx * 11, 2, Av1SymbolStreamGpu.Edge.SplitOrHorizontal);
+            else
+                Av1SymbolStreamGpu.Cdf(sym, slotBase, ref n, 1, constsUshort,
+                    Av1KeyframeConstantsGpu.PartitionSplitOrHorzCdfOffset + ctx * 3, 2);
         }
         else if (hasRows)
         {
             // right edge: SPLIT (1) or VERT (0)
-            int ctx = GetPartitionContext(p, miRow, miCol, bsize);
-            Av1SymbolStreamGpu.Cdf(sym, slotBase, ref n, 1, constsUshort,
-                Av1KeyframeConstantsGpu.PartitionSplitOrVertCdfOffset + ctx * 3, 2);
+            if (named)
+                Av1SymbolStreamGpu.Named(sym, slotBase, ref n, 1, Decoder.Av1ContextLayout.PartitionCdf + ctx * 11, 2, Av1SymbolStreamGpu.Edge.SplitOrVertical);
+            else
+                Av1SymbolStreamGpu.Cdf(sym, slotBase, ref n, 1, constsUshort,
+                    Av1KeyframeConstantsGpu.PartitionSplitOrVertCdfOffset + ctx * 3, 2);
         }
     }
 
-    /// <summary>A partition CDF symbol.</summary>
+    /// <summary>A partition CDF symbol, in the partition context <paramref name="ctx"/>.</summary>
     internal static void SymbolizePartition(
         ArrayView<int> sym, long slotBase, ref int n,
         ArrayView<ushort> constsUshort,
-        Av1FrameSeqEncodeParams p,
-        int miRow, int miCol, int bsize, int partition)
+        int bsize, int partition, int ctx, bool named = false)
     {
-        int ctx = GetPartitionContext(p, miRow, miCol, bsize);
         int nsyms = PartitionCdfNsyms(bsize);
         long cdfBase = Av1KeyframeConstantsGpu.PartitionCdfOffset + ctx * 11;
-        Av1SymbolStreamGpu.Cdf(sym, slotBase, ref n, partition, constsUshort, cdfBase, nsyms);
+        if (named) Av1SymbolStreamGpu.Named(sym, slotBase, ref n, partition, Decoder.Av1ContextLayout.PartitionCdf + ctx * 11, nsyms);
+        else Av1SymbolStreamGpu.Cdf(sym, slotBase, ref n, partition, constsUshort, cdfBase, nsyms);
     }
 
     // ===========================================================================
@@ -1316,7 +1397,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
         int miRow, int miCol, int plane,
         int txSizeIdx,
         int txWMi, int txHMi,
-        Av1FrameSeqEncodeParams p, bool inter = false, int yMode = 0, int txSym = 1)
+        Av1FrameSeqEncodeParams p, bool inter = false, int yMode = 0, int txSym = 1, bool named = false)
     {
         // txSizeIdx is a CONSTANT at every call site (see SymbolizeLeaf): 2 = TX_16X16, 1 = TX_8X8, 0 = TX_4X4
         // (chroma of an edge 8x8 block). The quantized coefficients are the transform pass's, raster order.
@@ -1334,7 +1415,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
             coefs, coefBase,
             levels, p.LevelsOff,
             txSizeIdx, plane, qctx: GetQctx(p.BaseQIndex),
-            txbSkipCtx, dcSignCtx, qindex: p.BaseQIndex, inter, yMode, txSym);
+            txbSkipCtx, dcSignCtx, qindex: p.BaseQIndex, inter, yMode, txSym, named);
     }
 
     // ===========================================================================
@@ -1426,7 +1507,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     private const int PartitionPlaneOffset = 4;
 
     private const int PartitionNone = 0;
-    private const int PartitionSplit = 3;
+    internal const int PartitionSplit = 3;
     /// <summary>libaom partition_context_lookup for BLOCK_16X16 (above and left).</summary>
     private const int PartitionContext16 = 28;
     /// <summary>libaom partition_context_lookup for BLOCK_8X8 (above and left).</summary>
@@ -1538,7 +1619,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     /// <summary>
     /// The context (cul_level + DC sign) of the transform block of <paramref name="plane"/> in the leaf that
     /// contains mi (<paramref name="miRow"/>, <paramref name="miCol"/>) of the tile: the transform pass stored it
-    /// after the coefficients of the leaf's 16x16 slot.
+    /// after the coefficients of the leaf's 16x16 slot, for every unit of the leaf (<see cref="SpreadContexts"/>).
     /// </summary>
     internal static int BlockContextAt(
         ArrayView<int> coefs, Av1FrameSeqEncodeParams p, int sbCols, int plane, int miRow, int miCol)
@@ -1548,12 +1629,11 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
         int sb = (row >> 2) * sbCols + (col >> 2);
         int q32 = ((row >> 1) & 1) * 2 + ((col >> 1) & 1);
         int q16 = (row & 1) * 2 + (col & 1);
-        int leaf = Is16At(p, miRow, miCol) ? 0 : ((miRow >> 1) & 1) * 2 + ((miCol >> 1) & 1);
-        return coefs[(sb * 16 + q32 * 4 + q16) * SlotInts + CoefsPerSlot + leaf * 3 + plane];
+        return coefs[ContextAt(p, (sb * 16 + q32 * 4 + q16) * SlotIntsOf(p), plane, miRow, miCol)];
     }
 
     /// <summary>The txb_skip CDF context of a block.</summary>
-    private static int GetTxbSkipContext(
+    internal static int GetTxbSkipContext(
         ArrayView<int> coefs, Av1FrameSeqEncodeParams p, int sbCols,
         int plane, int miRow, int miCol, int txWMi, int txHMi)
     {
@@ -1575,17 +1655,18 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     }
 
     /// <summary>The dc_sign CDF context of a block: the DC signs of the mi units above and to the left.</summary>
-    private static int GetDcSignContext(
+    internal static int GetDcSignContext(
         ArrayView<int> coefs, Av1FrameSeqEncodeParams p, int sbCols,
         int plane, int miRow, int miCol, int txWMi, int txHMi)
     {
-        int dcSign = 0;
+        // (a unit of the plane once: with 4:2:2 those above are two mi wide, those to the left one high)
+        int dcSign = 0, across = 1 << Av1InterEncodeKernels.SsX(p, plane), down = 1 << Av1InterEncodeKernels.SsY(p, plane);
         if (miRow > p.TileMiRowStart)
-            for (int i = 0; i < txWMi; i++)
+            for (int i = 0; i < txWMi; i += across)
                 if (miCol + i < p.FrameMiCols)
                     dcSign += DcSignDelta((BlockContextAt(coefs, p, sbCols, plane, miRow - 1, miCol + i) >> 6) & 0x3); // CoeffContextBits = 6
         if (miCol > p.TileMiColStart)
-            for (int i = 0; i < txHMi; i++)
+            for (int i = 0; i < txHMi; i += down)
                 dcSign += DcSignDelta((BlockContextAt(coefs, p, sbCols, plane, miRow + i, miCol - 1) >> 6) & 0x3);
         // libaom dc_sign_contexts[65]: 32 entries of 1, then 0, then 32 entries of 2.
         if (dcSign == 0) return 0;
@@ -1593,7 +1674,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     }
 
     /// <summary>libaom signs[3] = {0, -1, 1, 0} (4 entries with 4th = 0 padding).</summary>
-    private static int DcSignDelta(int sign)
+    internal static int DcSignDelta(int sign)
     {
         if (sign == 1) return -1;
         if (sign == 2) return 1;
