@@ -923,6 +923,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         if (rectangles && Again(_rectanglesLoad)) _rectanglesLoad = LoadRectanglesAsync();
         if (squares && Again(_squaresLoad)) _squaresLoad = LoadSquaresAsync();
         await _kernelsLoad!;
+        if (UsesLargeIntra & !lossless) await LoadLargeIntraAsync();   // loaded already, unless the options changed since (AVIF layers, then a picture without)
         if (lossless) await _losslessLoad!;
         if (rectangles) await _rectanglesLoad!;
         if (squares) await _squaresLoad!;
