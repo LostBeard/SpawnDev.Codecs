@@ -1664,7 +1664,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         SetSyntax(new(HighPrecisionVectors & SubPixelMotion & baseQIndex < HighPrecisionLimit, FrameFilter ?? (InterpolationFilters ? Av1InterEncodeKernels.SwitchableFilter : 0),
             SlotsOf(known, target, hidden) with { Kept = kept, Layer = TemporalLayer }, pairs, TransformTypes & baseQIndex > 0,
             OverlappedBlocks & baseQIndex > 0 | mayWarp, SkipModes: pairs & _hints, SelectTransforms: SplitTransforms & baseQIndex > 0, Warps: mayWarp, EarlierVectors: !resilient && ProjectVectors(known),
-            Kind: SwitchFrame ? Av1BetweenKind.Switch : Av1BetweenKind.Inter, Resilient: resilient, OwnProbabilities: FrameParallel, SkipModeWith: second));
+            Kind: SwitchFrame ? Av1BetweenKind.Switch : Av1BetweenKind.Inter, Resilient: resilient, OwnProbabilities: FrameParallel, SkipModeWith: pairs & _hints ? second : 0));
         await PlaceQuantizersAsync(Segments, Superblocks, name => known.Named(name) == known.Last ? Av1InterEncodeKernels.LastFrame : name);
         bool rules = LastSegments is { Rules: true }, still = LastSegments is { Still: true };
         if (still) await LoadStillAsync();
@@ -3412,7 +3412,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         await LoadSkipModesAsync();
         _skipModeCount.View.MemSetToZero();
         _countSkipModes!(new Index1D(cells), _mi.View, _skipModeCount.View);
-        if ((await _skipModeCount.CopyToHostAsync())[0] == 0) SetSyntax(LastSyntax with { SkipModes = false });
+        if ((await _skipModeCount.CopyToHostAsync())[0] == 0) SetSyntax(LastSyntax with { SkipModes = false, SkipModeWith = 0 });
     }
 
     /// <summary>The probabilities this frame starts from to <c>_prices</c>, and the buffers of the passes that price symbols.</summary>
