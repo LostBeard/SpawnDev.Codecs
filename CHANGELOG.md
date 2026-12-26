@@ -1,5 +1,21 @@
 # SpawnDev.Codecs CHANGELOG
 
+## 1.1.23 (2026-12-26)
+
+If your program opens files from others, please update.
+
+- **Fixed: files of a few hundred bytes could make a decoder take gigabytes of memory.** Files whose data cannot hold what their headers say are refused before memory is taken: PNG, lossy WebP,
+  Vorbis and WeightPack (FLAC since 1.1.22).
+- **New: `DecodeLimits`**, for formats in which a small file may well stand for a large picture. The decoders of pictures and video, FLAC, MP3, LZ4, Snappy, GDeflate and WeightPack, and the
+  film loaders have a property `Limits`. By default a picture or frame may have 268,435,456 pixels (16384 x 16384), compressed data may give 2 GB and sound 8 GB (WeightPack:
+  no limit); `DecodeLimits.None` lifts that. Above a limit there is a `DecodeLimitException`, before memory is taken.
+- **Fixed: a `Vp9DecoderGpu` that met about ten damaged packets refused every later one** (since 1.1.0).
+- **After a packet that did not decode, `Vp8DecoderGpu`, `Vp9DecoderGpu` and `Av1DecoderGpu` go on at the next key frame** (VP9 and AV1 also at an intra-only frame), and the inter frames before it throw,
+  as in libvpx and libaom. They would predict from the wrong pictures, and VP8 and AV1 gave those without a word. New: `Vp8DecodeError.AfterDamage`.
+- **AV1 says so where an OpenCL compiler makes wrong code for it**: AMD's for the Radeon RX 590 (OpenCL 3584.0) gave wrong pictures or ended the program. The AV1 decoder and encoders throw a
+  `NotSupportedException` there; `Av1DecoderGpu.IsSupportedAsync(accelerator)` tells beforehand. That card plays AV1 on the processor (`AcceleratorType.Velocity`).
+- Requires SpawnDev.ILGPU 5.4.80, as before.
+
 ## 1.1.22 (2026-12-25)
 
 Fixes only, no new features. If your program reads or writes FLAC files on NVIDIA cards, please update.

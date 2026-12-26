@@ -162,6 +162,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>Encodes the planes in <c>_source</c> into <paramref name="output"/>; returns the temporal unit's length.</summary>
     private async Task<int> EncodeSourceAsync(int baseQIndex, Av1TileLayout tiles, ArrayView1D<byte, Stride1D.Dense> output)
     {
+        await Av1Support.RequireAsync(_acc);
         if (!_hasReference) throw new InvalidOperationException("No reference: call SetReference with the key frame's reconstruction first.");
         int width = _p.Width, height = _p.Height;
         // motion search: the pyramid (source, then reference, in each level's buffer), then coarse to fine
@@ -222,6 +223,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     /// </summary>
     public async Task<byte[]> EncodeRepeatFrameAsync(int width, int height, int baseQIndex, Av1TileLayout tiles)
     {
+        await Av1Support.RequireAsync(_acc);
         Prepare(width, height, baseQIndex, tiles);
         _mvs!.View.MemSetToZero();
         await DecideModesAsync();   // every block skipped

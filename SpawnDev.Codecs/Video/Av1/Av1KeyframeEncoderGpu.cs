@@ -382,6 +382,7 @@ public sealed class Av1KeyframeEncoderGpu : IDisposable
         ArrayView1D<byte, global::ILGPU.Stride1D.Dense> vPlane,
         int width, int height, int baseQIndex, Av1TileLayout tiles)
     {
+        await Av1Support.RequireAsync(_accelerator);
         int yLen = width * height;
         int uvLen = ChromaWidth(width) * ChromaHeight(height);
         int srcLen = yLen + uvLen + uvLen;
@@ -446,6 +447,7 @@ public sealed class Av1KeyframeEncoderGpu : IDisposable
         if (outputs.Length < (long)frameCount * cap)
             throw new ArgumentException("outputs must hold frameCount * GetMaxEncodedSize bytes.", nameof(outputs));
         if (lengths.Length < frameCount) throw new ArgumentException("lengths must hold frameCount ints.", nameof(lengths));
+        await Av1Support.RequireAsync(_accelerator);
 
         int yLen = width * height;
         int uvLen = ChromaWidth(width) * ChromaHeight(height);

@@ -72,6 +72,8 @@ readback per batch instead of one per frame. The output of a batch is identical 
   scene-cut key frames, high-precision MVs, golden / altref, tuning of the motion search's cost settings, and the
   browser's own VP9 decoder in the browser lanes. The Wasm and OpenCL lanes were not run for the inter-frame encoder.
   Lossless is not implemented. Pictures wider than `Vp9InterEntropy.MaxMiCols * 8` pixels throw `NotSupportedException`.
+- AV1 does not run with AMD's OpenCL driver for the Radeon RX 590, whose compiler makes wrong code for it: decoders and encoders throw a `NotSupportedException`, and
+  `await Av1DecoderGpu.IsSupportedAsync(accelerator)` tells beforehand (it runs a small kernel once). The processor (`AcceleratorType.Velocity`) plays it there.
 - Decoders: `Av1DecoderGpu` has no known limit inside AV1 Main and High profile (12-bit Professional streams have no
   conformance vectors here yet); `Av1KeyframeDecoderGpu` (superseded) decodes multiples of 64 pixels, key frames only; `Vp9DecoderGpu` decodes
   profiles 0..3 (libvpx's 11 profile 1..3 vectors bit-exact on CUDA; the other backends follow in the release gate) and is bit-exact with libvpx on the CPU accelerator, Velocity, CUDA,
