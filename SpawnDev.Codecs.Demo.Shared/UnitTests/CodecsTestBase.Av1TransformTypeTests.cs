@@ -198,6 +198,34 @@ public abstract partial class CodecsTestBase
         finally { quantizers?.Dispose(); }
     }
 
+    /// <summary>Bands of 16 on the left of each 128 columns, of 8 on the right, in areas of 32x32: a brightness and a soft texture of its own in each.</summary>
+    private static int Av1LargeBandsSample(int w, int x, int y, int scene, int most)
+    {
+        int band2 = (x & 64) == 0 ? 4 : 3;
+        bool upright = ((x >> 5) + (y >> 5) + scene & 1) != 0;
+        int band = upright ? x >> band2 : y >> band2, along = upright ? y : x;
+        uint hash = (uint)(band * 374761393 + (along >> 5) * 668265263 + scene * 91138233);
+        hash = (hash ^ (hash >> 13)) * 1274126177;
+        double v = 60 + (hash >> 16 & 127) + 14 * Math.Sin(along * (0.12 + (hash >> 24 & 3) * 0.06) + (hash >> 8 & 7));
+        return Math.Clamp((int)Math.Round(v * most / 255), 0, most);
+    }
+
+    /// <summary>
+    /// Key frames with and without intra blocks of 32x16, 16x32, 32x8 and 8x32 beside those of 32x32, with the tools that files have, and with narrower blocks, more modes tried, quantizer matrices
+    /// and segments by activity besides.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_LargeIntraShapes_DecodesToTheReconstruction()
+        => Av1IntraChoiceAsync("halves and strips of 32x32", ("the files' tools", "narrower blocks, more modes, quantizers of their own"), Av1LargeBandsSample, (enc, rich, on) =>
+        {
+            enc.LargeIntraShapes = on;
+            if (!rich) return;
+            enc.IntraStrips = enc.IntraThrees = true;
+            enc.IntraRunners = 2;
+            enc.Matrices = new(2, 14);
+            enc.Segments = Av1Segments.AdaptiveQuantization(0.4);
+        }, enc => enc.CountLargeIntraShapesAsync(), (_, kind) => kind == 5 ? null : true);   // (without levels: as it comes)
+
     /// <summary>
     /// Key frames, and inter frames of a new scene, with and without a choice of intra blocks (<paramref name="set"/>), each in two sets of tools (<paramref name="tools"/>; the second argument:
     /// the second one). Every frame decodes to the encoder's reconstruction, in our decoder and in ffmpeg's; of what <paramref name="count"/> counts everything is in use that

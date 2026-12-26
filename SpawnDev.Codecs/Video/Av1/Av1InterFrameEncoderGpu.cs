@@ -2738,6 +2738,22 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         return n;
     }
 
+    /// <summary>The intra blocks of the last frame of 32x16, 16x32, 32x8 and 8x32, then how many of all of them have levels and how many have none (diagnostics).</summary>
+    internal async Task<int[]> CountLargeIntraShapesAsync()
+    {
+        int[] mi = await ReadModeInfoAsync();
+        var n = new int[6];
+        for (int m = 0, row = 0; row < _p.FrameMiRows; row++)
+            for (int col = 0; col < _p.FrameMiCols; col++, m += Av1Mi.Stride)
+            {
+                int kind = (mi[m + Av1Mi.BSize] - 1) switch { 8 => 0, 7 => 1, 19 => 2, 18 => 3, _ => -1 };
+                if (kind < 0 || mi[m + Av1Mi.RefFrame] != 0 || mi[m + Av1Mi.Origin] != ((row << 16) | col)) continue;
+                n[kind]++;
+                n[mi[m + Av1Mi.Skip] == 0 ? 4 : 5]++;
+            }
+        return n;
+    }
+
     /// <summary>The 4x4 cells of the last frame whose luma is predicted from above, from both sides, straight (90 or 180 degrees), from below left, by angle (diagnostics).</summary>
     internal async Task<int[]> CountDirectionalCellsAsync()
     {
@@ -3826,7 +3842,8 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _levelsAt = checked(tileCount * _coefStride);
         int largeInts = LargeTransforms | UsesLargeIntra ? checked(Av1LargeTransformKernels.Units(_p) * Av1LargeTransformKernels.UnitIntsOf(_p)) : 0;
         int shapes = LargeTransforms ? LargeShapes : 1;   // halves and strips of an area lie both ways
-        _coefs = _acc.Allocate1D<int>(_levelsAt + (LargeTransforms ? 2L : 1L) * shapes * largeInts);   // the chosen large blocks' levels, then the inter candidates'
+        // the chosen large blocks' levels, those higher than wide behind the others, then the inter candidates'
+        _coefs = _acc.Allocate1D<int>(_levelsAt + Math.Max((LargeTransforms ? 2L : 1L) * shapes, UsesLargeIntraShapes ? 2L : 1L) * largeInts);
         if (LargeTransforms)
         {
             int blocks = Av1LargeTransformKernels.Units(_p) * 4, records = blocks * 3 * (shapes > 1 ? Av1LargeTransformKernels.RecordsAnArea : 1);

@@ -355,14 +355,24 @@ internal static class Av1TransformSplitKernels
     /// <summary>What says that an intra block's luma transforms are <paramref name="depth"/> times half its size (tx_depth).</summary>
     internal static int DepthEntry(ArrayView<int> tab, ArrayView<int> mi, Av1FrameSeqEncodeParams tile, int miRow, int miCol, int bsize, int w4, int h4, int depth)
     {
+        int first = (miRow * tile.FrameMiCols + miCol) * Av1Mi.Stride;
+        return DepthEntry(tab, mi, miRow > tile.TileMiRowStart ? first - tile.FrameMiCols * Av1Mi.Stride : -1, miCol > tile.TileMiColStart ? first - Av1Mi.Stride : -1, bsize, w4, h4, depth);
+    }
+
+    /// <summary>The same with the cells above and to the left: -1 for none in the tile, -2 for a block that is not in the mode info yet, whose transform is as wide or as high.</summary>
+    internal static int DepthEntry(ArrayView<int> tab, ArrayView<int> mi, int above, int left, int bsize, int w4, int h4, int depth)
+    {
         // get_tx_size_context: which of the two neighbours has a transform, or is an inter block, at least as wide or as high
-        int first = (miRow * tile.FrameMiCols + miCol) * Av1Mi.Stride, context = 0;
+        int context = 0;
         for (int side = 0; side < 2; side++)
-            if (side == 0 ? miRow > tile.TileMiRowStart : miCol > tile.TileMiColStart)
+        {
+            int cell = side == 0 ? above : left;
+            if (cell == -2) context++;
+            else if (cell >= 0)
             {
-                int cell = first - (side == 0 ? tile.FrameMiCols : 1) * Av1Mi.Stride;
                 if (Side(tab, mi, cell, side, mi[cell + Av1Mi.RefFrame] > 0) >= (side == 0 ? w4 : h4) * 4) context++;
             }
+        }
         return Av1SymbolStreamGpu.NamedEntry(depth, Av1ContextLayout.TxSizeCdf + (Av1ParseKernels.TxSizeCat(bsize) * 3 + context) * 4, bsize <= Av1InterEncodeKernels.Block8x8 ? 2 : 3);
     }
 

@@ -1674,7 +1674,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     }
 
     /// <summary>libaom signs[3] = {0, -1, 1, 0} (4 entries with 4th = 0 padding).</summary>
-    private static int DcSignDelta(int sign)
+    internal static int DcSignDelta(int sign)
     {
         if (sign == 1) return -1;
         if (sign == 2) return 1;
