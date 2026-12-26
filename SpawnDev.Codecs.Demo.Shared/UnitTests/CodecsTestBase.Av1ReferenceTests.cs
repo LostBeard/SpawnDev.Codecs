@@ -84,6 +84,135 @@ public abstract partial class CodecsTestBase
     public Task Av1InterFrameEncoder_OlderReference_DecodesToTheReconstruction()
         => Av1ReferencesAsync("an older reference", Av1ReturningSample, (enc, on) => enc.OlderReference = on, 1, 0.95, 0.95);
 
+    /// <summary>
+    /// The key frame with a slot of its own (KeyReference), beside the last frame and the older one, and every block asked for each of them (AskEveryReference): up to the frame that becomes the older
+    /// reference the pictures are those without it; from then on the headers name the key frame where nothing is ahead, and blocks have it, alone and in pairs, until the next key frame.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task Av1InterFrameEncoder_KeyReference_DecodesToTheReconstruction()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var layouts = new Av1KeyframeEncoderGpu(acc) { TileSizeSuperblocks = VideoFileEncoderGpu.Av1TileSuperblocks };   // its tile layout only
+            var failures = new List<string>();
+            Av1InterFrameEncoderGpu Files() => VideoFileEncoderGpu.NewAv1Encoder(acc);
+            Av1InterFrameEncoderGpu Every()
+            {
+                var e = Files();
+                e.TransformTypes = e.RectangularBlocks = e.OverlappedBlocks = e.WarpedMotion = e.MaskedCompound = e.DistanceWeights = e.EarlierVectors = true;
+                e.ToolPrices = e.PairVectors = e.VectorsAgain = e.JointVectors = e.AskEveryStart = true;
+                return e;
+            }
+            Av1InterFrameEncoderGpu Plain() => new(acc);   // 16x16 blocks, fixed probabilities, one filter
+            Av1StreamFormat deep = new(ExtraBits: 2, Chroma: ChromaSampling.Yuv444);
+            const int interval = 3;
+            foreach (var (name, w, h, q, frames, second, ahead, pairs, make, format) in new (string, int, int, int, int, int, int, bool, Func<Av1InterFrameEncoderGpu>, Av1StreamFormat)[]
+            {
+                ("files' tools, a second key frame", 352, 288, 60, 13, 7, 0, false, Files, default),   // (that one takes the key frame's place)
+                ("every tool, pairs", 208, 146, 100, 9, 0, 0, true, Every, default),
+                ("files' tools, pairs, one ahead", 208, 146, 100, 13, 0, 4, true, Files, default),
+                ("16x16 blocks, fixed probabilities", 208, 146, 90, 7, 0, 0, false, Plain, default),
+                ("lossless, pairs", 176, 144, 0, 6, 0, 0, true, Files, default),   // (no block's cost is asked there, so no pair has the key frame)
+                ("4:4:4, 10 bits, every tool, pairs", 208, 146, 80, 7, 0, 0, true, Every, deep),
+            })
+            {
+                string what = $"{w}x{h} q{q}, {name}";
+                try
+                {
+                    var tiles = layouts.GetTileLayout(w, h);
+                    var without = new List<byte[]>();
+                    foreach (bool on in new[] { false, true })
+                    {
+                        using var enc = make();
+                        enc.Format = format;
+                        enc.OlderReference = true;
+                        enc.OlderInterval = interval;
+                        enc.CompoundPrediction = pairs;
+                        enc.FramesAhead = ahead > 0 ? 1 : 0;
+                        enc.KeyReference = enc.AskEveryReference = on;
+                        var units = new List<byte[]>();
+                        var recons = new byte[frames][];
+                        var open = new List<byte>();   // a hidden frame of the next temporal unit
+                        int alone = 0, both = 0;
+                        long bytes = 0;
+
+                        async Task CodeAsync(int f, bool isAhead, bool waiting)
+                        {
+                            var (y, u, v) = Av1ReferencePicture(Av1ReturningSample, w, h, f, format);
+                            bool key = f == 0 || f == second;
+                            enc.CodeAhead = isAhead ? f - units.Count : null;
+                            async Task<byte[]> Once() => key ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, q, tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles);
+                            byte[] part = await Once();
+                            if (on && !key && f is interval or interval + 1 or interval + 2)
+                            {
+                                enc.UndoFrame();
+                                byte[] again = await Once();
+                                if (!again.AsSpan().SequenceEqual(part)) failures.Add($"{what}: frame {f}, taken back, is coded another way");
+                                part = again;
+                            }
+                            recons[f] = await enc.ReadReconAsync();
+                            open.AddRange(part);
+                            if (!isAhead) { units.Add(open.ToArray()); open.Clear(); }
+                            if (key) return;
+                            bytes += part.Length;
+                            var slots = enc.LastSyntax.Slots;
+                            int after = f - (second > 0 && f > second ? second : 0);   // frames since the key frame
+                            bool own = slots.Ahead != slots.Last && slots.Ahead != slots.Older;
+                            int[] mi = await enc.ReadModeInfoAsync();
+                            int single = 0, paired = 0;
+                            for (int m = 0; m + Av1Mi.Stride <= mi.Length; m += Av1Mi.Stride)
+                                if (mi[m + Av1Mi.RefFrame1] == Av1InterEncodeKernels.AheadFrame) paired++;
+                                else if (mi[m + Av1Mi.RefFrame] == Av1InterEncodeKernels.AheadFrame) single++;
+                            if (waiting) return;   // the frame ahead has the name
+                            // (with frames ahead the older reference becomes another one in the order they are shown in: which frame has the key frame beside it is not counted here)
+                            if (ahead == 0 && own != (on && after > interval)) failures.Add($"{what}: frame {f} {(on ? "with" : "without")} it says {enc.LastSyntax}");
+                            if (!own && single + paired > 0) failures.Add($"{what}: frame {f} has {single} cells from a key frame that is no reference of its own, {paired} in pairs");
+                            if (own) { alone += single; both += paired; }
+                        }
+
+                        for (int at = 0; at < frames;)
+                        {
+                            if (ahead == 0 || at == 0 || at + ahead > frames) { await CodeAsync(at++, false, false); continue; }
+                            int last = at + ahead - 1;
+                            await CodeAsync(last, true, false);
+                            for (; at < last; at++) await CodeAsync(at, false, true);
+                            open.AddRange(enc.ShowAhead());
+                            units.Add(open.ToArray());
+                            open.Clear();
+                            at++;
+                        }
+
+                        if (!on) without.AddRange(recons);
+                        else
+                        {
+                            for (int f = 0; f <= interval && ahead == 0; f++)
+                                if (!recons[f].AsSpan().SequenceEqual(without[f])) failures.Add($"{what}: frame {f} is another picture with the key frame kept, which is the older reference still");
+                            if (alone == 0) failures.Add($"{what}: no block predicts from the key frame alone");
+                            if (both == 0 == (pairs & q > 0)) failures.Add($"{what}: {both} cells have the last frame and the key frame");
+                        }
+                        Console.WriteLine($"[report] {acc.AcceleratorType}: {what}, {(on ? "with" : "without")} the key frame kept: inter frames of {bytes} B; {alone} cells from it alone, {both} in pairs");
+                        using var dec = new Av1DecoderGpu(acc);
+                        for (int f = 0; f < units.Count; f++)
+                        {
+                            var decoded = await dec.DecodePacketAsync(units[f]);
+                            if (decoded == null || !decoded.Planes.AsSpan().SequenceEqual(recons[f])) failures.Add($"{what}, {(on ? "with" : "without")} it, frame {f}: decodes to another picture than the encoder's reconstruction");
+                        }
+                        if (!FfmpegOracle.IsAvailable()) continue;
+                        var shown = FfmpegOracle.DecodeVideo(units.SelectMany(x => x).ToArray(), ".obu", format.Chroma == ChromaSampling.Yuv444 ? "yuv444p10le" : "yuv420p", recons[0].Length);
+                        if (shown.Count != frames) failures.Add($"{what}: ffmpeg decodes {shown.Count} of {frames} frames");
+                        for (int f = 0; f < Math.Min(shown.Count, frames); f++)
+                            if (!shown[f].AsSpan().SequenceEqual(recons[f])) failures.Add($"{what}, {(on ? "with" : "without")} it, frame {f}: ffmpeg differs from the encoder's reconstruction");
+                    }
+                }
+                catch (Exception e) { failures.Add($"{what}: {Cause(e)}"); }
+            }
+            NoFailures(failures);
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
     /// <summary>The mean of both references, against either alone. With one filter it must save bytes, with the files' tools it must not cost any to speak of (<see cref="Av1StillNoisySample"/>).</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_CompoundPrediction_DecodesToTheReconstruction()
