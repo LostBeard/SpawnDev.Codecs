@@ -1572,7 +1572,9 @@ public sealed class VideoFileEncoderGpu : IDisposable
         (int Width, int Height)? display)
     {
         var aspect = PixelAspect(width, height, display);
-        using var w = new Mp4Writer(s, leaveOpen: true);
+        // the film's length in the sound's own samples: in milliseconds a player would leave out the last few
+        int ticks = sound?.Codec switch { null => 1000, AudioCodec.Flac or AudioCodec.Mp3 => sound.SampleRate, _ => 48000 };
+        using var w = new Mp4Writer(s, leaveOpen: true) { MovieTimescale = ticks };
         int ts = Mp4Writer.VideoTimescale(fpsNum, fpsDen);
         int video = codec == VideoCodec.Av1
             ? w.AddVideoTrack(new Mp4Av1Track { Av1C = Av1C(packets), Width = width, Height = height, Timescale = ts, PixelAspect = aspect, DisplaySize = display,

@@ -5,7 +5,7 @@
 // ffmpeg command line tool writes with -fflags +bitexact, observed as a black box on the fixtures in
 // SpawnDev.Codecs.Demo.Shared/TestData/Mp4Mux (scripts/video/make_mp4_mux_fixtures.py). Host-side container work only.
 //
-// Layout: ftyp (isom, minor 0x200; isom, av01 when a track is AV1, iso2, mp41), free (8), mdat, then moov: mvhd (ms),
+// Layout: ftyp (isom, minor 0x200; isom, av01 when a track is AV1, iso2, mp41), free (8), mdat, then moov: mvhd (ms, or MovieTimescale),
 // (the av01 sample entry carries av1C, pasp and btrt; vp09 carries vpcC (level from the VP9 level table) and btrt)
 // one trak per track (tkhd, edts/elst, mdia: mdhd, hdlr, minf: vmhd / smhd, dinf/dref, stbl: stsd, stts, stss when not
 // every sample is a sync sample, stsc, stsz, stco (co64 past 4 GiB), and for Opus sgpd + sbgp 'roll'), udta/meta.
@@ -136,6 +136,13 @@ public sealed class Mp4Writer : IDisposable
     private bool _started, _finished;
     private long _mdatStart, _mdatLength;
     private int _lastTrack = -1;
+
+    /// <summary>
+    /// The movie's ticks per second: the unit in which the header and the edit lists give the tracks' lengths. 1000 as in ffmpeg's files; a track of 9000 samples at 22050 Hz is 408 ms then,
+    /// and a player that follows the edit list leaves out its last four samples. With the sound's sample rate every sample plays. A film too long for 32 bits of these ticks (a day at
+    /// 48000) gets milliseconds.
+    /// </summary>
+    public int MovieTimescale { get; init; } = 1000;
 
     /// <summary>A writer onto <paramref name="output"/> (any stream; a non-seekable one buffers the media data).</summary>
     public Mp4Writer(Stream output, bool leaveOpen = false)
@@ -394,24 +401,22 @@ public sealed class Mp4Writer : IDisposable
 
     private void WriteMoov(Stream s)
     {
-        var durationsMs = new long[_tracks.Count];
-        for (int i = 0; i < _tracks.Count; i++)
-        {
-            var t = _tracks[i];
-            if (t.FirstDts > 0) throw new NotSupportedException("A track starting after time 0 (an empty edit) is not supported.");
-            long media = t.Durations.Sum();
-            durationsMs[i] = Rescale(media + Math.Min(t.FirstDts, 0), t.Timescale, 1000);
-        }
-        long movieMs = durationsMs.Length == 0 ? 0 : durationsMs.Max();
+        if (MovieTimescale <= 0) throw new InvalidOperationException("MovieTimescale must be positive.");
+        if (_tracks.Any(t => t.FirstDts > 0)) throw new NotSupportedException("A track starting after time 0 (an empty edit) is not supported.");
+        long[] Lengths(int ticks) => _tracks.Select(t => Rescale(t.Durations.Sum() + Math.Min(t.FirstDts, 0), t.Timescale, ticks)).ToArray();
+        int timescale = MovieTimescale;
+        var durations = Lengths(timescale);
+        if (durations.Any(d => d > uint.MaxValue)) durations = Lengths(timescale = 1000);
+        long movie = durations.Length == 0 ? 0 : durations.Max();
         Box(s, "moov", m =>
         {
             Full(m, "mvhd", 0, 0, b =>
             {
-                U32(b, 0); U32(b, 0); U32(b, 1000); U32(b, (uint)movieMs);
+                U32(b, 0); U32(b, 0); U32(b, (uint)timescale); U32(b, (uint)movie);
                 U32(b, 0x00010000); U16(b, 0x0100); Zero(b, 10); Matrix(b); Zero(b, 24);
                 U32(b, (uint)_tracks.Count + 1);
             });
-            for (int i = 0; i < _tracks.Count; i++) WriteTrak(m, i, durationsMs[i]);
+            for (int i = 0; i < _tracks.Count; i++) WriteTrak(m, i, durations[i]);
             Box(m, "udta", u => Full(u, "meta", 0, 0, b =>
             {
                 Full(b, "hdlr", 0, 0, h => { U32(h, 0); Str(h, "mdir"); Str(h, "appl"); U32(h, 0); U32(h, 0); h.WriteByte(0); });
@@ -420,7 +425,7 @@ public sealed class Mp4Writer : IDisposable
         });
     }
 
-    private void WriteTrak(Stream m, int index, long durationMs)
+    private void WriteTrak(Stream m, int index, long duration)
     {
         var t = _tracks[index];
         bool video = t.IsVideo;
@@ -430,7 +435,7 @@ public sealed class Mp4Writer : IDisposable
         {
             Full(k, "tkhd", 0, 3, b =>
             {
-                U32(b, 0); U32(b, 0); U32(b, (uint)(index + 1)); U32(b, 0); U32(b, (uint)durationMs);
+                U32(b, 0); U32(b, 0); U32(b, (uint)(index + 1)); U32(b, 0); U32(b, (uint)duration);
                 Zero(b, 8); U16(b, 0); U16(b, video ? (ushort)0 : (ushort)1); U16(b, video ? (ushort)0 : (ushort)0x0100); U16(b, 0);
                 Matrix(b);
                 // the size to show: the width with the pixels' shape in it, as ffmpeg writes it
@@ -440,7 +445,7 @@ public sealed class Mp4Writer : IDisposable
             });
             Box(k, "edts", e => Full(e, "elst", 0, 0, b =>
             {
-                U32(b, 1); U32(b, (uint)durationMs); U32(b, (uint)mediaTime); U32(b, 0x00010000);
+                U32(b, 1); U32(b, (uint)duration); U32(b, (uint)mediaTime); U32(b, 0x00010000);
             }));
             Box(k, "mdia", md =>
             {

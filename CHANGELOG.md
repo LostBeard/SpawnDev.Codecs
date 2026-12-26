@@ -33,6 +33,8 @@
 - **NEW: MP3 files of a sound that comes in parts** (`Mp3EncoderGpu.OpenStreamAsync`, `Mp3EncoderStream`; constant bit rate): speech while it is being made, or a sound too long to be in memory at
   once. The parts have any length and may be on the accelerator, every call returns the frames that are finished (in a browser also as `Uint8Array`), and the file does not depend on how the sound
   was divided. `Mp3EncoderGpu.EncodeAsync` takes an `ArrayView<float>` too: a sound that was made on the accelerator does not go through the host.
+- **FIXED: MP4 films lost up to half a millisecond at the end of their sound in players that follow the edit list to the sample** (ffmpeg 9; `VideoFileEncoderGpu`): the lengths were whole
+  milliseconds. They count the sound's own samples now. `Mp4Writer.MovieTimescale` chooses the unit (milliseconds by default, as in ffmpeg's files).
 - **FIXED: the checksum that an MP3's Info frame has of itself, where that frame is shorter than 190 bytes** (low bit rates): it took in bytes of the frame behind it. The sound was right.
 - **Smaller FLAC files at levels 5 to 8**: level 8 analyses a block also in halves and thirds and tries out four orders for each. Three pieces of music come out 0.7 % smaller than
   libFLAC's at level 8 and 1.3 % at level 5. The files at levels 3 to 8 differ from those of 1.1.20; they are lossless as before.
