@@ -54,11 +54,6 @@
 - **NEW: noise taken out of AV1 films and AVIF pictures and put back as film grain** (`VideoFileEncodeOptions.Av1DenoiseLevel`, `AvifEncodeOptions.DenoiseLevel`; aomenc's
   `--denoise-noise-level`): noise takes most of a noisy film's bytes. The denoiser and the model of the noise are libaom's; the denoised pictures differ from its by at most 1, the grain
   found is the same. A film's grain is described anew only where its noise becomes another or is known much better.
-- **FIXED: the AV1 decoder filtered some edges within inter blocks by the wrong size** (`Av1DecoderGpu`, `VideoLoaderGpu`, AVIF animations): in blocks whose transforms have more than one size,
-  which slow encoder settings write now and then, the loop filter took the size of the last one for all. Such a picture came out slightly wrong, and those after it that refer to it. None
-  of libaom's test vectors has such a block; two files that do are among the tests now.
-- **The MD5 of a FLAC file's samples is computed much faster** (`FlacEncoderGpu`, `FlacDecoderGpu`): the digest is one chain, so one thread computes it, and that thread also gathered every
-  byte. Now many threads prepare the message and the one only computes. API: `FlacMd5Kernels` is gone.
 - **The FLAC decoder works in steps of a limited size**, however long the file is. A file in which no frame fits the header (cut off within its first frame, another number of channels) is an
   `InvalidDataException`; one cut off later still ends in silence. A frame number behind the end is no gap to fill. API: the kernels of `FlacStreamDecodeKernels` take other arguments.
 - **FIXED: writing an MP3 had launches as long as the music**: the bit reservoir's plan, the variable bit rate's frame layout and the frames' main data
