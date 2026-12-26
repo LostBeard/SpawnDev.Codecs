@@ -18,8 +18,10 @@ want, unwanted = split(a.tests), split(a.skip)
 
 listed = subprocess.run([exe], capture_output=True, text=True, timeout=300).stdout.splitlines()
 names = sorted({l.strip().split(".", 1)[1] for l in listed if l.strip().startswith(a.cls + ".") and " " not in l.strip()})
-todo = [n for n in names if not n.startswith("Bench_") and (not want or any(n.startswith(w) for w in want)) and not any(x in n for x in unwanted)][part - 1::parts]
-print(f"{len(names)} tests known, {len(todo)} to run in part {a.part}", flush=True)
+todo = [n for n in names if not n.startswith("Bench_") and (not want or any(n.startswith(w) for w in want)) and not any(x in n for x in unwanted)]
+everything, todo = len(todo), todo[part - 1::parts]
+print(f"{len(names)} tests known, {everything} to run, {len(todo)} in part {a.part}", flush=True)
+if everything and not todo: sys.exit(0)     # fewer tests than parts
 
 
 def run(name):
