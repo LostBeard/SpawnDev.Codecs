@@ -36,6 +36,7 @@
 // The two clips there are without AV1_BENCH_CLIP were coded by VP8 before: what quantizes them best is not what quantizes a camera's pictures best.
 // A desktop test stops at 300 s: name fewer configurations for more frames.
 
+using ILGPU.Runtime;
 using System.Globalization;
 using System.Reflection;
 using SpawnDev.Codecs.Video;
@@ -311,7 +312,7 @@ public abstract partial class CodecsTestBase
                                     if (!dependency.Holds(n))
                                     {
                                         await acc.SynchronizeAsync();
-                                        luma.CopyFromCPU(Vp8BenchPlanes(clip[n], w, h).Y);
+                                        luma.View.CopyFromCPU(Vp8BenchPlanes(clip[n], w, h).Y);
                                         dependency.Load(n, luma.View);
                                     }
                                 clock.Start();

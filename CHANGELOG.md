@@ -1,6 +1,6 @@
 # SpawnDev.Codecs CHANGELOG
 
-## 1.1.24 (unreleased)
+## 1.1.23 (unreleased)
 
 - **WebM, MKV and MP4 films that are cut off give what is whole** (`MatroskaContainer.Frames`, `Mp4Demuxer`, `VideoLoaderGpu`, `WebMVideoLoaderGpu`, `AudioLoaderGpu`): a stopped download or
   recording gives every frame and packet up to its end, and `IsCutOff` says that there was more. Until now it was refused when it ended within a frame, and MP4 always. An MP4 file needs its index
@@ -57,12 +57,6 @@
 - **NEW: noise taken out of AV1 films and AVIF pictures and put back as film grain** (`VideoFileEncodeOptions.Av1DenoiseLevel`, `AvifEncodeOptions.DenoiseLevel`; aomenc's
   `--denoise-noise-level`): noise takes most of a noisy film's bytes. The denoiser and the model of the noise are libaom's; the denoised pictures differ from its by at most 1, the grain
   found is the same. A film's grain is described anew only where its noise becomes another or is known much better.
-- **FIXED: the AV1 decoder filtered some edges within inter blocks by the wrong size** (`Av1DecoderGpu`, `VideoLoaderGpu`, AVIF animations): in blocks whose transforms have more than one size,
-  which slow encoder settings write now and then, the loop filter took the size of the last one for all. Such a picture came out slightly wrong, and those after it that refer to it. None
-  of libaom's test vectors has such a block; two files that do are among the tests now.
-- **FIXED: AV1 files with quantizer matrices came out wrong** (`Av1DecoderGpu`, `VideoLoaderGpu`, AVIF; every version so far): the decoder read which matrices a frame has and then decoded it as if it had
-  none, without a word. libaom writes them with `enable-qm=1` and with `tune=iq` and `tune=ssimulacra2`, which are for still pictures, SVT-AV1 with `enable-qm=1`; not by default. All 15 levels
-  are among the tests now, against libdav1d.
 - **NEW: the AV1 loop filter's settings and quantizers for each plane** (`VideoFileEncodeOptions.Av1Filter`: sharpness, level deltas by reference and mode; `Av1QuantizerDeltas`: what luma DC, chroma DC
   and chroma AC, also U and V apart, add to `QIndex`), as VP8 and VP9 have them. A finer chroma quantizer also makes chroma's errors count for more wherever the encoder chooses.
 - **NEW: the size of AV1 tiles** (`VideoFileEncodeOptions.Av1TileSize`, `AvifEncodeOptions.TileSize`: 1 to 64 superblocks, 4 by default): larger tiles make smaller files that take longer to encode and
@@ -85,8 +79,6 @@
 - **VP9 films with hidden frames are smaller** (`AltRefInterval`): where a block is predicted from an earlier and a later picture, both vectors are searched together.
 - **The VP8 and VP9 decoders read MP4 files too** (`Vp8DecoderGpu.DecodeFileAsync`, `Vp9DecoderGpu.DecodeFileAsync`), as the AV1 one does; `VideoLoaderGpu` did already.
 - **AVIF animations are coded as films are** (`AvifEncoderGpu`): key frames with a finer quantizer than the frames predicted from them, and only the coefficients that are worth their bits.
-- **The MD5 of a FLAC file's samples is computed much faster** (`FlacEncoderGpu`, `FlacDecoderGpu`): the digest is one chain, so one thread computes it, and that thread also gathered every
-  byte. Now many threads prepare the message and the one only computes. API: `FlacMd5Kernels` is gone.
 - **How much work goes to the graphics card at a time is measured** (`LaunchPacer`, all codecs) and no longer a fixed number of steps: slow cards get less at once.
 - **The FLAC decoder works in steps of a limited size**, however long the file is. A file in which no frame fits the header (cut off within its first frame, another number of channels) is an
   `InvalidDataException`; one cut off later still ends in silence. A frame number behind the end is no gap to fill. API: the kernels of `FlacStreamDecodeKernels` take other arguments.
@@ -358,23 +350,7 @@
   (512x384, Chrome); the other jobs within a few ms.
 - Requires SpawnDev.ILGPU 5.4.99.
 
-## 1.1.23 (2026-12-26)
-
-If your program opens files from others, please update.
-
-- **Fixed: files of a few hundred bytes could make a decoder take gigabytes of memory.** Files whose data cannot hold what their headers say are refused before memory is taken: PNG, lossy WebP,
-  Vorbis and WeightPack (FLAC since 1.1.22).
-- **New: `DecodeLimits`**, for formats in which a small file may well stand for a large picture. The decoders of pictures and video, FLAC, MP3, LZ4, Snappy, GDeflate and WeightPack, and the
-  film loaders have a property `Limits`. By default a picture or frame may have 268,435,456 pixels (16384 x 16384), compressed data may give 2 GB and sound 8 GB (WeightPack:
-  no limit); `DecodeLimits.None` lifts that. Above a limit there is a `DecodeLimitException`, before memory is taken.
-- **Fixed: a `Vp9DecoderGpu` that met about ten damaged packets refused every later one** (since 1.1.0).
-- **After a packet that did not decode, `Vp8DecoderGpu`, `Vp9DecoderGpu` and `Av1DecoderGpu` go on at the next key frame** (VP9 and AV1 also at an intra-only frame), and the inter frames before it throw,
-  as in libvpx and libaom. They would predict from the wrong pictures, and VP8 and AV1 gave those without a word. New: `Vp8DecodeError.AfterDamage`.
-- **AV1 says so where an OpenCL compiler makes wrong code for it**: AMD's for the Radeon RX 590 (OpenCL 3584.0) gave wrong pictures or ended the program. The AV1 decoder and encoders throw a
-  `NotSupportedException` there; `Av1DecoderGpu.IsSupportedAsync(accelerator)` tells beforehand. That card plays AV1 on the processor (`AcceleratorType.Velocity`).
-- Requires SpawnDev.ILGPU 5.4.80, as before.
-
-## 1.1.22 (2026-12-25)
+## 1.1.22 (unreleased)
 
 Fixes only, no new features. If your program reads or writes FLAC files on NVIDIA cards, please update.
 
