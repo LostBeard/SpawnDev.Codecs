@@ -1,6 +1,6 @@
 # SpawnDev.Codecs CHANGELOG
 
-## 1.1.22 (unreleased)
+## 1.1.22 (2026-12-25)
 
 Fixes only, no new features. If your program reads or writes FLAC files on NVIDIA cards, please update.
 
