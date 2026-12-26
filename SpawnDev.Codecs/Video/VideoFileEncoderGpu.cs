@@ -315,6 +315,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
     private Vp9EncoderGpu? _vp9;
     private Vp8InterFrameEncoderGpu? _vp8;
     private Av1InterFrameEncoderGpu? _av1Inter, _smoother;
+    private VideoDependencyGpu? _dependency;
     private Action<Index1D, ArrayView<float>, ArrayView<byte>, int>? _toRgba;
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int>? _copy;
     /// <summary>The bytes behind a packet of two VP9 frames, on their way to the payloads.</summary>
@@ -537,24 +538,27 @@ public sealed class VideoFileEncoderGpu : IDisposable
     /// <summary>What is added to the quantizer index of the hidden frames of <see cref="VideoFileEncodeOptions.AltRefInterval"/>.</summary>
     internal int AltRefQuantizerOffset;
     /// <summary>
-    /// VP8 and VP9: a hidden frame is coded from its picture averaged with this many before and after it (0: from the picture as it is), as libvpx's ARNR filter does. By AV1's filter
-    /// (Av1InterFrameEncoderGpu.SmoothAsync) for as long as this is measured. The picture itself is then coded again when its time comes, in VP9 too.
+    /// A hidden frame (AV1: the farthest of a group) is coded from its picture averaged with this many before and after it (0: from the picture as it is), as libvpx's and libaom's filters do. By
+    /// AV1's filter (Av1InterFrameEncoderGpu.SmoothAsync) for every codec, for as long as this is measured. The picture itself is coded again when its time comes in VP8 and VP9; AV1 shows this one.
     /// </summary>
     internal int HiddenSmoothingReach;
-    /// <summary>With <see cref="HiddenSmoothingReach"/>: <see cref="Av1InterFrameEncoderGpu.SmoothingWidth"/>.</summary>
-    internal double HiddenSmoothingStrength = 1;
+    /// <summary>A key frame is coded from its picture averaged with this many after it: noise it does not have, no frame after it has to correct. 0: from the picture as it is.</summary>
+    internal int KeySmoothingReach;
+    /// <summary>With <see cref="HiddenSmoothingReach"/> and <see cref="KeySmoothingReach"/>: <see cref="Av1InterFrameEncoderGpu.SmoothingWidth"/>.</summary>
+    internal double HiddenSmoothingWidth = 1, KeySmoothingWidth = 1;
+    /// <summary>
+    /// AV1 files without a bitrate: each frame's quantizer, and each superblock's, by what so many pictures to come repeat of it (<see cref="VideoDependencyGpu"/>); 0: one ratio for key frames, one
+    /// for each level of hidden frames. Not with frames of other sizes, intra-only or switch frames, temporal layers or quantizers of the caller's own.
+    /// </summary>
+    internal int Av1LookAhead;
+    /// <summary>With <see cref="Av1LookAhead"/>: <see cref="VideoDependencyGpu.Strength"/> and <see cref="VideoDependencyGpu.Reach"/>.</summary>
+    internal double Av1LookAheadStrength = 1, Av1LookAheadReach = 1;
     /// <summary>
     /// AV1: the quantizer steps of the hidden frames of each level (<see cref="VideoFileEncodeOptions.AltRefLevels"/>), the farthest first, and of the frames between them, against those of
     /// frames without any ahead.
     /// </summary>
     internal double[] Av1AheadSteps = { 1, 1, 1, 1, 1 };
     internal double Av1BetweenSteps = 1;
-    /// <summary>AV1: the farthest hidden frame of a group is coded from its picture averaged with this many before and after it (0: from the picture as it is).</summary>
-    internal int Av1SmoothingReach;
-    /// <summary>AV1: a key frame is coded from its picture averaged with this many after it: noise it does not have, no frame after it has to correct. 0: from the picture as it is.</summary>
-    internal int Av1KeySmoothingReach;
-    /// <summary>With <see cref="Av1KeySmoothingReach"/>: <see cref="Av1InterFrameEncoderGpu.SmoothingStrength"/>.</summary>
-    internal double Av1KeySmoothingStrength = 2;
     /// <summary>Tests: the last word on the AV1 encoder's options, before a file's first frame.</summary>
     internal Action<Av1InterFrameEncoderGpu>? Av1Setup;
     /// <summary>Tests: the pictures of the last AV1 file (its last pass) that were coded ahead, in coding order.</summary>
@@ -1016,6 +1020,74 @@ public sealed class VideoFileEncoderGpu : IDisposable
             MapOf(k);
         }
 
+        // AV1: quantizers by what later pictures need
+        int? neededKeyQ = null;
+        bool looksAhead = av1 && Av1LookAhead > 0 && rate == null && interQ > 0 && resize == null && vp8Options is { Av1Superblocks: null, Av1Segments: null, Av1SuperResolution: 0, Av1TemporalLayers: <= 1, Av1IntraOnlyInterval: null, Av1SwitchFrameInterval: null };
+        if (looksAhead)
+        {
+            _dependency ??= new VideoDependencyGpu(_acc);
+            (_dependency.Strength, _dependency.Reach) = (Av1LookAheadStrength, Av1LookAheadReach);
+            await _dependency.StartAsync(width, height, format.BitDepth, Av1LookAhead + 2 * Math.Max(1, altInterval) + 2);
+            _av1Inter!.Superblocks = new Av1SuperblockOptions { Quantizer = _dependency.Quantizers };
+        }
+
+        // the pictures that the quantizers of those from k on depend on, before the planes get one that is to be coded
+        async Task HoldAsync(int k)
+        {
+            for (int n = k; n <= Math.Min(frameCount - 1, k + Av1LookAhead + altInterval); n++)
+                if (!_dependency!.Holds(n))
+                {
+                    await _acc.SynchronizeAsync();
+                    await LoadAsync(n);
+                    _dependency.Load(n, y.View);
+                }
+        }
+
+        // the quantizer of a picture that is coded while k is the next one to be shown; its superblocks' go to the encoder. The frames after it are taken as they come without scene cuts: over one, nothing is repeated anyway
+        Task<int> NeededAsync(int picture, int k, bool key)
+        {
+            var waits = new List<int>(coming);
+            var order = new List<(int Picture, int First, int Second)>();
+            int Nearest() => waits.Count > 0 ? waits[^1] : -1;
+            order.Add((picture, key ? -1 : k - 1, Nearest()));
+            int f = k, since = key ? 0 : sinceKey, end = Math.Min(frameCount - 1, k + Av1LookAhead + altInterval);
+            if (picture > k) waits.Add(picture);
+            else { f++; since++; }
+            for (; f <= end && since < keyInterval; f++, since++)
+            {
+                for (int next; altInterval != 0 && (next = Av1FramesAhead.Next(waits, f, vp8Options.AltRefLevels, Math.Min(Math.Min(f + altInterval, frameCount), f + keyInterval - since) - 1)) >= 0; waits.Add(next))
+                    order.Add((next, f - 1, Nearest()));
+                if (Nearest() == f) waits.RemoveAt(waits.Count - 1);
+                else order.Add((f, f - 1, Nearest()));
+            }
+            return _dependency!.QuantizersAsync(order.TakeWhile(c => c.Picture <= end).ToList(), interQ, steps);
+        }
+
+        // the picture in the planes averaged with those around it, before it is coded at this quantizer
+        async Task SmoothAsync(int picture, int at, double wide, IEnumerable<int> around)
+        {
+            var others = around.Where(n => n >= 0 && n < frameCount).ToList();
+            if (others.Count == 0 || at == 0 & !vp8) return;
+            int same = at;
+            if (!av1)
+            {
+                // AV1's index of the same step; a step of VP8 is twice as large
+                var fine = QuantizerSteps(VideoCodec.Av1, format.BitDepth);
+                for (same = 1; same < fine.Length - 1 && fine[same] < steps[at] * (vp8 ? 2 : 1);) same++;
+            }
+            _smoother ??= new Av1InterFrameEncoderGpu(_acc);
+            _smoother.Restart();
+            _smoother.FramesAhead = 1;
+            _smoother.SmoothingWidth = wide;
+            _smoother.Format = new Av1StreamFormat(Chroma: format.Chroma, ExtraBits: format.BitDepth - 8, Monochrome: av1 && vp8Options.Av1Monochrome);
+            await _smoother.SmoothAsync(y.View, u.View, v.View, width, height, same, Av1TileLayout.SingleTile(width, height), others, LoadAsync);
+            MapOf(picture);
+        }
+
+        // a key frame's picture: with those after it, up to the next key frame
+        Task SmoothKeyAsync(int k) => KeySmoothingReach == 0 ? Task.CompletedTask
+            : SmoothAsync(k, InterQuantizer(), KeySmoothingWidth, Enumerable.Range(k + 1, Math.Min(KeySmoothingReach, keyInterval - 1)));
+
         // source picture k's segments, where each has its own
         void MapOf(int k)
         {
@@ -1028,6 +1100,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         for (int k = 0; k < frameCount; k++)
         {
             bool? plannedHidden = rate?.PlannedHidden;   // the second pass has the hidden frames of the first
+            if (looksAhead) await HoldAsync(k);
             if (av1 && altInterval != 0) await CodeAheadAsync(k);
             else if (altInterval != 0 && (plannedHidden ?? (k > Math.Max(altAt, cutBefore) && k > 0 && sinceKey < keyInterval)))
             {
@@ -1038,20 +1111,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
                     await LoadAsync(ahead);
                     int hiddenQ = InterQuantizer();
                     if (vp8 || hiddenQ != 0) hiddenQ = Math.Clamp(hiddenQ + AltRefQuantizerOffset, vp8 ? 0 : 1, vp8 ? 127 : 255);   // VP9's 0 is lossless, and nothing else is
-                    if (HiddenSmoothingReach > 0 && (vp8 || hiddenQ != 0))
-                    {
-                        _smoother ??= new Av1InterFrameEncoderGpu(_acc);
-                        _smoother.Restart();
-                        _smoother.FramesAhead = 1;
-                        _smoother.SmoothingWidth = HiddenSmoothingStrength;
-                        _smoother.Format = new Av1StreamFormat(Chroma: format.Chroma, ExtraBits: format.BitDepth - 8);
-                        var around = Enumerable.Range(1, HiddenSmoothingReach).SelectMany(d => new[] { ahead - d, ahead + d }).Where(n => n >= 0 && n < frameCount).ToList();
-                        var fine = QuantizerSteps(VideoCodec.Av1, format.BitDepth);
-                        int same = 1;   // AV1's index of the same step; a step of VP8 is twice as large
-                        while (same < fine.Length - 1 && fine[same] < steps[hiddenQ] * (vp8 ? 2 : 1)) same++;
-                        await _smoother.SmoothAsync(y.View, u.View, v.View, width, height, same, Av1TileLayout.SingleTile(width, height), around, LoadAsync);
-                        MapOf(ahead);
-                    }
+                    if (HiddenSmoothingReach > 0)
+                        await SmoothAsync(ahead, hiddenQ, HiddenSmoothingWidth, Enumerable.Range(1, HiddenSmoothingReach).SelectMany(d => new[] { ahead - d, ahead + d }));
                     if (vp8) _vp8!.Frame = HiddenAltRef;
                     else
                     {
@@ -1133,7 +1194,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 _av1Inter!.SwitchFrame = between == Av1BetweenKind.Switch;
                 if (between == Av1BetweenKind.Switch) layersFrom = sinceKey;
                 _av1Inter.TemporalLayer = Av1FramesAhead.TemporalLayer(sinceKey - layersFrom, vp8Options.Av1TemporalLayers);
-                if (!key) q = Av1FramesAhead.AtRatio(steps, InterQuantizer(), coming.Count > 0 ? Av1BetweenSteps : 1);
+                if (!key) q = looksAhead ? await NeededAsync(k, k, key: false) : Av1FramesAhead.AtRatio(steps, InterQuantizer(), coming.Count > 0 ? Av1BetweenSteps : 1);
                 n = key ? 0 : await _av1Inter!.EncodeFrameAsync(y.View, u.View, v.View, width, height, q, tiles, output.View, maxIntraPercent: mostIntra);
                 if (!key && !settled && (n == 0 || n > KeyBytesAt(q))) key = true;   // a scene cut: the prediction is worth nothing
                 if (!key)
@@ -1143,14 +1204,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 }
                 if (key)
                 {
-                    int last = Math.Min(frameCount, k + Math.Min(keyInterval, 1 + Av1KeySmoothingReach));
-                    if (last - k > 1)
-                    {
-                        (double strength, _av1Inter.SmoothingStrength) = (_av1Inter.SmoothingStrength, Av1KeySmoothingStrength);
-                        await _av1Inter.SmoothAsync(y.View, u.View, v.View, width, height, Av1FramesAhead.AtRatio(steps, InterQuantizer(), 1 / keyFiner), tiles, Enumerable.Range(k + 1, last - k - 1).ToList(), LoadAsync);
-                        MapOf(k);
-                        _av1Inter.SmoothingStrength = strength;
-                    }
+                    if (looksAhead) neededKeyQ = await NeededAsync(k, k, key: true);
+                    await SmoothKeyAsync(k);
                     // its reconstruction becomes the next inter frame's reference
                     n = keyBytes = await KeyFrameAsync(() => _av1Inter!.EncodeKeyFrameAsync(y.View, u.View, v.View, width, height, q, tiles, output.View, fpsNum, fpsDen));
                     sinceKey = layersFrom = 0;
@@ -1176,6 +1231,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
                     if (!key) (n, q) = await FitAsync(n, q, at => _vp8.EncodeFrameAsync(y.View, u.View, v.View, width, height, at, output.View), _vp8.UndoFrame);
                     if (key)
                     {
+                        await SmoothKeyAsync(k);
                         n = keyBytes = await KeyFrameAsync(() => _vp8.EncodeKeyFrameAsync(y.View, u.View, v.View, width, height, q, output.View));
                         sinceKey = sinceGolden = 0;
                         altAt = cutBefore = -1;   // a key frame is every reference
@@ -1210,6 +1266,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
                             waiting = 0;
                             heldBack = null;
                         }
+                        await SmoothKeyAsync(k);
                         n = keyBytes = await KeyFrameAsync(() => Vp9FrameAsync(true, q));
                         sinceKey = sinceGolden = 0;
                         altAt = cutBefore = -1;   // a key frame is every reference
@@ -1237,13 +1294,9 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 int next = Av1FramesAhead.Next(coming, k, vp8Options.AltRefLevels, Math.Min(Math.Min(k + altInterval, frameCount), k + Math.Min(due, keyInterval - sinceKey)) - 1);
                 if (next < 0 || !(planned ?? k > cutBefore)) return;
                 await LoadAsync(next);
-                int at = Av1FramesAhead.AtRatio(steps, InterQuantizer(), Av1AheadSteps[Math.Min(coming.Count, Av1AheadSteps.Length - 1)]);
-                if (Av1SmoothingReach > 0 & coming.Count == 0)
-                {
-                    var around = Enumerable.Range(1, Av1SmoothingReach).SelectMany(d => new[] { next - d, next + d }).Where(n => n >= 0 && n < frameCount).ToList();
-                    await _av1Inter!.SmoothAsync(y.View, u.View, v.View, width, height, at, av1Tiles, around, LoadAsync);
-                    MapOf(next);
-                }
+                int at = looksAhead ? await NeededAsync(next, k, key: false) : Av1FramesAhead.AtRatio(steps, InterQuantizer(), Av1AheadSteps[Math.Min(coming.Count, Av1AheadSteps.Length - 1)]);
+                if (HiddenSmoothingReach > 0 & coming.Count == 0)
+                    await SmoothAsync(next, at, HiddenSmoothingWidth, Enumerable.Range(1, HiddenSmoothingReach).SelectMany(d => new[] { next - d, next + d }));
                 Task<int> HiddenFrameAsync(int index) => _av1Inter!.EncodeFrameAsync(y.View, u.View, v.View, width, height, index, av1Tiles, output.View, maxIntraPercent: planned == null ? 50 : 100);
                 _av1Inter!.CodeAhead = next - k;
                 _av1Inter.FilmGrain = GrainAt(next);
@@ -1316,7 +1369,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         {
             if (rate == null)
             {
-                keyQ = q = fixedKeyQ;
+                keyQ = q = neededKeyQ ?? fixedKeyQ;
                 return await encode();
             }
             for (int tries = 0; ; tries++)
@@ -1586,6 +1639,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         _vp8?.Dispose();
         _av1Inter?.Dispose();
         _smoother?.Dispose();
+        _dependency?.Dispose();
         _toYuv.Dispose();
         _payloads?.Dispose();
         _payloads = null;

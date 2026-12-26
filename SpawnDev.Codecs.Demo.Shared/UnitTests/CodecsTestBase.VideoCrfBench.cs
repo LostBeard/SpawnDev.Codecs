@@ -11,7 +11,8 @@
 // The clips are those of the VP8 bench without their colour, so that both sides get exactly the same pictures. VIDEO_BENCH_CLIP: a video of one's own;
 // VIDEO_BENCH_FRAMES: its first frames (default 30, one key frame); VIDEO_BENCH_KEYRATIOS (default 1,2,4,5,4/2;
 // what follows a / is VideoFileEncoderGpu.GoldenStepRatio, which AV1 files have no use for); VIDEO_BENCH_ONLY: a part of the clips' names.
-// VIDEO_BENCH_HIDDEN (VP8, VP9): hidden frames, each entry <interval>/<added to their quantizer index>/<neighbours averaged each way>/<strength>; 0: none (the default).
+// VIDEO_BENCH_HIDDEN: hidden frames, each entry <interval>/<added to their quantizer index (VP8, VP9)>/<neighbours averaged each way>/<width>/<pictures the key frame is averaged with>/<AV1: levels>/
+// <AV1: pictures looked ahead for the quantizers>; 0: none (the default).
 // A desktop test stops at 300 s: one clip and fewer ratios a run on a slow accelerator.
 
 using System.Globalization;
@@ -50,7 +51,7 @@ public abstract partial class CodecsTestBase
                 .Where(r => codec != VideoCodec.Av1 || r.Golden == 1).ToList();
             string only = Environment.GetEnvironmentVariable("VIDEO_BENCH_ONLY") ?? "";
             var hidden = (Environment.GetEnvironmentVariable("VIDEO_BENCH_HIDDEN") ?? "0").Split(',', StringSplitOptions.RemoveEmptyEntries)
-                .Select(s => s.Split('/').Select(r => double.Parse(r, CultureInfo.InvariantCulture)).Concat(new double[3]).ToArray()).ToList();
+                .Select(s => s.Split('/').Select(r => double.Parse(r, CultureInfo.InvariantCulture)).Concat(new double[7]).ToArray()).ToList();
             int[] crfs = { 15, 24, 32, 41, 50 };
             int[] indices = codec == VideoCodec.Vp8 ? new[] { 8, 24, 45, 75, 110 } : new[] { 40, 80, 120, 165, 210 };
             double Step(int index) => codec switch
@@ -95,7 +96,9 @@ public abstract partial class CodecsTestBase
                 {
                     encoder.AltRefQuantizerOffset = (int)ahead[1];
                     encoder.HiddenSmoothingReach = (int)ahead[2];
-                    encoder.HiddenSmoothingStrength = ahead[3] > 0 ? ahead[3] : 1;
+                    encoder.HiddenSmoothingWidth = encoder.KeySmoothingWidth = ahead[3] > 0 ? ahead[3] : 1;
+                    encoder.KeySmoothingReach = (int)ahead[4];
+                    encoder.Av1LookAhead = (int)ahead[6];
                     encoder.KeyStepRatio = ratio.Key;
                     encoder.GoldenStepRatio = ratio.Golden;
                     var curve = new List<(double Bytes, double Psnr)>();
@@ -107,7 +110,7 @@ public abstract partial class CodecsTestBase
                         byte[] file = await encoder.EncodeAsync(grey, w, h, 30, 1, null, new VideoFileEncodeOptions
                         {
                             Codec = codec, Container = VideoContainer.WebM, FrameChannels = 1, QIndex = index, KeyFrameInterval = 9999,
-                            AltRefInterval = ahead[0] > 0 ? (int)ahead[0] : null,
+                            AltRefInterval = ahead[0] > 0 ? (int)ahead[0] : null, AltRefLevels = Math.Max(1, (int)ahead[5]),
                         });
                         clock.Stop();
                         var shown = FfmpegOracle.DecodeVideoI420(file, ".webm", w, h);
