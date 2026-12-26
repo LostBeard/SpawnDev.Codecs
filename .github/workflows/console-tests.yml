@@ -1,0 +1,47 @@
+name: Console tests
+
+# The tests of SpawnDev.Codecs.DemoConsole on GitHub's machines, which have no GPU: the Velocity backend, or OpenCL with PoCL (OpenCL kernels compiled for
+# the processor), or the CPU backend (it also runs the tests that need no accelerator). Every test once, spread over sixteen machines.
+on:
+  workflow_dispatch:
+    inputs:
+      backend:
+        description: where the kernels run
+        type: choice
+        options: [Velocity, OpenCL, Cpu]
+        default: Velocity
+      tests:
+        description: starts of names, separated by commas (empty means all)
+        default: ''
+      skip:
+        description: parts of names to leave out, separated by commas
+        default: ''
+
+jobs:
+  console:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    name: ${{ inputs.backend }} ${{ matrix.part }}/16
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    defaults: { run: { shell: bash } }
+    steps:
+    - uses: actions/checkout@v5
+    - uses: actions/setup-dotnet@v5
+      with: { dotnet-version: 10.0.x }
+    - name: ffmpeg (a second decoder for the encoders' files), and PoCL for OpenCL
+      run: |
+        sudo apt-get update -q > /dev/null
+        sudo apt-get install -y -q ffmpeg ${{ inputs.backend == 'OpenCL' && 'pocl-opencl-icd ocl-icd-opencl-dev clinfo' || '' }} > /dev/null
+        ffmpeg -version | head -1; if [ "${{ inputs.backend }}" = OpenCL ]; then clinfo | grep "Device Name\|Device Version\|Driver Version" | head -3; fi
+    # without the WebGPU shaders that the package has embedded: they take minutes and no test here uses them
+    - run: dotnet build SpawnDev.Codecs.DemoConsole -c Release --nologo -v q -clp:ErrorsOnly -p:SpawnDevPrecompileShaders=false -p:NuGetAudit=false
+    - env: { TESTS: "${{ inputs.tests }}", SKIP: "${{ inputs.skip }}" }
+      run: |
+        python3 scripts/dev/console_tests.py SpawnDev.Codecs.DemoConsole/bin/Release/net10.0/SpawnDev.Codecs.DemoConsole ${{ inputs.backend }}CodecsTests --part ${{ matrix.part }}/16 \
+          --tests "$TESTS" --skip "$SKIP" --out results.tsv
+    - if: always()
+      uses: actions/upload-artifact@v4
+      with: { name: "results-${{ inputs.backend }}-${{ matrix.part }}", path: results.tsv, if-no-files-found: ignore }
