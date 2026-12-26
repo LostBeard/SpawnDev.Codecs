@@ -3166,7 +3166,8 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     // and the blocks as they are with their modes, and what each 16x16 position costs
     private MemoryBuffer1D<int, Stride1D.Dense>? _trialMi, _trial, _motionScratch, _largeMotionCount, _settledMi, _positionPrices;
     private int _trialInts;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs, int>? _proposeMotion, _motionError;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs, int>? _proposeMotion;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs, int>? _motionError;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs, int>? _modePrices;
     private Action<Index1D, ArrayView<int>, ArrayView<int>>? _copyInfo;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>? _slotPrices;
@@ -3182,7 +3183,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         if (_takePrediction == null)
             await KernelLoadBatch.TogetherAsync(a,
                 async () => _proposeMotion = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs, int>(Av1LargeMotionKernels.ProposeKernel),
-                async () => _motionError = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs, int>(Av1LargeMotionKernels.ErrorKernel),
+                async () => _motionError = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs, int>(Av1LargeMotionKernels.ErrorKernel),
                 async () => _modePrices = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs, int>(
                     Av1LargeMotionKernels.ModePriceKernel),
                 async () => _copyInfo = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Av1LargeMotionKernels.CopyKernel),
@@ -3250,12 +3251,12 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                     Predict(plane, _trial!.View.SubView((long)grid * _trialInts, _frameInts), _trialMi.View.SubView((long)grid * cells * Av1Mi.Stride, (long)cells * Av1Mi.Stride));
             await pacer.LaunchedAsync();
             if (k == motions) break;
-            _motionError!(new Index1D(blocks), _source!.View, _trial!.View, _largeBlocks.View, a, k);
-            await pacer.LaunchedAsync();
-        }
-        for (int first = 0; first < blocks; first += MotionWave)
-        {
-            _modePrices!(new Index1D(Math.Min(MotionWave, blocks - first)), _constants!.View, _prices!.View, _settledMi!.View, _trialMi!.View, _largeBlocks!.View, _motionScratch!.View, _positionPrices!.View, a, first);
+            for (int first = 0; first < blocks; first += MotionWave)
+            {
+                _modePrices!(new Index1D(Math.Min(MotionWave, blocks - first)), _constants!.View, _prices!.View, _settledMi!.View, _trialMi!.View, _largeBlocks!.View, _motionScratch!.View, _positionPrices!.View, a, first);
+                await pacer.LaunchedAsync();
+            }
+            _motionError!(new Index1D(blocks), _tables.View, _source!.View, _trial!.View, _largeBlocks.View, a, k);
             await pacer.LaunchedAsync();
         }
     }
