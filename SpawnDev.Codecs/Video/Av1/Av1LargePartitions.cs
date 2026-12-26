@@ -87,7 +87,7 @@ internal static class Av1LargePartitionKernels
     /// </summary>
     internal static int BesideTall(ArrayView<int> mi, Av1FrameSeqEncodeParams p, int miRow, int miCol, int bsize, int w4, int h4)
     {
-        bool lower = w4 == h4 & w4 >= 4 & (miRow & h4) != 0 & (miCol & w4) == 0 & miCol + w4 < p.FrameMiCols;
+        bool lower = w4 == h4 & w4 >= 2 & (miRow & h4) != 0 & (miCol & w4) == 0 & miCol + w4 < p.FrameMiCols;
         int beside = lower ? mi[(miRow * p.FrameMiCols + miCol + w4) * Av1Mi.Stride + Av1Mi.BSize] - 1 : -1;
         return beside == bsize + 1 ? VerticalA : None;
     }

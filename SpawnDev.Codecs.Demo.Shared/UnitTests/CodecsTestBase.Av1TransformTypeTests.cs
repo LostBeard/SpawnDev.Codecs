@@ -501,6 +501,40 @@ public abstract partial class CodecsTestBase
             enc.NarrowBlocks = on;
         }, async enc => (await enc.CountNarrowBlocksAsync()).Concat(await enc.CountOverlapsAsync()).ToArray(), 1);
 
+    /// <summary>Areas of 16x16 pixels, each in one half and two quarters, in turn all four ways; every part is a window on a texture of its own that moves by up to 2 pixels a frame each way.</summary>
+    private static int Av1InterThreesSample(int w, int x, int y, int f, int most)
+    {
+        static uint Mix(uint v) { v = (v ^ (v >> 15)) * 2654435761u; return v ^ (v >> 13); }
+        uint area = Mix((uint)((x >> 4) * 73856093 ^ (y >> 4) * 19349663));
+        bool tall = (area & 1) != 0, second = (area & 2) != 0;
+        int along = tall ? x >> 3 & 1 : y >> 3 & 1, across = tall ? y >> 3 & 1 : x >> 3 & 1;
+        uint part = Mix(area + 77 * (uint)(along * 2 + (along == 1 == second ? 0 : across)) + 5);
+        double px = x + f * ((int)(part % 5) - 2) + (part >> 8 & 63), py = y + f * ((int)(part / 5 % 5) - 2) + (part >> 14 & 63);
+        double v = 128 + 42 * Math.Sin(px * 0.93 + 1.7 * Math.Sin(py * 0.31)) + 38 * Math.Cos(py * 0.87 + 1.5 * Math.Sin(px * 0.27));
+        return Math.Clamp((int)Math.Round(v * most / 255), 0, most);
+    }
+
+    /// <summary>With and without 16x16 positions of three inter blocks: every one of the four ways is in use, and the files are smaller.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_InterThrees_DecodesToTheReconstruction()
+        => Av1ChoiceAsync("three inter blocks", Av1InterThreesSample, (enc, on) => { enc.SmallBlocks = enc.RectangularBlocks = enc.ShapePrices = true; enc.InterThrees = on; },
+            async enc => (await enc.CountShapesAsync()).Skip(4).ToArray(), 1);
+
+    /// <summary>The same beside the tools whose blocks they lie between or that take them over: narrow blocks, large ones with their own motion, pairs, blocks that overlap or turn.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_InterThrees_BesideOtherTools()
+        => Av1ChoiceAsync("three inter blocks beside other tools", (w, x, y, f, most) => (x / 64 + y / 64) % 3 switch
+        {
+            0 => Av1InterThreesSample(w, x, y, f, most), 1 => Av1NarrowPartsSample(w, x, y, f, most), _ => Av1NoisyPartsSample(w, x, y, f, most),
+        }, (enc, on) =>
+        {
+            enc.SmallBlocks = enc.OlderReference = enc.CompoundPrediction = enc.TransformTypes = enc.RectangularBlocks = enc.ShapePrices = enc.OverlappedBlocks = enc.WarpedMotion = enc.MaskedCompound = true;
+            enc.InterpolationFilters = enc.DualFilters = enc.SplitTransforms = enc.EarlierVectors = enc.InterTrim = enc.NarrowBlocks = true;
+            enc.LargeBlocks = enc.LargeTransforms = enc.LargeRectangles = enc.LargeVectors = true;
+            enc.OlderInterval = 3;
+            enc.InterThrees = on;
+        }, async enc => (await enc.CountShapesAsync()).Skip(4).ToArray(), 1.02);
+
     /// <summary>
     /// Areas of 64x64 and of 32x32, each in two halves or in one half and two quarters, in turn all six ways; in each part lies a patch that moves by up to a pixel a frame each way, on an even
     /// ground, so that a block with its vector leaves nothing.
