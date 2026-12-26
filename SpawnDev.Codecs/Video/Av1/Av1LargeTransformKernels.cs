@@ -78,7 +78,7 @@ internal static class Av1LargeTransformKernels
 
     /// <summary>Ints of a block's record: its <see cref="Candidate"/> / <see cref="Chosen"/> state, then the entropy context of each plane (0: no coefficient), then
     /// the prices (<see cref="PriceKernel"/>). <see cref="RecordsAnArea"/> an area of 32x32; one of 64x64 has those of its first.</summary>
-    public const int BlockInts = 4 + PricedPlanes + 3 + 2 + 2 + 4 + 1 + 1 + 3;
+    public const int BlockInts = 4 + PricedPlanes + 3 + 2 + 2 + 4 + 1 + 1 + 3 + 2;
 
     /// <summary>The records of an area: the square's in the first; or those of its halves or strips (args.Halves), up to four one above the other, then from the fifth on as many side by side.</summary>
     public const int RecordsAnArea = 8;
@@ -92,11 +92,14 @@ internal static class Av1LargeTransformKernels
     /// the block's coefficients take off, and the quarters', and what the quarters cost besides their coefficients (<see cref="Choice"/>).
     /// </summary>
     public const int PricedPlanes = 5 * 3;
-    private const int WithoutAt = 4 + PricedPlanes, GainAt = SkippedAt + 1, SegmentAt = SidesAt + 4;
-    internal const int CodedAt = WithoutAt + 3, SkippedAt = CodedAt + 1, SidesAt = GainAt + 2, BetterAt = SegmentAt + 1;
+    private const int WithoutAt = 4 + PricedPlanes, GainAt = SkippedAt + 1;
+    internal const int CodedAt = WithoutAt + 3, SkippedAt = CodedAt + 1, SidesAt = GainAt + 2, SegmentAt = SidesAt + 4, BetterAt = SegmentAt + 1;
 
-    /// <summary>With args.Motions: the quarters whose motion the block may have (Av1LargeMotionKernels.Motions), the one that it has, and the squared error with that.</summary>
-    internal const int MotionsAt = BetterAt + 1, TakenAt = MotionsAt + 1, ErrorAt = TakenAt + 1;
+    /// <summary>
+    /// With args.Motions: the quarters whose motion the block may have (Av1LargeMotionKernels.Motions), the one that it has, and the squared error with that and what it says are worth; then what
+    /// the block says besides its coefficients with the motion that is tried, with coefficients and without any.
+    /// </summary>
+    internal const int MotionsAt = BetterAt + 1, TakenAt = MotionsAt + 1, ErrorAt = TakenAt + 1, TriedAt = ErrorAt + 1;
 
     /// <summary>Ints of the prices' buffer: the CDFs (Av1ContextLayout), then what a symbol of probability i / 512 costs, 512 a bit.</summary>
     public const int PricesLength = Av1ContextLayout.Size + 513;

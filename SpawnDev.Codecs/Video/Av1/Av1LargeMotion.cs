@@ -5,9 +5,10 @@
 // the blocks of a size, each that could be one takes the motion of a block that is in its place now, references, vectors and filter:
 //   1. SlotPriceKernel: what is coded in every 16x16 position now costs what the symbol coder makes of it, from a copy of the grid with its modes chosen, however the position is divided;
 //   2. CandidatesKernel (Av1LargeTransformKernels) says which blocks in its place have a motion of their own that the block could have;
-//   3. for each of these: ProposeKernel makes a grid in which every such block has that motion, the decoder's own prediction (Av1InterPred.InterPredKernel) predicts from it, and ErrorKernel keeps the
-//      motion that leaves the least squared error;
-//   4. the grid and the prediction with those (ProposeKernel once more) are what the block is weighed with. ModePriceKernel: what it says besides its coefficients, with the vector stack it really has;
+//   3. for each of these: ProposeKernel makes a grid in which every such block has that motion, the decoder's own prediction (Av1InterPred.InterPredKernel) predicts from it, ModePriceKernel says what
+//      the block has to say then, with the vector stack it really has, and ErrorKernel keeps the motion whose squared error and bits are worth least: one that a neighbour has costs two bits, a
+//      new one twelve and more;
+//   4. the grid and the prediction with those (ProposeKernel once more) are what the block is weighed with;
 //   5. TakeKernel and TakePredictionKernel: the blocks that were chosen get their motion.
 // Blocks beside each other and one above the other lie over each other: the grid and the prediction are there twice (args.Trial).
 
@@ -177,8 +178,8 @@ internal static class Av1LargeMotionKernels
         trial[to + Av1Mi.MotionMode] = 0;
     }
 
-    /// <summary>Thread = block: whether motion <paramref name="k"/> leaves less than those before.</summary>
-    public static void ErrorKernel(Index1D i, ArrayView<int> src, ArrayView<int> trial, ArrayView<int> blocks, Av1LargeTransformArgs a, int k)
+    /// <summary>Thread = block, after <see cref="ModePriceKernel"/>: whether motion <paramref name="k"/> is better than those before.</summary>
+    public static void ErrorKernel(Index1D i, ArrayView<int> tab, ArrayView<int> src, ArrayView<int> trial, ArrayView<int> blocks, Av1LargeTransformArgs a, int k)
     {
         var p = a.P;
         int block = Av1LargeTransformKernels.BlockOf(i, a, out int miRow, out int miCol), record = block * Av1LargeTransformKernels.BlockInts, motions = blocks[record + Av1LargeTransformKernels.MotionsAt];
@@ -205,17 +206,20 @@ internal static class Av1LargeMotionKernels
                 }
                 error += Av1InterEncodeKernels.Weighed(sum, Av1InterEncodeKernels.WeightOf(p, plane));
             }
+            error += Av1LargeTransformKernels.Worth(Av1QuantizerSteps.OfBlock(a, tab, blocks[record + Av1LargeTransformKernels.SegmentAt] >> 3).Lambda, blocks[record + Av1LargeTransformKernels.TriedAt]) >> 6;
             error >>= 2 * (p.BitDepth - 8);
         }
         int found = error > int.MaxValue ? int.MaxValue : (int)error;
         if (!first & found >= blocks[record + Av1LargeTransformKernels.ErrorAt]) return;
         blocks[record + Av1LargeTransformKernels.ErrorAt] = found;
         blocks[record + Av1LargeTransformKernels.TakenAt] = k;
+        blocks[record + Av1LargeTransformKernels.CodedAt] = blocks[record + Av1LargeTransformKernels.TriedAt];
+        blocks[record + Av1LargeTransformKernels.SkippedAt] = blocks[record + Av1LargeTransformKernels.TriedAt + 1];
     }
 
     /// <summary>
-    /// Thread = block, from <paramref name="start"/> on: what a candidate says besides its coefficients, and what is coded in its place now, with coefficients (<see cref="SlotPriceKernel"/>), to its
-    /// record. <paramref name="mi"/>: the blocks as they are, with their modes, <paramref name="trial"/>: the candidates; <paramref name="ints"/>: Av1InterEncodeKernels.LocInts a thread.
+    /// Thread = block, from <paramref name="start"/> on: what a candidate says besides its coefficients with the motion that is tried, and what is coded in its place now, with coefficients
+    /// (<see cref="SlotPriceKernel"/>), to its record. <paramref name="mi"/>: the blocks as they are, with their modes, <paramref name="trial"/>: the candidates; <paramref name="ints"/>: Av1InterEncodeKernels.LocInts a thread.
     /// </summary>
     public static void ModePriceKernel(Index1D i, ArrayView<int> constants, ArrayView<int> prices, ArrayView<int> mi, ArrayView<int> trial, ArrayView<int> blocks, ArrayView<int> ints,
         ArrayView<int> positions, Av1LargeTransformArgs a, int start)
@@ -226,6 +230,7 @@ internal static class Av1LargeMotionKernels
         Av1LargeTransformKernels.SidesOf(block, a, out int width, out int height);
         int w4 = width >> 2, h4 = height >> 2, bsize = Av1LargeTransformKernels.SizeOf(a, width, height);
         int own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride, at = own + Av1LargeTransformKernels.TrialInfoAt(block, a);
+        if (trial[at + Av1Mi.RefFrame] <= 0) return;   // it does not have this motion
         int from = trial[at + Av1Mi.RefFrame], second = trial[at + Av1Mi.RefFrame1], mv = trial[at + Av1Mi.Mv0], mv1 = trial[at + Av1Mi.Mv1];
         var loc = ints.SubView((long)(int)i * Av1InterEncodeKernels.LocInts, Av1InterEncodeKernels.LocInts);
         var tab = constants.SubView(Av1InterEncodeKernels.TabAt, constants.IntLength - Av1InterEncodeKernels.TabAt);
@@ -249,8 +254,8 @@ internal static class Av1LargeMotionKernels
         if (a.Halves == 0) price += Av1LargeTransformKernels.PartitionPrice(tab, prices, mi, tile, miRow, miCol, a.Log2, 0);   // (half an area's partition is the area's: DivideKernel)
 
         int around = (above >= 0 ? mi[above + Av1Mi.Skip] : 0) + (left >= 0 ? mi[left + Av1Mi.Skip] : 0);
-        blocks[record + Av1LargeTransformKernels.CodedAt] = price + Av1LargeTransformKernels.BoolPrice(prices, Av1ContextLayout.SkipTxfmCdfs + around * 3, 0);
-        blocks[record + Av1LargeTransformKernels.SkippedAt] = price + Av1LargeTransformKernels.BoolPrice(prices, Av1ContextLayout.SkipTxfmCdfs + around * 3, 1);
+        blocks[record + Av1LargeTransformKernels.TriedAt] = price + Av1LargeTransformKernels.BoolPrice(prices, Av1ContextLayout.SkipTxfmCdfs + around * 3, 0);
+        blocks[record + Av1LargeTransformKernels.TriedAt + 1] = price + Av1LargeTransformKernels.BoolPrice(prices, Av1ContextLayout.SkipTxfmCdfs + around * 3, 1);
         blocks[record + Av1LargeTransformKernels.SidesAt] = PriceOf(positions, a, miRow, miCol, width, height);
     }
 
