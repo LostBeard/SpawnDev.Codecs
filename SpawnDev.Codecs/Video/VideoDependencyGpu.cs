@@ -61,6 +61,9 @@ internal sealed class VideoDependencyGpu : IDisposable
                 async () => _quantizer = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, VideoDependencyArgs, int, int, int, int>(VideoDependencyKernels.QuantizerKernel),
                 async () => _half = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, VideoDependencyArgs, int>(VideoDependencyKernels.HalfKernel));
         }
+        System.Array.Fill(_held, -1);   // (another film: nothing of the last one)
+        System.Array.Clear(_ownFor);
+        System.Array.Fill(_pairFor, (-1, 0));
         if (_for == (width, height, bitDepth, pictures)) return;
         _for = default;
         await _acc.SynchronizeAsync();

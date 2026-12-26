@@ -116,7 +116,10 @@ public abstract partial class CodecsTestBase
         finally { ReleaseAccelerator(ctx, acc); }
     }
 
-    /// <summary>A file whose hidden frames come from averaged pictures shows every picture in its place, in our decoder and in ffmpeg.</summary>
+    /// <summary>
+    /// A file whose hidden frames come from averaged pictures, then one with an averaged key frame and quantizers by what later pictures need too, shows every picture in its place, in our decoder and
+    /// in ffmpeg.
+    /// </summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public async Task VideoFileEncoder_Av1_SmoothedHiddenFrames()
     {
@@ -137,9 +140,9 @@ public abstract partial class CodecsTestBase
             using var encoder = new VideoFileEncoderGpu(acc);
             var failures = new List<string>();
             string report = "";
-            foreach (int reach in new[] { 0, 3 })
+            foreach (var (reach, ofKey, ahead) in new[] { (0, 0, 0), (3, 0, 0), (3, 6, 8) })
             {
-                encoder.Av1SmoothingReach = reach;
+                (encoder.HiddenSmoothingReach, encoder.KeySmoothingReach, encoder.Av1LookAhead) = (reach, ofKey, ahead);
                 byte[] file = await encoder.EncodeAsync(clip, w, h, 25, 1, null, new() { Codec = VideoCodec.Av1, FrameChannels = 1, QIndex = 90, AltRefInterval = 8, AltRefLevels = 2 });
                 using var dec = new Av1DecoderGpu(acc);
                 var pictures = new List<byte[]>();
@@ -153,7 +156,7 @@ public abstract partial class CodecsTestBase
                     most = Math.Max(most, off);
                 }
                 if (most > 6) failures.Add($"reach {reach}: a picture is another one (luma off by {most:F1})");
-                report += $"; {reach} on either side: {file.Length} B, luma off by at most {most:F2}";
+                report += $"; {reach} on either side{(ahead > 0 ? $", the key frame with {ofKey}, quantizers by {ahead} pictures" : "")}: {file.Length} B, luma off by at most {most:F2}";
                 if (!FfmpegOracle.IsAvailable()) continue;
                 var theirs = FfmpegOracle.DecodeVideoI420(file, ".mp4", w, h);
                 if (theirs.Count != pictures.Count) failures.Add($"reach {reach}: ffmpeg decoded {theirs.Count} pictures");
