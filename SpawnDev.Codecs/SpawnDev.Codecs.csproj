@@ -5,7 +5,7 @@
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
 		<Version>1.1.23</Version>
-		<PackageReleaseNotes>1.1.22: fixes only. FLAC files on slow NVIDIA cards (CUDA); AV1 films with quantizer matrices; AV1 loop filter. Requires SpawnDev.ILGPU 5.4.80 and SpawnDev.EBML 3.1.2. Full list: CHANGELOG.md.</PackageReleaseNotes>
+		<PackageReleaseNotes>1.1.23: please update if your program opens files from others. Files that claim more than their data can hold are refused before memory is taken; new DecodeLimits; VP9, VP8 and AV1 go on after damaged packets. Requires SpawnDev.ILGPU 5.4.80 and SpawnDev.EBML 3.1.2. Full list: CHANGELOG.md.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<!-- WebGPU shaders of the [PrecompiledKernel] kernels generated at build time and embedded in this DLL (SpawnDev.ILGPU
 		     registers them itself on the first lookup of a Codecs kernel: consumers do nothing); the three WebGPU device classes -->
