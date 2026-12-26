@@ -238,7 +238,7 @@ internal static class Av1TransformSplitKernels
                 for (int plane = 0; plane < (Av1InterEncodeKernels.HasChroma(p, bsize, r, c) ? planes : 1); plane++)
                 {
                     bool luma = plane == 0 & !intra, splits = luma & w4 > 1 & h4 > 1, any = false;
-                    int at = Av1InterEncodeKernels.BlockCoefs(p, slotBase, w4, h4, r, c, plane, 0);
+                    int at = Av1InterEncodeKernels.BlockCoefs(p, slotBase, w4, h4, r, c, plane, intra ? 0 : mi[first + Av1Mi.Partition]);
                     for (int part = 0; part < (splits ? w4 * h4 : 1); part++)
                     {
                         Part(part, w4, out int r4, out int c4);
