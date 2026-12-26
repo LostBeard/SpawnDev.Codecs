@@ -5,6 +5,9 @@ libwebp, libopus, ...) for every feature and option the reference has, encoder a
 reference is deterministic. Consumer requests (SpawnGen) set the ORDER, never the finish line. A full Codecs PMT sweep is
 ~4 h: test what a change affects, full sweep before a stable.
 
+Where the tests stand (2026-12-25): everything below that says it is right on Velocity or that GPUs are to come has passed in Chrome on WebGPU, too: 1763 tests in six
+parts, none of them failing but two whose own checks were out of date. CUDA has run the greater part. Still to run: the rest of CUDA, OpenCL, WebGL and Wasm.
+
 Gap survey 2026-12-14 (master ea6d2ca3). Evidence is file:line in the library; re-check before relying on a line number.
 
 ## Video
