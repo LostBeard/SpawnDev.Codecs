@@ -71,7 +71,7 @@ public abstract partial class CodecsTestBase
         // _tables: uploaded whole where it is made, then the probabilities change in place; _meta, _lfMeta, _q: settings, uploaded whole for the first frame and when the quantizer changes
         ["Vp8InterFrameEncoderGpu"] = ["_tables", "_meta", "_lfMeta", "_q", "_itab", "_levels", "_cost"],
         ["Vp8DecoderGpu"] = ["_tables", "_itab"],
-        ["Vp9EncoderGpu"] = ["_tables", "_headerSegments", "_probNodes", "_defaults", "_invMap", "_segs"], ["Vp9DecoderGpu"] = ["_tables", "_defaults", "_invMap", "_segs"],
+        ["Vp9EncoderGpu"] = ["_tables", "_headerSegments", "_probNodes", "_defaults", "_invMap", "_segs"], ["Vp9DecoderGpu"] = ["_tables", "_defaults", "_invMap", "_segs", "_results"],   // _results: also whether a frame's data ended early, until it is asked for
         // _blob: the headers, uploaded when something in them changes
         ["Av1KeyframeEncoderGpu"] = ["_blob", "_dByteConsts", "_dUshortConsts", "_dDcAcQuant"],
         // _constants, _meta: uploaded whole where they are made, then the frame's settings and restoration units change in place; _prices: contexts written for each frame, then a table
