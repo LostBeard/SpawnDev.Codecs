@@ -438,7 +438,9 @@ internal static partial class Av1LargeIntraKernels
         bool wide = Wide(shape);
         int laneAt = (i * Shapes + shape) * LaneAreaInts(p), planes = p.Monochrome != 0 ? 1 : 3, step = Units4 / PartsOf(shape), samples = SamplesOf(p);
         int levelsAt = args.LevelsAt + Av1LargeTransformKernels.Block32At(p, areaRow, areaCol) + (wide ? 0 : Av1LargeTransformKernels.Units(p) * Av1LargeTransformKernels.UnitIntsOf(p));
-        for (int n = 0; n < samples; n++) coefs[levelsAt + n] = area[laneAt + samples + n];
+        // a part's levels begin at equal distances, which in grey pictures are longer than the parts (the room of 4:2:0)
+        int parts = PartsOf(shape), partInts = samples / parts, gap = (Av1LargeTransformKernels.UnitIntsOf(p) >> 2) / parts - partInts;
+        for (int n = 0; n < samples; n++) coefs[levelsAt + n + n / partInts * gap] = area[laneAt + samples + n];
         for (int plane = 0; plane < planes; plane++)
         {
             int at = Av1InterEncodeKernels.PlaneAt(p, plane, areaRow, areaCol, out int stride), w = Side >> Av1InterEncodeKernels.SsX(p, plane), h = Side >> Av1InterEncodeKernels.SsY(p, plane), from = laneAt + PictureAt(p, plane);

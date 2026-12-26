@@ -108,7 +108,7 @@ internal static class Av1DropKernels
         var scratch = levels.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength);
         // chroma has luma's transform type, which only luma's coefficients can say: another than DCT_DCT stays as long as the block has any
         int type = p.AllTypes != 0 ? mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.TxType] : 0;
-        int kept = 0, planes = Av1InterEncodeKernels.Planes(p);
+        int kept = 0, planes = Av1InterEncodeKernels.Planes(p), partition = mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.Partition];
         long value = 0;   // against the skip flag
         if (!Av1InterEncodeKernels.HasChroma(p, Av1InterEncodeKernels.BlockOf(w4, h4), miRow, miCol)) planes = 1;
         for (int plane = 0; plane < planes; plane++)
@@ -119,9 +119,9 @@ internal static class Av1DropKernels
             int skipContext = Av1FrameSequentialEncodeKernel.GetTxbSkipContext(tileCoefs, tile, sbCols, plane, fromRow, fromCol, across, down);
             int signContext = Av1FrameSequentialEncodeKernel.GetDcSignContext(tileCoefs, tile, sbCols, plane, fromRow, fromCol, across, down);
             if (splits & plane == 0 & w4 > 1 & h4 > 1)
-                Av1TransformSplitKernels.Luma<Av1SymbolPrice>(tab, mi, tileCoefs, Av1InterEncodeKernels.BlockCoefs(p, slotBase - g * args.CoefStride, w4, h4, miRow, miCol, 0, 0), prices, 0, ref price,
+                Av1TransformSplitKernels.Luma<Av1SymbolPrice>(tab, mi, tileCoefs, Av1InterEncodeKernels.BlockCoefs(p, slotBase - g * args.CoefStride, w4, h4, miRow, miCol, 0, partition), prices, 0, ref price,
                     scratch, tile, sbCols, miRow, miCol, w4, h4, type);
-            else Av1LargeTransformKernels.Coefficients<Av1SymbolPrice>(tab, coefs, Av1InterEncodeKernels.BlockCoefs(p, slotBase, w4, h4, miRow, miCol, plane, 0), true, prices, 0, ref price, 0,
+            else Av1LargeTransformKernels.Coefficients<Av1SymbolPrice>(tab, coefs, Av1InterEncodeKernels.BlockCoefs(p, slotBase, w4, h4, miRow, miCol, plane, partition), true, prices, 0, ref price, 0,
                 scratch, w, h, plane, skipContext, signContext,
                 type == 0 & p.AllTypes == 0 ? Av1LargeTransformKernels.InterType(plane, w, h) : plane > 0 ? 0 : Av1LargeTransformKernels.TypeEntry(tab, true, true, w4 < h4 ? w4 >> 1 : h4 >> 1, type, 0), type);
             long with = Av1InterEncodeKernels.Weighed((long)gains[block * 3 + plane] << (6 + GainShift(p)), Av1InterEncodeKernels.WeightOf(p, plane))
@@ -150,7 +150,7 @@ internal static class Av1DropKernels
         int block = i / 3, plane = i - block * 3;
         if (!Locate(mi, p, block, out int miRow, out int miCol, out int w4, out int h4) || ((gains[block * 3] >> plane) & 1) != 0) return;
         Av1InterEncodeKernels.SlotOf(p, miRow, miCol, args.CoefStride, out _, out int slotBase);
-        int from = Av1InterEncodeKernels.BlockCoefs(p, slotBase, w4, h4, miRow, miCol, plane, 0);
+        int from = Av1InterEncodeKernels.BlockCoefs(p, slotBase, w4, h4, miRow, miCol, plane, mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.Partition]);
         if (!Plane(p, plane, w4, h4, ref miRow, ref miCol, out int w, out int h)) return;
         int at = Av1InterEncodeKernels.PlaneAt(p, plane, miRow, miCol, out int stride);
         for (int k = 0; k < w * h; k++)

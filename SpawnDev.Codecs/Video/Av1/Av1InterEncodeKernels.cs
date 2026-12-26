@@ -1234,7 +1234,7 @@ internal static class Av1InterEncodeKernels
                 UnitsOf(bsize, out int w4, out int h4);
                 for (int plane = 0; plane < (HasChroma(p, bsize, r, c) ? planes : 1); plane++)
                 {
-                    int w = PlaneSize(w4, SsX(p, plane)), h = PlaneSize(h4, SsY(p, plane)), at = BlockCoefs(p, slotBase, w4, h4, r, c, plane, PartitionNone), ctx = Av1FrameSequentialEncodeKernel.ContextAt(p, slotBase, plane, r, c);
+                    int w = PlaneSize(w4, SsX(p, plane)), h = PlaneSize(h4, SsY(p, plane)), at = BlockCoefs(p, slotBase, w4, h4, r, c, plane, intra ? PartitionNone : mi[own + Av1Mi.Partition]), ctx = Av1FrameSequentialEncodeKernel.ContextAt(p, slotBase, plane, r, c);
                     if (intra) coefs[ctx] = ContextToCome;
                     else
                     {
