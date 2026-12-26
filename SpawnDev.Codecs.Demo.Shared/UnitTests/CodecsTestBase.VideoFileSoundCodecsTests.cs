@@ -70,7 +70,7 @@ public abstract partial class CodecsTestBase
                 string played = "nothing";
                 void Judge(string who, float[] sound)
                 {
-                    // ffmpeg does not cut the end of MP3 in MP4, not in the files it writes itself either: up to two frames more
+                    // ffmpeg up to 8 does not cut the end of MP3 in MP4, not in the files it writes itself either: up to two frames more; ffmpeg 9 cuts where the edit list ends
                     if (who == "ffmpeg" && codec == AudioCodec.Mp3 && container == VideoContainer.Mp4 && sound.Length > pcm.Length && sound.Length <= pcm.Length + 2 * 1152 * channels)
                         sound = sound[..pcm.Length];
                     if (sound.Length != pcm.Length) { failures.Add($"{name}: {who} plays {sound.Length} samples, not {pcm.Length}"); return; }
@@ -83,6 +83,12 @@ public abstract partial class CodecsTestBase
                     }
                     // Vorbis' bass channel (5.1) has a low pass and few bits: libvorbis' own files give 14 dB for a tone of 61 Hz and nothing for one of 458 Hz
                     else if (snr.Where((_, c) => channels != 6 || c != 3).Min() < least || (channels == 6 && snr[3] < 10)) failures.Add($"{name}: {who} plays with {InDb(snr)} dB, at least {least} expected");
+                }
+                if (container == VideoContainer.Mp4)
+                {
+                    var track = SpawnDev.Codecs.Container.Mp4.Mp4Demuxer.Read(file).Single(t => t.Handler == "soun");
+                    if (track.Edits.Count != 1 || track.Edits[0].SegmentDuration * rate != (long)samples * track.MovieTimescale)
+                        failures.Add($"{name}: the edit list ends after {track.Edits.FirstOrDefault().SegmentDuration} of {track.MovieTimescale} ticks a second, not after {samples} samples");
                 }
                 var audio = (await loader.LoadAsync(file)).Audio;
                 if (audio == null) failures.Add($"{name}: no sound");
