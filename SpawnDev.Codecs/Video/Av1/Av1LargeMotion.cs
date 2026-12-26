@@ -102,8 +102,9 @@ internal static class Av1LargeMotionKernels
         int g = t / waveSlots, slot = waveStart + (t - g * waveSlots);
         var tile = Av1FrameSequentialEncodeKernel.TileParams(p, g);
         int sbCols = Av1InterEncodeKernels.SbCols(tile), sb = slot >> 4, sbRow = sb / sbCols, miRow = tile.TileMiRowStart + sbRow * 16, miCol = tile.TileMiColStart + (sb - sbRow * sbCols) * 16;
-        // (of an area of 32x32 in strips each slot is one of them: its four positions share the price)
-        int place = Av1LargePartitionKernels.PlaceOf(mi, p, miRow, miCol, slot & 15, out _, out _), q32 = place >> 2, q16 = place & 3;
+        // (of an area of 32x32 in strips each slot is one of them: to a position in the half of the area that it is in)
+        int place = Av1LargePartitionKernels.PlaceOf(mi, p, miRow, miCol, slot & 15, out _, out int kind32), q32 = place >> 2, q16 = place & 3;
+        if (kind32 == Av1LargePartitionKernels.Vertical4) q16 = (q16 >> 1) | ((q16 & 1) << 1);
         miRow += (q32 >> 1) * 8 + (q16 >> 1) * 4;
         miCol += (q32 & 1) * 8 + (q16 & 1) * 4;
         if (!((miRow < tile.TileMiRowEnd) & (miCol < tile.TileMiColEnd) & (miRow < p.FrameMiRows) & (miCol < p.FrameMiCols))) return;
