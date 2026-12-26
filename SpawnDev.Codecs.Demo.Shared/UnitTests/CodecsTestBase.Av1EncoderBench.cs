@@ -151,6 +151,15 @@ public abstract partial class CodecsTestBase
             }
             double[] smoothing = (Environment.GetEnvironmentVariable("AV1_BENCH_SMOOTH") ?? "0/1").Split('/').Select(s => double.Parse(s, CultureInfo.InvariantCulture)).ToArray();
             var plans = new Dictionary<string, (int Group, double[] Steps, double Between)>();   // of the configurations with hidden frames
+            // Depend=<pictures ahead>/<strength>/<reach>/<1: the loop filter follows>: quantizers by what later pictures need (VideoDependencyGpu), for all frames; none of the plan's or the key frame's steps then
+            var depends = new Dictionary<string, double[]>();
+            void SetOptions(Av1InterFrameEncoderGpu e, IEnumerable<string> options) { foreach (string option in options) if (!option.StartsWith("Depend=")) SetAv1Option(e, option); }
+            void NoteDependency(string config, IEnumerable<string> options)
+            {
+                if (options.FirstOrDefault(o => o.StartsWith("Depend=")) is not { } text) return;
+                var values = text[7..].Split('/').Select(s => double.Parse(s, CultureInfo.InvariantCulture)).ToList();
+                depends[config] = values.Concat(new double[] { 16, 1, 1, 0 }.Skip(values.Count)).ToArray();
+            }
             foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_AHEAD") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
             foreach (string weights in new[] { "" }.Concat((Environment.GetEnvironmentVariable("AV1_BENCH_WEIGHTS") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries)))
             foreach (string set in new[] { "" }.Concat((Environment.GetEnvironmentVariable("AV1_BENCH_AHEADSET") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries)))
@@ -162,6 +171,7 @@ public abstract partial class CodecsTestBase
                 bool tools = which is "1" or "2", all = which == "2";
                 string name = $"files, hidden frames {part}{(all ? ", all newer tools" : tools ? ", every newer tool" : "")}{(weights == "" ? "" : $", weighted by distance from {weights}")}{(set == "" ? "" : $", {set}")}";
                 plans[name] = ((int)z[0], z[2..^1], z[^1]);
+                NoteDependency(name, set.Split('+'));
                 configs.Add((name, () =>
                 {
                     var e = VideoFileEncoderGpu.NewAv1Encoder(acc);
@@ -173,7 +183,7 @@ public abstract partial class CodecsTestBase
                     e.SmoothingStrength = smoothing[1];
                     e.DistanceWeights = weights != "";
                     if (weights != "") e.WeightSteps = double.Parse(weights, CultureInfo.InvariantCulture);
-                    foreach (string option in set.Split('+', StringSplitOptions.RemoveEmptyEntries)) SetAv1Option(e, option);
+                    SetOptions(e, set.Split('+', StringSplitOptions.RemoveEmptyEntries));
                     return e;
                 }));
             }
@@ -188,12 +198,15 @@ public abstract partial class CodecsTestBase
                     return e;
                 }));
             foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_SET") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
+            {
+                NoteDependency($"files, {part}", part.Split('+'));
                 configs.Add(($"files, {part}", () =>
                 {
                     var e = VideoFileEncoderGpu.NewAv1Encoder(acc);
-                    foreach (string option in part.Split('+')) SetAv1Option(e, option);
+                    SetOptions(e, part.Split('+'));
                     return e;
                 }));
+            }
             bool everyType = Environment.GetEnvironmentVariable("AV1_BENCH_TYPES") == "1";
             if (everyType) configs.Add(("files, every transform type", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.TransformTypes = true; return e; }));
             if (Environment.GetEnvironmentVariable("AV1_BENCH_DUAL") == "1")
@@ -259,6 +272,17 @@ public abstract partial class CodecsTestBase
                     foreach (int q in quantizers)
                     {
                         using var enc = make();
+                        bool hides = plans.TryGetValue(config, out var plan);
+                        using var dependency = new VideoDependencyGpu(acc);
+                        using var luma = acc.Allocate1D<byte>(w * h);
+                        var order = CodingOrder(clip.Count, hides ? plan.Group : 0, hides ? plan.Steps.Length : 0);
+                        int turn = 0;
+                        if (depends.TryGetValue(config, out var depend))
+                        {
+                            (dependency.Strength, dependency.Reach) = (depend[1], depend[2]);
+                            await dependency.StartAsync(w, h, 8, (int)depend[0] + 2 * Math.Max(1, hides ? plan.Group : 0) + 2);
+                            enc.Superblocks = new Av1SuperblockOptions { Quantizer = dependency.Quantizers, FilterFollowsQuantizer = depend[3] == 1 };
+                        }
                         await enc.WarmUpAsync();
                         long bytes = 0, key = 0;
                         var packets = new List<byte[]>();
@@ -268,10 +292,25 @@ public abstract partial class CodecsTestBase
                         async Task CodeAsync(int f, int at, bool smooth = false)
                         {
                             var (y, u, v) = Vp8BenchPlanes(clip[f], w, h);
+                            if (depend != null)
+                            {
+                                var coming = order.Skip(turn++).TakeWhile(c => c.Picture <= f + depend[0]).ToList();
+                                if (coming[0].Picture != f) throw new Exception($"The plan has picture {coming[0].Picture} where {f} is coded.");
+                                foreach (int n in coming.SelectMany(c => new[] { c.Picture, c.First, c.Second }).Where(n => n >= 0).Distinct())
+                                    if (!dependency.Holds(n))
+                                    {
+                                        await acc.SynchronizeAsync();
+                                        luma.CopyFromCPU(Vp8BenchPlanes(clip[n], w, h).Y);
+                                        dependency.Load(n, luma.View);
+                                    }
+                                clock.Start();
+                                at = await dependency.QuantizersAsync(coming, q, quantizerSteps);
+                                each[f].Kind += $" at {at}";
+                            }
                             clock.Start();
                             if (smooth) (y, u, v) = await enc.SmoothAsync(n => Vp8BenchPlanes(clip[n], w, h), f,
                                 Enumerable.Range(1, (int)smoothing[0]).SelectMany(d => new[] { f - d, f + d }).Where(n => n >= 0 && n < clip.Count).ToList(), w, h, at, tiles);
-                            var packet = f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, keyStep == 1 ? at : Av1FramesAhead.AtRatio(quantizerSteps, at, keyStep), tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, at, tiles);
+                            var packet = f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, keyStep == 1 | depend != null ? at : Av1FramesAhead.AtRatio(quantizerSteps, at, keyStep), tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, at, tiles);
                             clock.Stop();
                             if (f == 0) key = packet.Length;
                             packets.Add(packet);
@@ -287,7 +326,6 @@ public abstract partial class CodecsTestBase
                             each[f].Bytes += packet.Length;
                             recon[f] = await enc.ReadReconAsync();
                         }
-                        bool hides = plans.TryGetValue(config, out var plan);
                         var waiting = new List<int>();   // pictures that were coded ahead, the nearest last
                         for (int f = 0; f < clip.Count; f++)
                         {
@@ -327,6 +365,20 @@ public abstract partial class CodecsTestBase
             }
         }
         finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>The pictures of a film in the order they are coded, with those each is predicted from (-1: none): the picture before, and with <paramref name="levels"/> of hidden frames in groups of <paramref name="group"/> the next one that waits.</summary>
+    private static List<(int Picture, int First, int Second)> CodingOrder(int count, int group, int levels)
+    {
+        var order = new List<(int, int, int)>();
+        var waiting = new List<int>();
+        for (int f = 0; f < count; f++)
+        {
+            for (int next; levels > 0 && f > 0 && (next = Av1FramesAhead.Next(waiting, f, levels, Math.Min(f - 1 + group, count - 1))) >= 0; waiting.Add(next)) order.Add((next, f - 1, waiting.Count > 0 ? waiting[^1] : -1));
+            if (waiting.Count > 0 && waiting[^1] == f) waiting.RemoveAt(waiting.Count - 1);
+            else order.Add((f, f - 1, waiting.Count > 0 ? waiting[^1] : -1));
+        }
+        return order;
     }
 
     /// <summary>Sets one of the encoder's options by its name: <c>IntraLambdaDivisor=16</c>, <c>IntraDeadZone=80/48</c>, <c>Cdef=0</c>.</summary>
