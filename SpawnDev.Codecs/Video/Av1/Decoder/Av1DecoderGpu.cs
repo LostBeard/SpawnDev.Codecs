@@ -94,6 +94,12 @@ public sealed class Av1DecoderGpu : IDisposable
     }
 
     /// <summary>
+    /// Whether AV1 can be decoded, and encoded, on <paramref name="accelerator"/>: not with WebGL, and not where the OpenCL compiler makes wrong code for AV1's kernels, as AMD's for the Radeon RX 590
+    /// does. There every call throws a <see cref="NotSupportedException"/>. On an OpenCL device the first question runs a small kernel.
+    /// </summary>
+    public static Task<bool> IsSupportedAsync(Accelerator accelerator) => Av1Support.IsSupportedAsync(accelerator ?? throw new ArgumentNullException(nameof(accelerator)));
+
+    /// <summary>
     /// Forget the stream: the next packet starts a new one (it needs a sequence header and a key frame). The kernels and buffers stay. Also after a packet that threw.
     /// </summary>
     public void Reset()

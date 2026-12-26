@@ -94,6 +94,7 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
     /// </summary>
     public async Task EnsureKernelsAsync()
     {
+        await Av1Support.RequireAsync(_acc);
         await KernelLoadBatch.TogetherAsync(_acc,
             // the longest builds first
             async () => _parseInter ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>,

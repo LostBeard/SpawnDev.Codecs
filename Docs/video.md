@@ -71,6 +71,8 @@ readback per batch instead of one per frame. The output of a batch is identical 
   the same frame. Written, but off in files, where they do not pay yet: warped and overlapped blocks, two references for a block without hidden frames.
 - VP9 encoder, not done yet: references of another size, a common search of both vectors where a block has two references. Pictures wider than `Vp9InterEntropy.MaxMiCols * 8` pixels throw
   `NotSupportedException`.
+- AV1 does not run with AMD's OpenCL driver for the Radeon RX 590, whose compiler makes wrong code for it: decoders and encoders throw a `NotSupportedException`, and
+  `await Av1DecoderGpu.IsSupportedAsync(accelerator)` tells beforehand (it runs a small kernel once). The processor (`AcceleratorType.Velocity`) plays it there.
 - Decoders: `Av1DecoderGpu` has no known limit inside AV1 Main and High profile (12-bit Professional streams have no
   conformance vectors here yet); `Av1KeyframeDecoderGpu` (superseded) decodes multiples of 64 pixels, key frames only; `Vp9DecoderGpu` decodes
   profiles 0..3 (libvpx's 11 profile 1..3 vectors bit-exact on CUDA; the other backends follow in the release gate) and is bit-exact with libvpx on the CPU accelerator, Velocity, CUDA,

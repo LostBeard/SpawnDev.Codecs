@@ -639,6 +639,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private async Task EnsureKernelsAsync(bool lossless = false)
     {
         static bool Again(Task? load) => load == null || load.IsFaulted || load.IsCanceled;
+        await Av1Support.RequireAsync(_acc);
         if (Again(_kernelsLoad)) _kernelsLoad = LoadKernelsAsync();
         if (lossless && Again(_losslessLoad)) _losslessLoad = LoadLosslessAsync();
         bool rectangles = WritesRectangles & !lossless, squares = !WritesRectangles & !lossless;
