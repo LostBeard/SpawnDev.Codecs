@@ -13,8 +13,8 @@ Fixes only, no new features. If your program reads or writes FLAC files on NVIDI
   decoders with many short steps; seen when a GeForce 940MX wrote FLAC). How much goes to the card at a time was a fixed number of steps.
   It is now measured (`LaunchPacer`): on a fast card nothing changes, on a slow one the steps go in smaller groups.
 - **Fixed: a FLAC file whose header does not fit its frames could keep the decoder busy for long.** It throws an `InvalidDataException`.
-- **Fixed: AV1 and AVIF files with quantizer matrices came out too sharp or too soft, without an error** (since AV1 files are read).
-  Newer versions of libavif write such pictures by default.
+- **Fixed: AV1 films with quantizer matrices came out too sharp or too soft, without an error** (since AV1 files are read). Encoders
+  write such films when that option is on (`enable-qm` in libaom and SVT-AV1).
 - **Fixed: AV1 films from slow encoder settings could have slightly wrong edges**: where a block's transforms have more than one size, the
   loop filter took one size for all.
 - Requires SpawnDev.EBML 3.1.2, and SpawnDev.ILGPU 5.4.80 as before.
