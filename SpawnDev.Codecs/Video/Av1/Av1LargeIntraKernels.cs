@@ -24,7 +24,7 @@ using SpawnDev.Codecs.Video.Av1.Decoder;
 
 namespace SpawnDev.Codecs.Video.Av1;
 
-internal static class Av1LargeIntraKernels
+internal static partial class Av1LargeIntraKernels
 {
     /// <summary>Candidates of a block's luma, and of its chroma (U and V together): the seven of <see cref="ModeOf"/>, then one for each quarter.</summary>
     private const int Fixed = 7, PlaneCandidates = Fixed + 4;
@@ -34,9 +34,11 @@ internal static class Av1LargeIntraKernels
 
     /// <summary>
     /// Ints of a block's record: its state (0: none, <see cref="Possible"/>, <see cref="Chosen"/>), its quantizer index, the entropy context of each plane, then a word for each
-    /// candidate (0: none; else the mode + 1 | (angle delta + 3) &lt;&lt; 8), then their costs, two ints each.
+    /// candidate (0: none; else the mode + 1 | (angle delta + 3) &lt;&lt; 8), then their costs, two ints each. For the other shapes: whether the area could have been a block, the least it
+    /// costs so far, the modes of its quarters (mode | (angle delta + 3) &lt;&lt; 8; luma's, then chroma's), and the records of the ways to divide it.
     /// </summary>
-    public const int BlockInts = ModesAt + 3 * Candidates;
+    public const int BlockInts = LanesAt + Shapes * LaneRecordInts;
+    private const int PossibleAt = ModesAt + 3 * Candidates, LeastAt = PossibleAt + 1, QuartersAt = LeastAt + 2, LanesAt = QuartersAt + 8;
     private const int QuantizerAt = 1, ContextsAt = 2, ModesAt = 5, CostsAt = ModesAt + Candidates, Possible = 1, Chosen = 2;
 
     private const int DcPred = 0, VPred = 1, HPred = 2, D67Pred = 8, Side = 32, Units4 = 8, Block32x32 = 9;
@@ -101,6 +103,7 @@ internal static class Av1LargeIntraKernels
         if (candidate == 0)
         {
             blocks[record] = alike ? Possible : 0;
+            blocks[record + PossibleAt] = alike ? 1 : 0;
             blocks[record + QuantizerAt] = quantizer;
         }
         if (alike)
@@ -117,6 +120,7 @@ internal static class Av1LargeIntraKernels
                 // a quarter's direction, unless one before it has the same, or it reads below left what comes only later
                 int quarter = index - Fixed;
                 mode = QuarterMode(mi, p, miRow, miCol, quarter, luma != 0, out delta);
+                blocks[record + QuartersAt + (luma != 0 ? 0 : 4) + quarter] = mode | (delta + 3) << 8;
                 choice = Directional(mode) & !((mode == VPred | mode == HPred) & delta == 0) ? 1 : 0;
                 for (int k = 0; k < quarter; k++)
                 {
@@ -323,7 +327,9 @@ internal static class Av1LargeIntraKernels
         int whole = Av1LargeTransformKernels.PartitionPrice(tab, prices, mi, tile, miRow, miCol, 2, 0) + Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry(0, Av1ContextLayout.SkipTxfmCdfs + skips * 3, 2));
         if (sizes & !four4) whole += Av1InterEncodeKernels.DepthPrice(tab, args.PricesAt, mi, tile, miRow, miCol, Block32x32, Units4, Units4, 0);   // (four transforms' is in what they cost)
         int four = Av1LargeTransformKernels.PartitionPrice(tab, prices, mi, tile, miRow, miCol, 2, 3);
-        if (total + ((long)args.Lambda * (whole - four) >> 9) >= quarters)
+        bool wins = total + ((long)args.Lambda * (whole - four) >> 9) < quarters;
+        Av1InterEncodeKernels.SetLong(blocks, record + LeastAt, wins ? total + ((long)args.Lambda * whole >> 9) : quarters + ((long)args.Lambda * four >> 9));
+        if (!wins)
         {
             blocks[record] = 0;
             return;
