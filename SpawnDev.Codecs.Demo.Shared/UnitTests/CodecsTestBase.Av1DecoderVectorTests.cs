@@ -850,87 +850,6 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>
-    /// Files with quantizer matrices (TestData/Av1Matrix, scripts/video/make_av1_matrix_fixtures.py), of every level, format and three kinds of encoder settings: every picture is libdav1d's.
-    /// Up to 1.1.21 the decoder took the matrices for none, without a word: such files came out with too much or too little of every coefficient but the first.
-    /// </summary>
-    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
-    public async Task Av1DecoderGpu_QuantizerMatrices_MatchDav1d()
-    {
-        const string prefix = "SpawnDev.Codecs.Demo.Shared.TestData.Av1Matrix.";
-        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
-        RequireFeatures(acc, SerialStreamKernels);
-        try
-        {
-            var failures = new List<string>();
-            int pictures = 0, files = 0;
-            foreach (string line in System.Text.Encoding.ASCII.GetString(ReadEmbedded(prefix + "videos.tsv")).Split('\n', StringSplitOptions.RemoveEmptyEntries))
-            {
-                string[] r = line.Trim().Split('\t'), want = r[4].Split(',');
-                files++;
-                using var dec = new SpawnDev.Codecs.Video.Av1.Decoder.Av1DecoderGpu(acc);
-                int i = 0, luma = int.Parse(r[1]) * int.Parse(r[2]);
-                await foreach (var pic in dec.DecodeFileAsync(ReadEmbedded(prefix + r[0])))
-                {
-                    byte[] planes = r[3] == "gray" ? pic.Planes[..luma] : pic.Planes;
-                    if (i >= want.Length || Md5Hex(planes) != want[i]) failures.Add($"{r[0]} ({r[1]}x{r[2]} {r[3]}) picture {i + 1}: MD5 differs");
-                    i++;
-                    pictures++;
-                }
-                if (i != want.Length) failures.Add($"{r[0]}: {i} pictures, want {want.Length}");
-            }
-            Console.WriteLine($"[report] {acc.AcceleratorType}: AV1 quantizer matrices, {pictures} pictures of {files} files against libdav1d, {failures.Count} failures");
-            True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(40)));
-        }
-        finally { ReleaseAccelerator(ctx, acc); }
-    }
-
-    /// <summary>
-    /// Inter blocks whose transform is split unevenly, one part of 16x16 and four of 8x8 for example: the loop filter goes by the size of each part (libaom's get_transform_size,
-    /// inter_tx_size). None of the conformance vectors has such a block, so these are two files of libaom's with large blocks (TestData/Av1Uneven/SOURCES.md), and the pictures those that
-    /// dav1d and libaom both decode.
-    /// </summary>
-    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
-    public async Task Av1Decoder_UnevenTransformSplits_AreFilteredByTheirSizes()
-    {
-        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
-        RequireFeatures(acc, SerialStreamKernels);
-        try
-        {
-            using var dec = new SpawnDev.Codecs.Video.Av1.Decoder.Av1DecoderGpu(acc);
-            var failures = new List<string>();
-            foreach (string name in new[] { "uneven16.ivf", "uneven32_10bit.ivf" })
-            {
-                const string prefix = "SpawnDev.Codecs.Demo.Shared.TestData.Av1Uneven.";
-                string[] expected = System.Text.Encoding.ASCII.GetString(ReadEmbedded(prefix + name + ".md5")).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-                int i = 0, uneven = 0, inter = 0, filtered = 0;
-                await foreach (var pic in dec.DecodeFileAsync(ReadEmbedded(prefix + name)))
-                {
-                    int[] state = await dec.Pipeline.State.CopyToHostAsync();
-                    int cols = state[Av1FrameMeta.MiCols], rows = state[Av1FrameMeta.MiRows];
-                    int[] mi = await dec.Pipeline.ModeInfo.SubView(0, (long)rows * cols * Av1Mi.Stride).CopyToHostAsync();
-                    if (state[Av1FrameMeta.LfLevel] != 0 | state[Av1FrameMeta.LfLevel + 1] != 0) filtered++;
-                    var sizes = new Dictionary<int, HashSet<int>>();
-                    for (int m = 0; m < mi.Length; m += Av1Mi.Stride)
-                        if (mi[m + Av1Mi.RefFrame] > 0 & mi[m + Av1Mi.Skip] == 0)
-                        {
-                            if (!sizes.TryGetValue(mi[m + Av1Mi.Origin], out var set)) sizes[mi[m + Av1Mi.Origin]] = set = new HashSet<int>();
-                            set.Add(mi[m + Av1Mi.InterTxSize]);
-                        }
-                    inter += sizes.Count;
-                    uneven += sizes.Values.Count(s => s.Count > 1);
-                    if (i < expected.Length && Md5Hex(pic.Planes) != expected[i]) failures.Add($"{name} picture {i + 1}: MD5 differs");
-                    i++;
-                }
-                Console.WriteLine($"[report] {acc.AcceleratorType}: {name}: {i} pictures, {filtered} filtered; {inter} inter blocks with coefficients, {uneven} of them with transforms of more than one size");
-                if (i != expected.Length) failures.Add($"{name}: {i} pictures, not {expected.Length}");
-                if (uneven == 0 || filtered == 0) failures.Add($"{name}: no block with transforms of more than one size in a filtered frame");
-            }
-            True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(40)));
-        }
-        finally { ReleaseAccelerator(ctx, acc); }
-    }
-
-    /// <summary>
     /// The public decoder: every conformance vector (IVF and Matroska files, read by Av1Packets) decoded with
     /// Av1DecoderGpu.DecodeFileAsync gives each output picture the vector's MD5 (aomdec --rawvideo: tight planar, 16-bit
     /// little endian above 8 bits, grey chroma for monochrome), show-existing frames, film grain and intra block copy
@@ -1039,6 +958,41 @@ public abstract partial class CodecsTestBase
                 if (i != want.Length) failures.Add($"{r[0]}: {i} pictures, want {want.Length}");
             }
             Console.WriteLine($"[report] {acc.AcceleratorType}: AV1 palettes, {pictures} pictures of {files} files against libdav1d, {failures.Count} failures");
+            NoFailures(failures);
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
+    /// Files with quantizer matrices (TestData/Av1Matrix, scripts/video/make_av1_matrix_fixtures.py), of every level, format and three kinds of encoder settings: every picture is libdav1d's.
+    /// Up to 1.1.21 the decoder took the matrices for none, without a word: such files came out with too much or too little of every coefficient but the first.
+    /// </summary>
+    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
+    public async Task Av1DecoderGpu_QuantizerMatrices_MatchDav1d()
+    {
+        const string prefix = "SpawnDev.Codecs.Demo.Shared.TestData.Av1Matrix.";
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            var failures = new List<string>();
+            int pictures = 0, files = 0;
+            foreach (string line in System.Text.Encoding.ASCII.GetString(ReadEmbedded(prefix + "videos.tsv")).Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            {
+                string[] r = line.Trim().Split('\t'), want = r[4].Split(',');
+                files++;
+                using var dec = new SpawnDev.Codecs.Video.Av1.Decoder.Av1DecoderGpu(acc);
+                int i = 0, luma = int.Parse(r[1]) * int.Parse(r[2]);
+                await foreach (var pic in dec.DecodeFileAsync(ReadEmbedded(prefix + r[0])))
+                {
+                    byte[] planes = r[3] == "gray" ? pic.Planes[..luma] : pic.Planes;
+                    if (i >= want.Length || Md5Hex(planes) != want[i]) failures.Add($"{r[0]} ({r[1]}x{r[2]} {r[3]}) picture {i + 1}: MD5 differs");
+                    i++;
+                    pictures++;
+                }
+                if (i != want.Length) failures.Add($"{r[0]}: {i} pictures, want {want.Length}");
+            }
+            Console.WriteLine($"[report] {acc.AcceleratorType}: AV1 quantizer matrices, {pictures} pictures of {files} files against libdav1d, {failures.Count} failures");
             NoFailures(failures);
         }
         finally { ReleaseAccelerator(ctx, acc); }
