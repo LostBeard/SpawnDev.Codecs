@@ -51,7 +51,7 @@ internal static class Av1NarrowBlockKernels
         {
             int m = first + (k / size4 * p.FrameMiCols + k % size4) * Av1Mi.Stride;
             fits &= mi[m + Av1Mi.RefFrame] > 0 & mi[m + Av1Mi.RefFrame1] <= 0 & mi[m + Av1Mi.MotionMode] == 0 & mi[m + Av1SegmentKernels.Rule] != Av1SegmentKernels.StandsStill
-                & !Av1GlobalMotionKernels.IsGlobal(mi, m, p) & (size4 == 4 | mi[m + Av1Mi.BSize] - 1 == Av1InterEncodeKernels.Block8x8);
+                & !Av1GlobalMotionKernels.IsGlobal(mi, m, p) & (size4 == 4 | (mi[m + Av1Mi.BSize] - 1 == Av1InterEncodeKernels.Block8x8 & mi[m + Av1Mi.Partition] == 0));   // (the squares of three blocks are never divided)
         }
         var ints = xfInt.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfIntLength, Av1FrameSequentialEncodeKernel.XfIntLength);
         if (fits)
@@ -217,7 +217,9 @@ internal static class Av1NarrowBlockKernels
                 else
                 {
                     symbol = bsize == Av1InterEncodeKernels.Block16x16 ? 0 : bsize == Av1InterEncodeKernels.Block16x8 ? 1 : bsize == Av1InterEncodeKernels.Block8x16 ? 2 : 3;
-                    if (symbol == 3) units = 4;
+                    int threes = mi[(miRow * tile.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.Partition];
+                    if (threes != 0) symbol = threes;
+                    else if (symbol == 3) units = 4;
                 }
             }
             int context = Av1InterEncodeKernels.PartitionContext(constants, Av1InterEncodeKernels.TabAt + Av1Tables.PartitionContextLookup, mi, tile, miRow + r4, miCol + c4, level);
@@ -274,6 +276,7 @@ internal static class Av1NarrowBlockKernels
         int part = (row & (size4 - 1)) / h4 * (size4 / w4) + (col & (size4 - 1)) / w4, vector = chosen[at + 1 + part * 2], word = chosen[at + 2 + part * 2];
         int m = i * Av1Mi.Stride, tx = Av1LargeTransformKernels.TxOf(w4 * 4, h4 * 4), originRow = row & -h4, originCol = col & -w4;
         mi[m + Av1Mi.BSize] = Av1InterEncodeKernels.BlockOf(w4, h4) + 1;
+        mi[m + Av1Mi.Partition] = 0;
         mi[m + Av1Mi.Origin] = (originRow << 16) | originCol;
         mi[m + Av1Mi.RefFrame] = word & 15;
         mi[m + Av1Mi.InterpFilter] = (word >> 4) & 15 | (word >> 8) << 16;

@@ -695,6 +695,7 @@ internal static class Av1LargeTransformKernels
         mi[m + Av1Mi.BSize] = SizeOf(a, width, height) + 1;
         mi[m + Av1Mi.TxSize] = tx;
         mi[m + Av1Mi.InterTxSize] = tx;
+        mi[m + Av1Mi.Partition] = 0;
         mi[m + Av1Mi.Origin] = ((row & -(height >> 2)) << 16) | (col & -(width >> 2));
         mi[m + Av1Mi.Segment] = blocks[record + SegmentAt] & 7;
         mi[m + Av1Mi.QIndex] = blocks[record + SegmentAt] >> 3;

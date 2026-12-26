@@ -260,6 +260,9 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>With <see cref="SmallBlocks"/>: inter blocks of 16x8 and 8x16 too (with 4:2:2 of 16x8 alone). Not in lossless frames.</summary>
     internal bool RectangularBlocks { get; set; }
 
+    /// <summary>With <see cref="RectangularBlocks"/> and <see cref="ShapePrices"/>: a 16x16 position may also be one of those and two of 8x8 (with 4:2:2 beside one of 16x8 alone).</summary>
+    internal bool InterThrees { get; set; }
+
     /// <summary>
     /// With <see cref="SmallBlocks"/>: inter blocks of 8x4, 4x8 and 4x4 where one of 8x8 is, and of 16x4 and 4x16 where a 16x16 position is, each with a vector of its own, where that costs less by
     /// what they leave and by the prices of all they say (Av1NarrowBlockKernels). With 4:2:2 none higher than wide. The last choice among the inter blocks; none overlaps its neighbours, is warped or
@@ -3366,7 +3369,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _shapes.View.SubView(Av1BlockShapeKernels.PositionsAt(units), positions).CopyFrom(_mvs.View);
         _shapeCount.View.MemSetToZero();
         var pacer = new LaunchPacer(_acc);
-        int modes = (RectangularBlocks ? Av1BlockShapeKernels.WithHalves : 0) | (InterTrim ? Av1BlockShapeKernels.WithTrim : 0);
+        int modes = (RectangularBlocks ? Av1BlockShapeKernels.WithHalves : 0) | (InterThrees ? Av1BlockShapeKernels.WithThrees : 0) | (InterTrim ? Av1BlockShapeKernels.WithTrim : 0);
         for (int at = 0; at < positions; at += wave)
         {
             _chooseShapes!(new Index1D(Math.Min(wave, positions - at)), _reference!.View, _constants!.View, _source!.View, _prices!.View, _shapes.View, _xfInt!.View, _xfShort.View, _priceLevels.View,
@@ -3376,7 +3379,10 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _applyShapes!(new Index1D(positions), _mvs.View, _costs!.View, _mvs8.View, _costs8!.View, _shapes.View, _shapeCount.View, _p, splitBias);
     }
 
-    /// <summary>The last inter frame's 16x16 positions of one block, of four, of two across and of two beside each other (<see cref="ShapePrices"/>; diagnostics).</summary>
+    /// <summary>
+    /// The last inter frame's 16x16 positions of one block, of four, of two across and of two beside each other, then of three with the large one below, above, on the right and on the left
+    /// (<see cref="ShapePrices"/>; diagnostics).
+    /// </summary>
     internal async Task<int[]> CountShapesAsync() => await _shapeCount.CopyToHostAsync();
 
     /// <summary>How many of <paramref name="units"/> threads have room in the transform's and the levels' buffers at once.</summary>

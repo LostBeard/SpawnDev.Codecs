@@ -130,8 +130,11 @@ internal static class Av1InterEncodeKernels
     /// <summary>In the vector buffer: this 16x16 position is two blocks of 16x8, one above the other, or two of 8x16; each of the 8x8 units has its block's vector.</summary>
     public const int AcrossBlocks = int.MinValue + 2, TallBlocks = int.MinValue + 3;
 
+    /// <summary>In the vector buffer: this 16x16 position is three blocks; the partitions from <see cref="PartitionHorizontalA"/> on follow each other.</summary>
+    internal const int ThreeBlocks = int.MinValue + 4;
+
     /// <summary>Whether a value of the vector buffer says that the vectors are in the 8x8 units' buffer.</summary>
-    internal static bool InUnits(int vector) => vector == SplitBlock | vector == AcrossBlocks | vector == TallBlocks;
+    internal static bool InUnits(int vector) => vector >= SplitBlock & vector < ThreeBlocks + 4;
 
     /// <summary>
     /// What a vector in the vector buffers is into, from <see cref="PairKernel"/> and <see cref="ReferenceKernel"/> on: bit 14 of its row, of its column or of both turned (no vector is so long
@@ -1095,7 +1098,9 @@ internal static class Av1InterEncodeKernels
         int row = i / p.FrameMiCols, col = i - row * p.FrameMiCols;
         int mv = mvs[(row >> 2) * Cols16(p) + (col >> 2)];
         bool units = InUnits(mv), whole = Whole16(p, row & ~3, col & ~3) & !units;
-        int w4 = whole | mv == AcrossBlocks ? 4 : 2, h4 = whole | mv == TallBlocks ? 4 : 2;
+        int threes = units & mv >= ThreeBlocks ? mv - ThreeBlocks + PartitionHorizontalA : PartitionNone, half = (threes & 2) == 0 ? row & 2 : col & 2;   // (in which half the cell is, of those one of which is one block)
+        bool large = threes != PartitionNone & (half != 0) == ((threes & 1) == 0);   // HORZ_A and VERT_A: the second half
+        int w4 = whole | mv == AcrossBlocks | (large & (threes & 2) == 0) ? 4 : 2, h4 = whole | mv == TallBlocks | (large & (threes & 2) != 0) ? 4 : 2;
         if (units) mv = mvs8[(row >> 1) * (p.FrameMiCols >> 1) + (col >> 1)];
         int m = i * Av1Mi.Stride;
         bool intra = mv == IntraBlock;
@@ -1113,7 +1118,7 @@ internal static class Av1InterEncodeKernels
         mi[m + Av1Mi.RefFrame1] = NoneFrame;
         mi[m + Av1Mi.QIndex] = p.BaseQIndex;
         mi[m + Av1Mi.CompIdx] = 1;
-        mi[m + Av1Mi.Partition] = PartitionNone;
+        mi[m + Av1Mi.Partition] = threes;
         mi[m + Av1Mi.Origin] = ((row & -h4) << 16) | (col & -w4);
     }
 

@@ -34,7 +34,7 @@ public abstract partial class CodecsTestBase
             int times = int.Parse(Environment.GetEnvironmentVariable("AV1_BENCH_TIMES") ?? "1", CultureInfo.InvariantCulture), w = 352 * times, h = 288 * times;
             int rounds = int.Parse(Environment.GetEnvironmentVariable("AV1_BENCH_ROUNDS") ?? "5", CultureInfo.InvariantCulture);
             string sets = Environment.GetEnvironmentVariable("AV1_BENCH_CONFIGS") is { Length: > 0 } given ? given
-                : "LargeIntraBlocks=0,LargeIntraShapes=1,IntraDepths=0,IntraRunners=3,IntraRunners=8,IntraStrips=1,IntraThrees=1,VectorsAgain=1,PairVectors=1,PairVectors=1+JointVectors=1,AskEveryStart=1,NarrowBlocks=1,GlobalMotion=1,LargeRectangles=1,LargeVectors=1,LargeVectors=1+LargeRectangles=1,LargeVectors=1+LargeStrips=1,TileSize=8,TileSize=64";
+                : "LargeIntraBlocks=0,LargeIntraShapes=1,IntraDepths=0,IntraRunners=3,IntraRunners=8,IntraStrips=1,IntraThrees=1,VectorsAgain=1,PairVectors=1,PairVectors=1+JointVectors=1,AskEveryStart=1,NarrowBlocks=1,InterThrees=1,GlobalMotion=1,LargeRectangles=1,LargeVectors=1,LargeVectors=1+LargeRectangles=1,LargeVectors=1+LargeStrips=1,TileSize=8,TileSize=64";
             var pictures = new List<(byte[] Y, byte[] U, byte[] V)>();
             using (var dec = new Av1DecoderGpu(acc))
                 await foreach (var frame in dec.DecodeFileAsync(ReadEmbedded(Av1VectorPrefix + "av1-1-b8-00-quantizer-00.ivf")))

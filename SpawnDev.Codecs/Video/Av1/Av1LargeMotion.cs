@@ -177,6 +177,7 @@ internal static class Av1LargeMotionKernels
         trial[to + Av1Mi.BSize] = Av1LargeTransformKernels.SizeOf(a, width, height) + 1;
         trial[to + Av1Mi.Origin] = (miRow << 16) | miCol;
         trial[to + Av1Mi.MotionMode] = 0;
+        trial[to + Av1Mi.Partition] = 0;   // (the quarter's, where it is three blocks)
     }
 
     /// <summary>Thread = block, after <see cref="ModePriceKernel"/>: whether motion <paramref name="k"/> is better than those before.</summary>

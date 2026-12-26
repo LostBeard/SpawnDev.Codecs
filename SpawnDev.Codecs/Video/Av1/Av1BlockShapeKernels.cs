@@ -1,6 +1,7 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// AV1 inter blocks: the shape of each 16x16 position by what it really costs. A position can be one block, four of 8x8, two of 16x8 or two of 8x16. By the differences of the prediction alone
+// AV1 inter blocks: the shape of each 16x16 position by what it really costs. A position can be one block, four of 8x8, two of 16x8 or two of 8x16, or one of the last two halves beside two 8x8
+// blocks. By the differences of the prediction alone
 // (Av1InterEncodeKernels.SplitKernel, HalvesKernel) smaller blocks are always closer, and one number stands for everything they take to code; whether what is left over has any coefficients in the
 // end, and how many, the difference does not say. Here every shape is tried: the prediction, the transform, the quantizer and the prices of the symbols, with the probabilities the frame starts
 // from. The shape with the least squared error plus lambda times bits stays.
@@ -17,14 +18,20 @@ namespace SpawnDev.Codecs.Video.Av1;
 /// <summary>The pass that chooses the shapes of AV1's inter blocks up to 16x16 (see the file header).</summary>
 internal static class Av1BlockShapeKernels
 {
-    /// <summary>The shapes of a position, in the order they are tried. <see cref="Shapes"/>: how many.</summary>
-    internal const int OneBlock = 0, Quarters = 1, Across = 2, Tall = 3, Shapes = 4;
+    /// <summary>
+    /// The shapes of a position, in the order they are tried, then those of three blocks, each with the number of its partition: put together from the parts of the others.
+    /// <see cref="Shapes"/>: how many.
+    /// </summary>
+    internal const int OneBlock = 0, Quarters = 1, Across = 2, Tall = 3, Threes = Av1InterEncodeKernels.PartitionHorizontalA, Shapes = Threes + 4;
 
-    /// <summary>args.Modes: two of 16x8 or 8x16 are allowed; the levels are those that are worth their bits (<see cref="Av1InterEncodeKernels.Trim"/>).</summary>
-    internal const int WithHalves = 1, WithTrim = 2;
+    /// <summary>args.Modes: two of 16x8 or 8x16 are allowed; the levels are those that are worth their bits (<see cref="Av1InterEncodeKernels.Trim"/>); with the first, three blocks too.</summary>
+    internal const int WithHalves = 1, WithTrim = 2, WithThrees = 4;
 
-    /// <summary>In a thread's transform ints: the coefficients before the quantizer, then for each shape the vectors of the position's four units.</summary>
-    private const int KeptAt = 2 * 256, UnitsAt = KeptAt + 256;
+    /// <summary>
+    /// In a thread's transform ints: the coefficients before the quantizer, then for each shape that is tried the vectors of the position's four units, then what each block of those shapes costs
+    /// (low and high half): four of 8x8, two of 16x8, two of 8x16.
+    /// </summary>
+    private const int KeptAt = 2 * 256, UnitsAt = KeptAt + 256, CostsAt = UnitsAt + Threes * 4;
 
     /// <summary>
     /// What a block says of its mode, 512 a bit, where its vector is a neighbour's, none, or a new one (whose difference comes on top): a film's average. The real prices need the vector stack,
@@ -94,7 +101,16 @@ internal static class Av1BlockShapeKernels
                 }
                 if (candidate == candidates - 1)
                 {
-                    if (there) sum += best;
+                    if (there)
+                    {
+                        sum += best;
+                        if (tried != OneBlock)
+                        {
+                            int to = CostsAt + ((tried == Quarters ? 0 : tried == Across ? 4 : 6) + block) * 2;
+                            ints[to] = (int)(uint)best;
+                            ints[to + 1] = (int)(best >> 32);
+                        }
+                    }
                     if (trial == 0 | trial == 8 | trial == 14 | trial == 20)
                     {
                         sum += Av1LargeTransformKernels.Worth(args.Lambda, PartitionPrice(prices, inside16, tried));
@@ -107,12 +123,40 @@ internal static class Av1BlockShapeKernels
                     }
                 }
             }
+            // half of one shape and two quarters: what they cost is known, but for what the vectors of the blocks before them would be then
+            bool threes = inside16 & (args.Modes & (WithHalves | WithThrees)) == (WithHalves | WithThrees);
+            for (int tried = Threes; tried < Shapes; tried++)
+            {
+                bool tall = (tried & 2) != 0, second = (tried & 1) == 0;   // the half that is one block
+                if (threes & (!tall | p.HalfChroma == 0))
+                {
+                    int firstOf = second ? 0 : tall ? 1 : 2;
+                    sum = Av1LargeTransformKernels.Worth(args.Lambda, PartitionPrice(prices, true, tried)) + CostOf(ints, (tall ? 6 : 4) + (second ? 1 : 0)) + CostOf(ints, firstOf)
+                        + CostOf(ints, firstOf + (tall ? 2 : 1));
+                    if (sum < least)
+                    {
+                        least = sum;
+                        shape = tried;
+                    }
+                }
+            }
             for (int k = 0; k < 4; k++)
                 if ((row * 2 + (k >> 1) < rows8) & (col * 2 + (k & 1) < cols8))
-                    vectors[ChosenAt(units, positions) + first + (k >> 1) * cols8 + (k & 1)] = ints[UnitsAt + shape * 4 + k];
+                {
+                    int from = shape;
+                    if (shape >= Threes)
+                    {
+                        bool tall = (shape & 2) != 0, large = ((tall ? k & 1 : k >> 1) != 0) == ((shape & 1) == 0);
+                        from = !large ? Quarters : tall ? Tall : Across;
+                    }
+                    vectors[ChosenAt(units, positions) + first + (k >> 1) * cols8 + (k & 1)] = ints[UnitsAt + from * 4 + k];
+                }
         }
         vectors[ShapesAt(units, positions) + position] = shape;
     }
+
+    /// <summary>What a block of the shapes that were tried costs (<see cref="CostsAt"/>).</summary>
+    private static long CostOf(ArrayView<int> ints, int block) => ((long)ints[CostsAt + block * 2 + 1] << 32) + (uint)ints[CostsAt + block * 2];
 
     /// <summary>Whether the position's one vector or one of its units' is the first of two.</summary>
     private static bool HasPair(ArrayView<int> vectors, Av1FrameSeqEncodeParams p, int position)
@@ -160,7 +204,7 @@ internal static class Av1BlockShapeKernels
     private static int PartitionPrice(ArrayView<int> prices, bool inside16, int shape)
     {
         if (!inside16) return 0;
-        int symbol = shape == OneBlock ? 0 : shape == Across ? 1 : shape == Tall ? 2 : 3;   // PARTITION_NONE, _HORZ, _VERT, _SPLIT
+        int symbol = shape >= Threes ? shape : shape == OneBlock ? 0 : shape == Across ? 1 : shape == Tall ? 2 : 3;   // PARTITION_NONE, _HORZ, _VERT, _SPLIT
         int price = Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry(symbol, Av1ContextLayout.PartitionCdf + 4 * 11, 10));
         if (shape == Quarters) price += 4 * Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry(0, Av1ContextLayout.PartitionCdf, 4));   // none of them in four of 4x4
         return price;
@@ -251,7 +295,8 @@ internal static class Av1BlockShapeKernels
             }
             if (shape != OneBlock)
             {
-                mvs[i] = shape == Quarters ? Av1InterEncodeKernels.SplitBlock : shape == Across ? Av1InterEncodeKernels.AcrossBlocks : Av1InterEncodeKernels.TallBlocks;
+                mvs[i] = shape == Quarters ? Av1InterEncodeKernels.SplitBlock : shape == Across ? Av1InterEncodeKernels.AcrossBlocks : shape == Tall ? Av1InterEncodeKernels.TallBlocks
+                    : Av1InterEncodeKernels.ThreeBlocks + shape - Threes;
                 if (cost < costs[i] | !Av1InterEncodeKernels.Whole16(p, row * 4, col * 4)) costs[i] = cost;
             }
             Atomic.Add(ref count[shape], 1);
